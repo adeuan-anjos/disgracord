@@ -5,7 +5,7 @@
 //! - [`capture`]: ganho, supressão de ruído, gate de voz e Opus.
 //! - [`codec`]: configuração do Opus.
 //! - [`jitter`]: jitter buffer por participante com compensação de clock.
-//! - [`mixer`] e [`chimes`]: mixagem final e sons sintetizados.
+//! - [`mixer`] e [`chimes`]: mixagem final e efeitos sonoros.
 //! - [`controls`]: estado de mute/deafen/push-to-talk.
 //! - [`hotkeys`]: atalhos globais via Raw Input ou `RegisterHotKey`.
 //! - [`sim`]: simulação determinística de rede usada em testes e no laboratório.

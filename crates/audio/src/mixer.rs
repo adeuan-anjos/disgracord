@@ -251,11 +251,17 @@ mod tests {
 
     #[test]
     fn chimes_are_audible_while_deafened() {
-        let mut mixer = Mixer::new();
-        mixer.set_deafened(true);
-        mixer.play_chime(Chime::Deafen);
-        let mut out = [0.0; FRAME_SAMPLES];
-        mixer.mix(&mut out);
-        assert!(rms(&out) > 0.01);
+        for chime in Chime::ALL {
+            let mut mixer = Mixer::new();
+            mixer.set_deafened(true);
+            mixer.play_chime(chime);
+            let mut level = 0.0f32;
+            for _ in 0..10 {
+                let mut out = [0.0; FRAME_SAMPLES];
+                mixer.mix(&mut out);
+                level = level.max(rms(&out));
+            }
+            assert!(level > 0.01, "{chime:?}: {level}");
+        }
     }
 }

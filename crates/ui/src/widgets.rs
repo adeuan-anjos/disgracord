@@ -2,8 +2,8 @@
 
 use coss_gpui::kit::prelude::FluentBuilder as _;
 use coss_gpui::kit::{
-    AnyElement, App, ClickEvent, Context, Div, Entity, FontWeight, Hsla, IntoElement,
-    ParentElement as _, PathBuilder, SharedString, Styled as _, Window, canvas, div, point, px,
+    AnyElement, App, ClickEvent, Context, Div, Entity, FontWeight, IntoElement, ParentElement as _,
+    SharedString, Styled as _, Window, div, px,
 };
 use coss_gpui::{
     ActiveTheme as _, Avatar, Button, ButtonSize, ButtonVariant, Icon, IconName, Label, Switch,
@@ -11,6 +11,7 @@ use coss_gpui::{
 };
 
 use crate::app::Root;
+use crate::theme::avatar_color;
 
 /// Tratador de clique que altera a raiz, para conteúdo de popups (que só têm
 /// o `App`).
@@ -78,71 +79,13 @@ pub fn error_line(text: impl Into<SharedString>, cx: &App) -> Div {
         .child(div().flex_1().min_w_0().child(text.into()))
 }
 
-/// Avatar com o anel de quem está falando. O espaço do anel é sempre o mesmo.
-pub fn speaking_avatar(name: &str, size: f32, speaking: bool, cx: &App) -> Div {
-    let ring = if speaking {
-        cx.theme().success
-    } else {
-        coss_gpui::kit::transparent_black()
-    };
-    div()
-        .flex_shrink_0()
-        .p(px(1.))
-        .rounded_full()
-        .border_2()
-        .border_color(ring)
-        .child(
-            Avatar::new()
-                .size(size)
-                .fallback(Avatar::initials(name))
-                .text_size(size * 0.4),
-        )
-}
-
-/// Ícone riscado: o conjunto do coss-gpui não tem microfone desligado.
-pub fn slashed_icon(icon: IconName, size: f32, color: Hsla) -> Div {
-    div()
-        .relative()
-        .size(px(size))
-        .flex_shrink_0()
-        .child(Icon::new(icon).size(size).color(color))
-        .child(
-            canvas(
-                |_, _, _| (),
-                move |bounds, (), window, _| {
-                    let inset = bounds.size.width * 0.1;
-                    let mut line = PathBuilder::stroke(px(1.75));
-                    line.move_to(bounds.origin + point(inset, inset));
-                    line.line_to(bounds.bottom_right() - point(inset, inset));
-                    if let Ok(path) = line.build() {
-                        window.paint_path(path, color);
-                    }
-                },
-            )
-            .absolute()
-            .inset_0()
-            .size_full(),
-        )
-}
-
-pub fn mic_icon(muted: bool, size: f32, color: Hsla) -> AnyElement {
-    if muted {
-        slashed_icon(IconName::Mic, size, color).into_any_element()
-    } else {
-        Icon::new(IconName::Mic)
-            .size(size)
-            .color(color)
-            .into_any_element()
-    }
-}
-
-pub fn sound_icon(deafened: bool, size: f32, color: Hsla) -> AnyElement {
-    let icon = if deafened {
-        IconName::VolumeX
-    } else {
-        IconName::Volume2
-    };
-    Icon::new(icon).size(size).color(color).into_any_element()
+/// Avatar na cor da pessoa.
+pub fn person_avatar(user_id: &str, name: &str, size: f32, text_size: f32) -> Avatar {
+    Avatar::new()
+        .size(size)
+        .fallback(Avatar::initials(name))
+        .fallback_background(avatar_color(user_id))
+        .text_size(text_size)
 }
 
 /// Botão só com ícone, com o mesmo texto na dica e para leitores de tela.
@@ -157,7 +100,7 @@ pub fn icon_button(
         (id, 0usize),
         Button::new(id)
             .variant(ButtonVariant::Ghost)
-            .size(ButtonSize::Icon)
+            .size(ButtonSize::IconLg)
             .accessibility_label(label.clone())
             .child(icon)
             .on_click(handler),

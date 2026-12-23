@@ -15,7 +15,7 @@ use disgracord_protocol::ipc::{IpcCommand, Sensitive};
 
 use crate::app::Root;
 use crate::model::{clock, day_label, local_time};
-use crate::widgets::{caption, column, error_line, heading, on_click, row, speaking_avatar, toast};
+use crate::widgets::{caption, column, error_line, heading, on_click, person_avatar, row, toast};
 
 const INVITE_TTL_SECONDS: u64 = 24 * 3600;
 
@@ -231,7 +231,7 @@ fn member_row(root: &Entity<Root>, user: &AdminUser, cx: &App) -> impl IntoEleme
     };
     let target = user.clone();
     row(12.)
-        .child(speaking_avatar(&user.display_name, 32., false, cx))
+        .child(person_avatar(&user.user_id, &user.display_name, 32., 13.))
         .child(
             column(0.)
                 .flex_1()

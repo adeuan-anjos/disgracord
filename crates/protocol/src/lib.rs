@@ -31,11 +31,18 @@ pub struct TrackRef {
 pub struct ParticipantState {
     pub user_id: String,
     pub display_name: String,
+    /// Servidores antigos só listam quem está conectado e não enviam o campo.
+    #[serde(default = "default_online_true")]
+    pub online: bool,
     pub in_voice: bool,
     pub muted: bool,
     pub deafened: bool,
     pub sfu_session_id: Option<String>,
     pub track_name: Option<String>,
+}
+
+fn default_online_true() -> bool {
+    true
 }
 
 /// Payload SDP trocado com o backend (espelhando a API REST do Realtime SFU).
@@ -207,6 +214,19 @@ mod tests {
         value["deafened"] = true.into();
         let req: PublishTrackRequest = serde_json::from_value(value).unwrap();
         assert!(req.muted && req.deafened);
+    }
+
+    #[test]
+    fn participants_from_old_servers_are_online() {
+        let mut value = serde_json::json!({
+            "user_id": "u_1", "display_name": "Ana", "in_voice": false, "muted": false,
+            "deafened": false, "sfu_session_id": null, "track_name": null,
+        });
+        let old: ParticipantState = serde_json::from_value(value.clone()).unwrap();
+        assert!(old.online);
+        value["online"] = false.into();
+        let new: ParticipantState = serde_json::from_value(value).unwrap();
+        assert!(!new.online);
     }
 
     #[test]

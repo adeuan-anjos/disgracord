@@ -46,6 +46,8 @@ interface WsAttachment {
 export interface ParticipantState {
   user_id: string;
   display_name: string;
+  /** Tem WebSocket aberto ou sessão de voz. */
+  online: boolean;
   in_voice: boolean;
   muted: boolean;
   deafened: boolean;
@@ -928,7 +930,7 @@ export class RoomDurableObject extends DurableObject<Env> {
       await this.syncAlarm();
     }
 
-    this.broadcastPresence();
+    this.broadcastPresence(ws);
   }
 
   /** Alarm único compartilhado: sessões fantasma, convites vencidos e backup do chat. */
@@ -1083,15 +1085,25 @@ export class RoomDurableObject extends DurableObject<Env> {
     await this.ctx.storage.setAlarm(Math.max(Math.min(...candidates), Date.now()));
   }
 
-  private buildParticipants(): ParticipantState[] {
-    const map = new Map<string, ParticipantState>();
-
+  /** Todos os membros não revogados. `gone` é um socket que está fechando e já não conta. */
+  private buildParticipants(gone?: WebSocket): ParticipantState[] {
+    const connected = new Set<string>();
     for (const ws of this.ctx.getWebSockets()) {
       const att = ws.deserializeAttachment() as WsAttachment | null;
-      if (!att) continue;
-      map.set(att.userId, {
-        user_id: att.userId,
-        display_name: att.displayName,
+      if (att && ws !== gone) connected.add(att.userId);
+    }
+
+    const map = new Map<string, ParticipantState>();
+    const users = this.ctx.storage.sql
+      .exec<{ user_id: string; display_name: string }>(
+        "SELECT user_id, display_name FROM users WHERE revoked_at IS NULL",
+      )
+      .toArray();
+    for (const user of users) {
+      map.set(user.user_id, {
+        user_id: user.user_id,
+        display_name: user.display_name,
+        online: connected.has(user.user_id),
         in_voice: false,
         muted: false,
         deafened: false,
@@ -1113,6 +1125,7 @@ export class RoomDurableObject extends DurableObject<Env> {
       map.set(v.user_id, {
         user_id: v.user_id,
         display_name: v.display_name,
+        online: true,
         in_voice: true,
         muted: v.muted === 1,
         deafened: v.deafened === 1,
@@ -1124,10 +1137,10 @@ export class RoomDurableObject extends DurableObject<Env> {
     return Array.from(map.values()).sort((a, b) => a.display_name.localeCompare(b.display_name));
   }
 
-  private broadcastPresence(): void {
+  private broadcastPresence(gone?: WebSocket): void {
     this.broadcast({
       type: "presence_snapshot",
-      participants: this.buildParticipants(),
+      participants: this.buildParticipants(gone),
     });
   }
 

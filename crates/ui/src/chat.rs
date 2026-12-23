@@ -4,21 +4,23 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use coss_gpui::chat_composer::ChatComposer;
+use coss_gpui::hover_group::HoverGroup;
 use coss_gpui::kit::base::input::Paste;
 use coss_gpui::kit::prelude::FluentBuilder as _;
 use coss_gpui::kit::{
     AnyElement, App, AppContext as _, ClipboardEntry, ClipboardItem, Context, ElementId, Entity,
-    ExternalPaths, FocusHandle, InteractiveElement as _, IntoElement, ListOffset, ObjectFit,
-    ParentElement as _, PathPromptFilter, PathPromptOptions, RenderImage, SharedString,
-    Styled as _, StyledImage as _, Window, div, img, px,
+    ExternalPaths, FocusHandle, FontWeight, InteractiveElement as _, IntoElement, ListOffset,
+    ObjectFit, ParentElement as _, PathPromptFilter, PathPromptOptions, RenderImage, Role,
+    SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window, div, img,
+    px, relative,
 };
 use coss_gpui::media::shell;
 use coss_gpui::{
-    ActiveTheme as _, Avatar, Button, ButtonSize, ButtonVariant, ChatDatePill, ChatEmptyState,
-    ChatHistory, ChatImage, ChatMessage as MessageView, ChatMessageActionToolbar, ChatMessageText,
-    ChatReplyReference, ChatRow, ChatSide, ChatUnreadDivider, ComposerPart, IconName,
-    MediaDownload, MediaViewer, MenuItem, ToastType, ViewerContent, ViewerIntent, ViewerItem,
-    ViewerKind, ViewerLabels, ViewerSender,
+    ATTACHMENT_INSET, ActiveTheme as _, Avatar, Button, ButtonSize, ButtonVariant, ChatBubble,
+    ChatDatePill, ChatHistory, ChatImage, ChatMessage as MessageView, ChatMessageActionToolbar,
+    ChatMessageText, ChatReplyReference, ChatRow, ChatSide, ChatUnreadDivider, ComposerPart,
+    IconName, MediaDownload, MediaViewer, MenuItem, ToastType, ViewerContent, ViewerIntent,
+    ViewerItem, ViewerKind, ViewerLabels, ViewerSender,
 };
 use disgracord_protocol::ChatMessage;
 use disgracord_protocol::ipc::IpcCommand;
@@ -29,9 +31,12 @@ use crate::model::{
     MAX_MESSAGE_CHARS, Media, capitalize, clock, day_label, grouped, local_time, preview, same_day,
 };
 use crate::store::{Change, Msg, Source};
+use crate::wallpaper::{self, chip, panel, wallpaper};
 use crate::widgets::{caption, column, heading, on_click, row, toast};
 
 pub type History = ChatHistory<Source>;
+
+const JUMP_LABEL: &str = "Ir para a última mensagem";
 
 /// Páginas antigas percorridas atrás de uma citação antes de desistir.
 const MAX_SEEK_PAGES: usize = 40;
@@ -540,27 +545,23 @@ impl Root {
         let theme = *cx.theme();
         let root = cx.entity();
         let rows = root.clone();
-        let empty = ChatEmptyState::new(
-            IconName::MessagesSquare,
-            "Nenhuma mensagem ainda",
-            "Mande a primeira mensagem para o squad.",
-        );
         let conversation = History::conversation(
             &self.history,
             "conversation",
             "Conversa do squad",
-            "Ir para a última mensagem",
-            move |message, _, cx| message_row(&rows, message, cx),
+            JUMP_LABEL,
+            move |message, window, cx| message_row(&rows, message, window, cx),
         )
-        .surface(theme.background)
+        .surface(wallpaper::edge(&theme))
         .sticky_date(|message| {
             day_label(&local_time(message.created_at), &jiff::Zoned::now()).into()
         })
-        .empty(empty);
+        .empty(empty_hint());
 
         let paste = root.clone();
         column(0.)
             .id("chat")
+            .relative()
             .flex_1()
             .min_w_0()
             .h_full()
@@ -574,6 +575,7 @@ impl Root {
                     cx.propagate();
                 }
             })
+            .child(wallpaper(&theme))
             .child(
                 div()
                     .relative()
@@ -581,9 +583,20 @@ impl Root {
                     .flex_col()
                     .flex_1()
                     .min_h_0()
+                    // O indicador de carregamento fica direto sobre a arte.
+                    .text_color(wallpaper::on_art())
                     .child(conversation),
             )
-            .child(self.composer_bar(&root, window, cx))
+            .child(
+                div()
+                    .relative()
+                    .flex_shrink_0()
+                    .pt(px(12.))
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .bg(panel(&theme))
+                    .child(self.composer_bar(&root, window, cx)),
+            )
     }
 
     fn composer_bar(
@@ -729,9 +742,43 @@ fn viewer_labels() -> ViewerLabels {
     }
 }
 
+/// O aviso de conversa vazia: pequeno, para não tampar a arte.
+fn empty_hint() -> impl IntoElement {
+    column(2.)
+        .id("chat-empty")
+        .role(Role::Status)
+        .items_center()
+        .px(px(20.))
+        .py(px(10.))
+        .rounded(px(20.))
+        .bg(wallpaper::hint())
+        .child(
+            div()
+                .text_size(px(14.))
+                .line_height(px(20.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(wallpaper::on_art())
+                .child("Boas-vindas ao squad"),
+        )
+        .child(
+            div()
+                .text_size(px(12.))
+                .line_height(px(16.))
+                .text_color(wallpaper::on_art_muted())
+                .child("Mande a primeira mensagem para começar."),
+        )
+}
+
 /// Uma mensagem, com a data e a marca de não lidas acima quando couber.
-fn message_row(root: &Entity<Root>, item: ChatRow<Msg>, cx: &mut App) -> AnyElement {
+fn message_row(
+    root: &Entity<Root>,
+    item: ChatRow<Msg>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
     let message = &item.message;
+    let hover = HoverGroup::new(("message-hover", message.seq as u64), window, cx);
+    let show_actions = hover.active(window, cx);
     if let Some(media_id) = &message.media_id {
         root.update(cx, |root, _| root.request_media(media_id));
     }
@@ -750,23 +797,37 @@ fn message_row(root: &Entity<Root>, item: ChatRow<Msg>, cx: &mut App) -> AnyElem
     let load_more = item.first_in_conversation && state.store.borrow().has_more();
     let day = new_day.then(|| day_label(&local_time(message.created_at), &jiff::Zoned::now()));
 
-    let view = message_view(root, message, own, item.highlighted, cx)
+    let theme = *cx.theme();
+    let actions = message.deleted_at.is_none().then(|| {
+        div()
+            .rounded_full()
+            .track_focus(&hover.focus_handle())
+            // A barra da biblioteca é transparente: sem fundo, os ícones se
+            // perdem na arte.
+            .when(show_actions, |this| this.bg(panel(&theme)))
+            .child(message_actions(root, message, own, &hover, cx))
+            .into_any_element()
+    });
+    let view = message_view(root, message, own, joined, item.highlighted, actions, cx)
         .grouped(joined)
         .when(group_end, |this| {
-            this.footer([div()
+            this.footer([chip(&theme)
                 .child(SharedString::from(clock(message.created_at)))
                 .into_any_element()])
         });
     column(0.)
         .pt(px(if joined { 4. } else { 16. }))
+        .text_color(theme.foreground)
         .when(load_more, |this| {
             this.child(
                 div().flex().justify_center().pb(px(8.)).child(
-                    Button::new("load-older")
-                        .variant(ButtonVariant::Outline)
-                        .size(ButtonSize::Sm)
-                        .label("Carregar mensagens antigas")
-                        .on_click(on_click(root, |root, _, cx| root.retry_older(cx))),
+                    div().rounded(px(8.)).bg(panel(&theme)).child(
+                        Button::new("load-older")
+                            .variant(ButtonVariant::Outline)
+                            .size(ButtonSize::Sm)
+                            .label("Carregar mensagens antigas")
+                            .on_click(on_click(root, |root, _, cx| root.retry_older(cx))),
+                    ),
                 ),
             )
         })
@@ -780,9 +841,20 @@ fn message_row(root: &Entity<Root>, item: ChatRow<Msg>, cx: &mut App) -> AnyElem
             )
         })
         .when(unread, |this| {
-            this.child(ChatUnreadDivider::new("Novas mensagens"))
+            this.child(
+                ChatUnreadDivider::new("Novas mensagens")
+                    .px(px(12.))
+                    .py(px(4.))
+                    .rounded_full()
+                    .bg(panel(&theme)),
+            )
         })
-        .child(view)
+        .child(
+            div()
+                .id(("message-row", message.seq as u64))
+                .on_hover(hover.on_hover())
+                .child(view),
+        )
         .into_any_element()
 }
 
@@ -790,10 +862,13 @@ fn message_view(
     root: &Entity<Root>,
     message: &Msg,
     own: bool,
+    joined: bool,
     highlighted: bool,
+    actions: Option<AnyElement>,
     cx: &App,
 ) -> MessageView {
     let state = root.read(cx);
+    let theme = cx.theme();
     let seq = message.seq;
     let side = if own {
         ChatSide::Outgoing
@@ -807,15 +882,34 @@ fn message_view(
             message.display_name,
             clock(message.created_at)
         ))
-        .author(SharedString::from(message.display_name.clone()))
-        .avatar(Avatar::new().fallback(Avatar::initials(&message.display_name)))
+        .author(
+            div()
+                .flex()
+                .child(chip(theme).child(SharedString::from(message.display_name.clone()))),
+        )
+        .avatar(
+            // A coluna do avatar tem 28 px.
+            Avatar::new()
+                .size(28.)
+                .fallback(Avatar::initials(&message.display_name))
+                .fallback_background(wallpaper::bubble(theme, true)),
+        )
+        // O balão da biblioteca é translúcido demais para ficar sobre a arte:
+        // `bare` mantém a linha e as ações, e o balão é o daqui.
+        .bare(true)
         .highlighted(highlighted);
+    let bubble = ChatBubble::new()
+        .align(side.align())
+        .grouped(joined)
+        .bg(wallpaper::bubble(theme, own));
     if message.deleted_at.is_some() {
         return view.child(
-            div()
-                .italic()
-                .opacity(0.64)
-                .child(SharedString::from(preview(message))),
+            bubble.child(
+                div()
+                    .italic()
+                    .opacity(wallpaper::DELETED_OPACITY)
+                    .child(SharedString::from(preview(message))),
+            ),
         );
     }
 
@@ -838,11 +932,72 @@ fn message_view(
             .on_link_click(|url, _, cx| cx.open_url(url))
     });
 
+    let bubble = match image {
+        // Com imagem, ela quase encosta na borda e só os textos têm recuo.
+        Some(image) => {
+            let inset = |text: AnyElement| {
+                // A largura é a da imagem: o texto quebra em vez de alargá-la.
+                div()
+                    .w(px(0.))
+                    .min_w_full()
+                    .px(px(10.))
+                    .py(px(6.))
+                    .child(text)
+            };
+            bubble
+                .p(px(ATTACHMENT_INSET))
+                .gap(px(ATTACHMENT_INSET))
+                .children(quoted.map(|quoted| inset(quoted.into_any_element())))
+                .child(image)
+                .children(text.map(|text| inset(text.into_any_element())))
+        }
+        None => bubble.children(quoted).children(text),
+    };
+    view.child(
+        div()
+            .relative()
+            .min_w_0()
+            .child(bubble)
+            .children(actions.map(|actions| {
+                // Ao lado do balão, no meio da altura dele.
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .flex()
+                    .items_center()
+                    .map(|this| {
+                        if own {
+                            this.right(relative(1.)).pr(px(8.))
+                        } else {
+                            this.left(relative(1.)).pl(px(8.))
+                        }
+                    })
+                    .child(actions)
+            })),
+    )
+}
+
+/// Responder, copiar e apagar.
+fn message_actions(
+    root: &Entity<Root>,
+    message: &Msg,
+    own: bool,
+    hover: &HoverGroup,
+    cx: &App,
+) -> ChatMessageActionToolbar {
     let (reply_root, reply_id) = (root.clone(), message.id.clone());
     let menu_root = root.clone();
     let (body, message_id) = (message.body.clone(), message.id.clone());
-    let can_delete = state.model.can_delete(message);
-    let actions = ChatMessageActionToolbar::new(id("actions"), "Ações da mensagem")
+    let can_delete = root.read(cx).model.can_delete(message);
+    let id = ElementId::Name(format!("actions-{}", message.seq).into());
+    ChatMessageActionToolbar::new(id, "Ações da mensagem")
+        .side(if own {
+            ChatSide::Outgoing
+        } else {
+            ChatSide::Incoming
+        })
+        .group(hover)
         .reply(
             format!("Responder a {}", message.display_name),
             "Responder",
@@ -874,11 +1029,7 @@ fn message_view(
                     )
                 })
             })
-        });
-    view.actions(actions)
-        .children(quoted)
-        .when_some(image, |this, image| this.attachment(image))
-        .children(text)
+        })
 }
 
 impl Root {

@@ -929,6 +929,12 @@ impl App {
         };
         if voice != self.voice {
             if voice.in_voice != self.voice.in_voice {
+                // O som vai antes: ao sair, é ele que mantém a saída aberta.
+                self.engine.handle().play(if voice.in_voice {
+                    Chime::SelfJoined
+                } else {
+                    Chime::SelfLeft
+                });
                 self.engine.handle().set_in_voice(voice.in_voice);
                 self.peer_stats.clear();
             }

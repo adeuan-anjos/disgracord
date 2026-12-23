@@ -15,8 +15,8 @@ use coss_gpui::window_controls::{TOTAL_WIDTH, window_controls};
 use coss_gpui::{
     ActiveTheme as _, AlertDialog, AlertDialogClose, AlertDialogDescription, AlertDialogFooter,
     AlertDialogHeader, AlertDialogPopup, AlertDialogTitle, Button, ButtonSize, ButtonVariant,
-    ComposerState, DialogHandle, Empty, EmptyContent, EmptyHeader, EmptyMedia, Icon, IconName,
-    Separator, Spinner, Theme, ToastType, ToastViewport,
+    ComposerState, DialogHandle, Empty, EmptyContent, EmptyHeader, EmptyMedia, IconName, Separator,
+    Spinner, ToastType, ToastViewport,
 };
 use disgracord_protocol::ipc::{
     ConnectionState, DaemonSnapshot, IpcCommand, IpcEvent, ToastLevel, UiState, UpdatePhase,
@@ -32,7 +32,7 @@ use crate::model::{Media, MediaMap, Model, capitalize};
 use crate::onboarding::Onboarding;
 use crate::settings::SettingsView;
 use crate::store::{Change, Source, Store};
-use crate::widgets::{column, icon_button, row, toast};
+use crate::widgets::{caption, column, heading, row, toast};
 
 pub const TITLE_BAR: f32 = 40.;
 /// Altura do compositor de uma linha.
@@ -118,10 +118,6 @@ impl Root {
             }),
             // A leitura do chat depende de a janela estar em uso.
             cx.observe_window_activation(window, |_, _, cx| cx.notify()),
-            cx.observe_window_appearance(window, |_, window, cx| {
-                Theme::apply(window.appearance(), cx);
-                window.refresh();
-            }),
             cx.observe(&history, |_, _, cx| cx.notify()),
         ];
         subscriptions.extend(onboarding.subscriptions(cx));
@@ -475,11 +471,7 @@ impl Root {
 
     fn title_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = *cx.theme();
-        let (icon, label) = if theme.is_dark {
-            (IconName::Sun, "Usar tema claro")
-        } else {
-            (IconName::Moon, "Usar tema escuro")
-        };
+        let connected = matches!(self.link, LinkState::Online) && self.model.account.is_some();
         div()
             .id("title-bar")
             .relative()
@@ -493,16 +485,10 @@ impl Root {
             .window_control_area(WindowControlArea::Drag)
             .gap(px(8.))
             .child(brand(20., window))
-            .child(crate::widgets::heading(TITLE).flex_1())
-            .child(div().occlude().child(icon_button(
-                "toggle-theme",
-                label,
-                Icon::new(icon).size(16.),
-                move |_, window, cx| {
-                    Theme::set_dark(!theme.is_dark, cx);
-                    window.refresh();
-                },
-            )))
+            .child(heading(TITLE))
+            .when(connected, |this| {
+                this.child(connection_status(&self.model.connection, cx))
+            })
             .child(
                 div()
                     .absolute()
@@ -592,8 +578,7 @@ impl Root {
                     .flex()
                     .flex_1()
                     .min_h_0()
-                    .child(self.sidebar(window, cx))
-                    .child(Separator::vertical())
+                    .child(self.sidebar(cx))
                     .child(self.chat(window, cx)),
             )
             .into_any_element()
@@ -647,13 +632,18 @@ impl Render for Root {
     }
 }
 
-/// Texto curto do estado da conexão com o servidor.
-pub fn connection_label(connection: &ConnectionState) -> &'static str {
-    match connection {
-        ConnectionState::LoggedOut => "Desconectado",
-        ConnectionState::Connecting => "Conectando",
-        ConnectionState::Connected => "Conectado",
-        ConnectionState::Reconnecting => "Reconectando",
-        ConnectionState::Rejected { .. } => "Acesso recusado",
-    }
+/// Bolinha e texto do estado da conexão com o servidor.
+fn connection_status(connection: &ConnectionState, cx: &App) -> impl IntoElement + use<> {
+    let theme = cx.theme();
+    let (color, label) = match connection {
+        ConnectionState::Connected => (theme.success, "Conectado"),
+        ConnectionState::Connecting => (theme.warning, "Conectando..."),
+        ConnectionState::Reconnecting => (theme.warning, "Reconectando..."),
+        ConnectionState::LoggedOut => (theme.destructive_foreground, "Desconectado"),
+        ConnectionState::Rejected { .. } => (theme.destructive_foreground, "Acesso recusado"),
+    };
+    row(6.)
+        .ml(px(4.))
+        .child(div().size(px(6.)).rounded_full().bg(color))
+        .child(caption(label, cx))
 }

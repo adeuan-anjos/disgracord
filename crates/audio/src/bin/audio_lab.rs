@@ -40,6 +40,8 @@ enum Command {
     Devices,
     /// Testa os atalhos globais com os bips reais.
     Hotkeys(HotkeyArgs),
+    /// Toca todos os efeitos sonoros em sequência.
+    Chimes,
 }
 
 #[derive(Args)]
@@ -96,6 +98,7 @@ fn main() -> Result<()> {
         Command::Loopback(args) => loopback(&args),
         Command::Devices => devices(),
         Command::Hotkeys(args) => hotkeys(&args),
+        Command::Chimes => chimes(),
     }
 }
 
@@ -246,6 +249,46 @@ impl Output {
         for event in self.events.try_iter() {
             println!("[saída] {}", event.message());
         }
+    }
+}
+
+/// Intervalo entre os efeitos: o mais longo tem menos de 450 ms.
+const CHIME_INTERVAL: Duration = Duration::from_millis(600);
+
+fn chimes() -> Result<()> {
+    let activity = Arc::new(Event::new()?);
+    let mut output = Output::open(&activity)?;
+    let _priority = ProAudioThread::enter()?;
+    let mut play_for = |duration: Duration, chime: Option<Chime>| {
+        if let Some(chime) = chime {
+            output.mixer.play_chime(chime);
+        }
+        let started = Instant::now();
+        while started.elapsed() < duration {
+            activity.wait(Duration::from_millis(20));
+            output.refill();
+            output.print_events();
+        }
+    };
+    // Tempo para o dispositivo abrir, senão o primeiro rótulo sai adiantado.
+    play_for(Duration::from_millis(300), None);
+    for chime in Chime::ALL {
+        println!("{}", label(chime));
+        play_for(CHIME_INTERVAL, Some(chime));
+    }
+    Ok(())
+}
+
+fn label(chime: Chime) -> &'static str {
+    match chime {
+        Chime::Mute => "Microfone desligado",
+        Chime::Unmute => "Microfone ligado",
+        Chime::Deafen => "Fone desligado",
+        Chime::Undeafen => "Fone ligado",
+        Chime::SelfJoined => "Você entrou na chamada",
+        Chime::SelfLeft => "Você saiu da chamada",
+        Chime::PeerJoined => "Um amigo entrou",
+        Chime::PeerLeft => "Um amigo saiu",
     }
 }
 

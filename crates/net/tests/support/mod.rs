@@ -58,6 +58,7 @@ impl State {
             .map(|(user, (session, track, muted))| ParticipantState {
                 user_id: user.clone(),
                 display_name: user.clone(),
+                online: true,
                 in_voice: true,
                 muted: *muted,
                 deafened: false,

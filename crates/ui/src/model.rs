@@ -33,8 +33,16 @@ pub struct Model {
     pub users: Option<Vec<AdminUser>>,
     /// Quem está falando agora.
     pub speaking: HashSet<String>,
-    /// Nível do próprio microfone, já em passos do medidor.
+    /// Nível do próprio microfone no teste, já em passos do medidor.
     pub mic_level: f32,
+}
+
+/// Os participantes, separados como na barra lateral.
+pub struct People<'a> {
+    pub in_voice: Vec<&'a ParticipantState>,
+    /// Conectados, mas fora da voz.
+    pub available: Vec<&'a ParticipantState>,
+    pub offline: Vec<&'a ParticipantState>,
 }
 
 impl Model {
@@ -68,7 +76,8 @@ impl Model {
         let own = self.user_id().unwrap_or_default();
         let level = levels
             .iter()
-            .find(|l| l.user_id == own)
+            // O medidor só aparece no teste: numa call, redesenharia à toa.
+            .find(|l| self.voice.mic_test && l.user_id == own)
             .map_or(0.0, |l| meter_level(l.level));
         let changed = speaking != self.speaking || level != self.mic_level;
         self.speaking = speaking;
@@ -100,11 +109,17 @@ impl Model {
         message.deleted_at.is_none() && (self.is_own(&message.user_id) || self.is_admin())
     }
 
-    /// Quem está na voz e quem só está online, cada lista em ordem alfabética.
-    pub fn split_participants(&self) -> (Vec<&ParticipantState>, Vec<&ParticipantState>) {
+    /// Cada lista em ordem alfabética.
+    pub fn people(&self) -> People<'_> {
         let mut all: Vec<_> = self.participants.iter().collect();
         all.sort_by_key(|p| p.display_name.to_lowercase());
-        all.into_iter().partition(|p| p.in_voice)
+        let (in_voice, others): (_, Vec<_>) = all.into_iter().partition(|p| p.in_voice);
+        let (available, offline) = others.into_iter().partition(|p| p.online);
+        People {
+            in_voice,
+            available,
+            offline,
+        }
     }
 
     pub fn display_name<'a>(&'a self, user_id: &'a str) -> &'a str {
@@ -401,9 +416,45 @@ mod tests {
         assert!(model.speaking.contains("bia"));
         assert!(!model.apply_levels(&[level("ana", 0.1001, false), level("bia", 1.0, true)]));
         assert!(model.apply_levels(&[level("ana", 0.1, false), level("bia", 0.0, false)]));
+        assert!(
+            !model.apply_levels(&[level("ana", 0.9, false)]),
+            "numa call"
+        );
+        model.voice.mic_test = true;
+        assert!(model.apply_levels(&[level("ana", 0.9, false)]));
+        assert!(!model.apply_levels(&[level("ana", 0.9001, false)]));
         assert_eq!(meter_level(1.0), 1.0);
         assert_eq!(meter_level(0.0), 0.0);
         assert_eq!(meter_level(f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn people_are_split_by_voice_and_presence() {
+        let person = |id: &str, in_voice, online| ParticipantState {
+            user_id: id.into(),
+            display_name: id.into(),
+            in_voice,
+            online,
+            muted: false,
+            deafened: false,
+            sfu_session_id: None,
+            track_name: None,
+        };
+        let model = Model {
+            participants: vec![
+                person("nando", false, false),
+                person("Rafa", true, true),
+                person("duda", false, true),
+                person("bia", true, true),
+            ],
+            ..Model::default()
+        };
+        let people = model.people();
+        let ids =
+            |list: &[&ParticipantState]| list.iter().map(|p| p.user_id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&people.in_voice), ["bia", "Rafa"]);
+        assert_eq!(ids(&people.available), ["duda"]);
+        assert_eq!(ids(&people.offline), ["nando"]);
     }
 
     #[test]

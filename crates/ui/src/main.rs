@@ -7,6 +7,7 @@ mod app;
 mod brand;
 mod chat;
 mod clipboard;
+mod icons;
 mod ipc;
 mod lifecycle;
 mod memory;
@@ -15,6 +16,8 @@ mod onboarding;
 mod settings;
 mod sidebar;
 mod store;
+mod theme;
+mod wallpaper;
 mod widgets;
 
 use std::time::Duration;
@@ -55,8 +58,10 @@ fn main() -> anyhow::Result<()> {
         // Quem encerra é o `on_window_closed`, depois de o daemon ler o estado.
         cx.set_quit_mode(QuitMode::Explicit);
         coss_gpui::init(cx);
+        theme::init(cx);
         cx.background_spawn(async { clipboard::clean_temporary() })
             .detach();
+        cx.background_spawn(async { wallpaper::preload() }).detach();
 
         let last = daemon.clone();
         cx.on_window_closed(move |cx, _| {
