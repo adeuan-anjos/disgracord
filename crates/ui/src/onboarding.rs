@@ -12,6 +12,7 @@ use coss_gpui::{
 use disgracord_protocol::ipc::{ConnectionState, IpcCommand};
 
 use crate::app::Root;
+use crate::brand::brand;
 use crate::model::{InviteField, capitalize, invite_field, valid_name, valid_server_url};
 use crate::widgets::{column, error_line, on_click, row};
 
@@ -120,7 +121,7 @@ impl Root {
         cx.notify();
     }
 
-    pub fn onboarding_screen(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub fn onboarding_screen(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let form = &self.onboarding;
         let theme = *cx.theme();
         let root = cx.entity();
@@ -196,11 +197,11 @@ impl Root {
             .vertical(true)
             .size_full()
             .child(
-                div()
-                    .flex()
-                    .justify_center()
+                column(20.)
+                    .items_center()
                     .px(px(16.))
                     .py(px(48.))
+                    .child(brand(56., window))
                     .child(card),
             )
             .into_any_element()

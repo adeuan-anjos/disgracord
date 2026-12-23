@@ -36,7 +36,7 @@ use crate::ipc::{Frame, IpcInput, IpcServer};
 use crate::media::{self, CachedMedia, InFlight, MediaCache};
 use crate::storage::{ChatState, Storage, StoredCredentials, sanitize};
 use crate::tray::{Tray, TrayCommand, TrayState};
-use crate::updater::{self, UpdateError, VersionStore};
+use crate::updater::{self, UpdateError};
 use crate::voice_bridge::{AudioEngine, Hotkeys, Peer, VoiceEvent, device_list};
 
 /// Mensagens recentes mantidas para o snapshot.
@@ -47,12 +47,14 @@ const MAX_MESSAGE_CHARS: usize = 4_000;
 /// Um controle deslizante gera dezenas de mudanças por segundo.
 const SAVE_DELAY: Duration = Duration::from_secs(1);
 const DIAGNOSTICS_INTERVAL: Duration = Duration::from_secs(1);
-const UPDATE_FIRST_CHECK: Duration = Duration::from_secs(30);
+/// A primeira busca é pedida pela interface, ao abrir.
 const UPDATE_INTERVAL: Duration = Duration::from_secs(6 * 3600);
 /// Entre um clique e a interface conectar.
 const UI_LAUNCH_DEBOUNCE: Duration = Duration::from_secs(3);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(4);
-const UI_EXE: &str = "disgracord.exe";
+/// Quanto a interface tem para salvar o rascunho e fechar antes de atualizar.
+const UI_CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
+pub const UI_EXE: &str = "disgracord.exe";
 /// Áudio codificado esperando a rede: 640 ms.
 const AUDIO_QUEUE: usize = 32;
 
@@ -60,16 +62,16 @@ const AUDIO_QUEUE: usize = 32;
 #[derive(Debug, PartialEq, Eq)]
 pub enum Exit {
     Quit,
-    /// Atualização instalada; troque para ela.
-    HandOver(Version),
+    /// Execute este instalador, já conferido.
+    Install(PathBuf),
 }
 
 pub struct AppOptions {
     pub storage: Storage,
     pub server: IpcServer,
     pub tray: bool,
-    /// A versão anterior falhou ao se atualizar.
-    pub update_failed: bool,
+    /// Instala versões novas sem perguntar. Desligado em perfis de teste.
+    pub auto_update: bool,
     /// Pedidos externos, como o fim do `--print-stats`.
     pub commands: mpsc::UnboundedReceiver<TrayCommand>,
     pub command_sender: mpsc::UnboundedSender<TrayCommand>,
@@ -171,7 +173,7 @@ enum TaskResult {
     Revoked(Result<(), String>),
     Devices(Result<AudioDeviceList, String>),
     UpdateChecked(Result<Option<Version>, UpdateError>),
-    UpdateInstalled(Result<Option<Version>, UpdateError>),
+    UpdateDownloaded(Result<Option<(Version, PathBuf)>, UpdateError>),
 }
 
 enum Step {
@@ -183,13 +185,14 @@ enum Step {
     Diagnostics,
     Save,
     CheckUpdate,
+    /// A interface não fechou a tempo.
+    InstallNow,
     Interrupted,
 }
 
 pub struct App {
     storage: Storage,
     cache: MediaCache,
-    versions: VersionStore,
     version: Version,
     engine: AudioEngine,
     voice_tx: mpsc::UnboundedSender<VoiceEvent>,
@@ -213,6 +216,9 @@ pub struct App {
     next_before_seq: Option<i64>,
     chat: ChatState,
     update: UpdateInfo,
+    auto_update: bool,
+    /// Instalador pronto e até quando esperar a interface fechar.
+    installer: Option<(PathBuf, Instant)>,
     in_flight: InFlight,
     peer_stats: Vec<PeerDiagnostics>,
     meter: ResourceMeter,
@@ -229,7 +235,7 @@ impl App {
             storage,
             server,
             tray,
-            update_failed,
+            auto_update,
             mut commands,
             command_sender,
         } = options;
@@ -247,17 +253,10 @@ impl App {
         let update = UpdateInfo {
             current_version: version.to_string(),
             available_version: None,
-            phase: if update_failed {
-                UpdatePhase::Failed {
-                    message: "a nova versão não iniciou; a anterior foi restaurada".into(),
-                }
-            } else {
-                UpdatePhase::Idle
-            },
+            phase: UpdatePhase::Idle,
         };
         let mut app = Self {
             cache: MediaCache::new(storage.media_cache_dir()),
-            versions: VersionStore::new(storage.root()),
             chat: storage.load_chat_state(),
             storage,
             version,
@@ -280,6 +279,8 @@ impl App {
             has_more: false,
             next_before_seq: None,
             update,
+            auto_update,
+            installer: None,
             in_flight: InFlight::new(),
             peer_stats: Vec::new(),
             meter: ResourceMeter::new()?,
@@ -298,8 +299,8 @@ impl App {
         let ipc = tokio::spawn(server.serve(ipc_tx));
         let mut diagnostics = interval(DIAGNOSTICS_INTERVAL);
         diagnostics.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        let mut update_check = interval_at(Instant::now() + UPDATE_FIRST_CHECK, UPDATE_INTERVAL);
-        let auto_update = updater::is_configured(&app.settings.update_repo);
+        let mut update_check = interval_at(Instant::now() + UPDATE_INTERVAL, UPDATE_INTERVAL);
+        let update_configured = updater::is_configured(&app.settings.update_repo);
 
         let exit = loop {
             // Só esperas cancel-safe aqui; o trabalho acontece fora do select.
@@ -318,7 +319,9 @@ impl App {
                 _ = diagnostics.tick(), if !app.clients.is_empty() => Step::Diagnostics,
                 () = sleep_until(app.settings_dirty_at.unwrap_or_else(Instant::now)),
                     if app.settings_dirty_at.is_some() => Step::Save,
-                _ = update_check.tick(), if auto_update => Step::CheckUpdate,
+                _ = update_check.tick(), if update_configured => Step::CheckUpdate,
+                () = sleep_until(app.installer.as_ref().map_or_else(Instant::now, |i| i.1)),
+                    if app.installer.is_some() => Step::InstallNow,
                 _ = tokio::signal::ctrl_c() => Step::Interrupted,
             };
             match step {
@@ -330,9 +333,16 @@ impl App {
                 Step::Diagnostics => app.send_diagnostics(),
                 Step::Save => app.save_settings(),
                 Step::CheckUpdate => app.check_for_update(),
+                Step::InstallNow => app.clients.clear(),
                 Step::Interrupted => app.exit = Some(Exit::Quit),
             }
             app.update_tray();
+            if app.exit.is_none()
+                && app.clients.is_empty()
+                && let Some((installer, _)) = app.installer.take()
+            {
+                app.exit = Some(Exit::Install(installer));
+            }
             if let Some(exit) = app.exit.take() {
                 break exit;
             }
@@ -1241,22 +1251,18 @@ impl App {
         if self.update_busy() {
             return;
         }
-        if let Err(error) = updater::ensure_not_in_call(self.voice.in_voice) {
-            return self.update_failed(&error);
-        }
         self.set_update_phase(UpdatePhase::Downloading);
         let (repo, version) = (self.settings.update_repo.clone(), self.version.clone());
-        let store = self.versions.clone();
         self.spawn(async move {
             // Consulta de novo: o que foi anunciado pode ter sido substituído.
-            let install = async {
+            let download = async {
                 let Some(update) = updater::check(&repo, &version).await? else {
                     return Ok(None);
                 };
-                updater::download_and_install(&update, &store).await?;
-                Ok(Some(update.manifest.version))
+                let path = updater::download(&update, &updater::download_dir()).await?;
+                Ok(Some((update.manifest.version, path)))
             };
-            TaskResult::UpdateInstalled(install.await)
+            TaskResult::UpdateDownloaded(download.await)
         });
     }
 
@@ -1267,26 +1273,46 @@ impl App {
         });
     }
 
-    fn on_update_result(&mut self, installed: bool, result: Result<Option<Version>, UpdateError>) {
+    fn on_update_checked(&mut self, result: Result<Option<Version>, UpdateError>) {
         match result {
-            Ok(None) => {
-                self.update.available_version = None;
-                self.set_update_phase(UpdatePhase::UpToDate);
-            }
+            Ok(None) => self.up_to_date(),
             Ok(Some(version)) => {
                 self.update.available_version = Some(version.to_string());
-                if !installed {
-                    return self.set_update_phase(UpdatePhase::Available);
+                self.set_update_phase(UpdatePhase::Available);
+                // Sozinho, só com a janela aberta (o instalador a reabre) e sem
+                // derrubar uma chamada. Se esta versão já foi tentada e não
+                // vingou, insistir entraria em laço: fica o botão.
+                if self.auto_update
+                    && !self.clients.is_empty()
+                    && !self.voice.in_voice
+                    && self.storage.update_attempt() != self.update.available_version
+                {
+                    self.apply_update();
                 }
-                // A chamada pode ter começado durante o download.
-                if let Err(error) = updater::ensure_not_in_call(self.voice.in_voice) {
-                    return self.update_failed(&error);
-                }
-                self.set_update_phase(UpdatePhase::Restarting);
-                self.exit = Some(Exit::HandOver(version));
             }
             Err(error) => self.update_failed(&error),
         }
+    }
+
+    fn on_update_downloaded(&mut self, result: Result<Option<(Version, PathBuf)>, UpdateError>) {
+        match result {
+            Ok(None) => self.up_to_date(),
+            Ok(Some((version, installer))) => {
+                let version = version.to_string();
+                if let Err(error) = self.storage.save_update_attempt(&version) {
+                    return self.update_failed(&error.into());
+                }
+                self.update.available_version = Some(version);
+                self.installer = Some((installer, Instant::now() + UI_CLOSE_TIMEOUT));
+                self.set_update_phase(UpdatePhase::Restarting);
+            }
+            Err(error) => self.update_failed(&error),
+        }
+    }
+
+    fn up_to_date(&mut self) {
+        self.update.available_version = None;
+        self.set_update_phase(UpdatePhase::UpToDate);
     }
 
     // ----- Tasks -----
@@ -1330,7 +1356,7 @@ impl App {
             TaskResult::Login { .. }
                 | TaskResult::Devices(_)
                 | TaskResult::UpdateChecked(_)
-                | TaskResult::UpdateInstalled(_)
+                | TaskResult::UpdateDownloaded(_)
         );
         if epoch != self.epoch && !global {
             return; // de uma conta que já saiu
@@ -1390,8 +1416,8 @@ impl App {
                 self.devices = devices.clone();
                 self.broadcast(&IpcEvent::DevicesUpdated(devices));
             }
-            TaskResult::UpdateChecked(result) => self.on_update_result(false, result),
-            TaskResult::UpdateInstalled(result) => self.on_update_result(true, result),
+            TaskResult::UpdateChecked(result) => self.on_update_checked(result),
+            TaskResult::UpdateDownloaded(result) => self.on_update_downloaded(result),
             TaskResult::LatestMessages(Err(message))
             | TaskResult::OlderMessages(Err(message))
             | TaskResult::Sent(Err(message))

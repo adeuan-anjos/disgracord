@@ -1,4 +1,4 @@
-//! Ícone na bandeja do sistema, desenhado em memória, e seu menu.
+//! Ícone na bandeja do sistema (a marca com o ponto do estado) e seu menu.
 //!
 //! Tudo roda em uma thread com janela oculta. A aplicação envia o estado com
 //! [`Tray::set_state`] e recebe [`TrayCommand`].
@@ -6,9 +6,11 @@
 use std::cell::RefCell;
 use std::io;
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 
+use image::RgbaImage;
+use image::imageops::{FilterType, resize};
 use tokio::sync::mpsc::UnboundedSender;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -76,32 +78,69 @@ impl TrayState {
     }
 }
 
-/// Disco colorido com borda suave e, se houver não lidas, um ponto claro no
-/// canto. Devolve BGRA de cima para baixo, com alfa não pré-multiplicado.
+/// A marca em RGBA com a cor multiplicada pelo alfa, para que os cantos
+/// transparentes não escureçam o contorno ao reduzir. Decodificada uma vez.
+static BRAND: LazyLock<RgbaImage> = LazyLock::new(|| {
+    let mut image = image::load_from_memory(include_bytes!("../../../assets/tray-32.png"))
+        .expect("a marca embutida é um PNG válido")
+        .into_rgba8();
+    for pixel in image.pixels_mut() {
+        let [r, g, b, a] = pixel.0;
+        let multiply = |c: u8| (u16::from(c) * u16::from(a) / 255) as u8;
+        pixel.0 = [multiply(r), multiply(g), multiply(b), a];
+    }
+    image
+});
+
+/// Ponto sobre a marca, em frações do lado do ícone.
+struct Dot {
+    center: (f32, f32),
+    radius: f32,
+    color: Color,
+}
+
+impl Dot {
+    /// Quanto do pixel fica dentro do ponto, com `margin` a mais de raio.
+    fn coverage(&self, x: f32, y: f32, size: f32, margin: f32) -> f32 {
+        let (dx, dy) = (x - self.center.0 * size, y - self.center.1 * size);
+        ((self.radius + margin) * size + 0.5 - dx.hypot(dy)).clamp(0.0, 1.0)
+    }
+}
+
+/// A marca com o ponto do estado embaixo à direita e, se houver não lidas,
+/// outro em cima. Devolve BGRA de cima para baixo, com alfa não
+/// pré-multiplicado.
 fn render_icon(size: u32, state: TrayState) -> Vec<u8> {
-    const DOT: Color = [0xFF, 0xD1, 0x4A];
-    let s = size as f32;
-    let coverage = |x: f32, y: f32, cx: f32, cy: f32, radius: f32| {
-        (radius + 0.5 - ((x - cx).powi(2) + (y - cy).powi(2)).sqrt()).clamp(0.0, 1.0)
+    /// Vão transparente que separa cada ponto da marca.
+    const GAP: f32 = 0.06;
+    let status = Dot {
+        center: (0.82, 0.82),
+        radius: 0.17,
+        color: state.color(),
     };
+    let unread = state.unread.then_some(Dot {
+        center: (0.86, 0.14),
+        radius: 0.13,
+        color: [0xFF, 0xD1, 0x4A],
+    });
+    let brand = resize(&*BRAND, size, size, FilterType::Triangle);
+    let s = size as f32;
     let mut pixels = Vec::with_capacity((size * size * 4) as usize);
-    for row in 0..size {
-        for column in 0..size {
-            let (x, y) = (column as f32 + 0.5, row as f32 + 0.5);
-            let mut alpha = coverage(x, y, s / 2.0, s / 2.0, s * 0.44);
-            let mut color = state.color();
-            if state.unread {
-                let (cx, cy) = (s * 0.76, s * 0.24);
-                // Um vão transparente separa o ponto do disco.
-                alpha *= 1.0 - coverage(x, y, cx, cy, s * 0.29);
-                let dot = coverage(x, y, cx, cy, s * 0.21);
-                if dot > alpha {
-                    (alpha, color) = (dot, DOT);
-                }
+    for (column, row, pixel) in brand.enumerate_pixels() {
+        let (x, y) = (column as f32 + 0.5, row as f32 + 0.5);
+        // Contas com a cor multiplicada pelo alfa, de 0 a 255.
+        let mut rgba = pixel.0.map(f32::from);
+        for dot in [Some(&status), unread.as_ref()].into_iter().flatten() {
+            let keep = 1.0 - dot.coverage(x, y, s, GAP);
+            let inside = dot.coverage(x, y, s, 0.0);
+            let [r, g, b] = dot.color.map(f32::from);
+            for (channel, dot) in rgba.iter_mut().zip([r, g, b, 255.0]) {
+                *channel = *channel * keep + dot * inside;
             }
-            let [r, g, b] = color;
-            pixels.extend_from_slice(&[b, g, r, (alpha * 255.0).round() as u8]);
         }
+        let [r, g, b, a] = rgba;
+        let straight = |c: f32| (c * 255.0 / a.max(1.0)).round() as u8;
+        pixels.extend_from_slice(&[straight(b), straight(g), straight(r), a.round() as u8]);
     }
     pixels
 }
@@ -468,7 +507,7 @@ mod tests {
     }
 
     #[test]
-    fn icon_shows_state_and_unread_dot() {
+    fn icon_shows_the_brand_state_and_unread_dot() {
         let online = TrayState {
             online: true,
             ..TrayState::default()
@@ -486,7 +525,12 @@ mod tests {
             let icons = states.map(|s| render_icon(size as u32, s));
             for (icon, state) in icons.iter().zip(states) {
                 let [r, g, b] = state.color();
-                assert_eq!(pixel(icon, size, size / 2, size / 2), [b, g, r, 255]);
+                let dot = size * 25 / 32;
+                assert_eq!(pixel(icon, size, dot, dot), [b, g, r, 255]);
+                // O estado não muda a marca.
+                let center = pixel(icon, size, size / 2, size / 2);
+                assert_eq!(center[3], 255);
+                assert_eq!(center, pixel(&icons[0], size, size / 2, size / 2));
                 assert_eq!(pixel(icon, size, 0, 0)[3], 0, "canto transparente");
             }
             let unread = TrayState {
@@ -496,11 +540,10 @@ mod tests {
             let dot = pixel(
                 &render_icon(size as u32, unread),
                 size,
-                size * 3 / 4,
-                size / 4,
+                size * 26 / 32,
+                size * 6 / 32,
             );
-            assert_eq!(dot[3], 255);
-            assert_ne!(dot, pixel(&icons[1], size, size * 3 / 4, size / 4));
+            assert_eq!(dot, [0x4A, 0xD1, 0xFF, 255]);
         }
     }
 

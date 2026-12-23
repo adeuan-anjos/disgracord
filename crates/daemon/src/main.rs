@@ -1,7 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! `disgracord-daemon.exe`: inicialização, instância única e atualização.
 
-use std::ffi::OsString;
 use std::fs::File;
 use std::process::{Command, ExitCode};
 use std::sync::Mutex;
@@ -9,14 +8,13 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use disgracord_audio::platform::{ResourceMeter, disable_power_throttling};
-use disgracord_daemon::app::{App, AppOptions, Exit};
+use disgracord_daemon::app::{App, AppOptions, Exit, UI_EXE};
 use disgracord_daemon::ipc::{IpcError, IpcServer, pipe_name};
 use disgracord_daemon::storage::Storage;
 use disgracord_daemon::tray::TrayCommand;
-use disgracord_daemon::updater::{Startup, VersionStore, hand_over};
-use semver::Version;
+use disgracord_daemon::updater::launch_installer;
 use tokio::sync::mpsc;
-use tokio::time::{Instant, sleep};
+use tokio::time::sleep;
 use tracing::Level;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::filter_fn;
@@ -26,17 +24,12 @@ use windows::Win32::System::Console::{
     ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE,
 };
 
-/// Quanto o novo daemon espera o antigo soltar o pipe.
-const PIPE_RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
-
 const USAGE: &str = "\
 Uso: disgracord-daemon [opções]
   --no-tray          não mostra o ícone na bandeja
   --print-stats      imprime RAM privada e CPU a cada segundo
   --seconds <N>      encerra sozinho após N segundos
-  --profile <nome>   usa pasta de dados e pipe separados (testes)
-  --verify-update    uso interno: primeira execução após atualizar
-  --update-failed    uso interno: a atualização foi desfeita";
+  --profile <nome>   usa pasta de dados e pipe separados (testes)";
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Args {
@@ -44,8 +37,6 @@ struct Args {
     print_stats: bool,
     seconds: Option<u64>,
     profile: Option<String>,
-    verify_update: bool,
-    update_failed: bool,
 }
 
 impl Args {
@@ -57,8 +48,6 @@ impl Args {
             match arg.as_str() {
                 "--no-tray" => parsed.no_tray = true,
                 "--print-stats" => parsed.print_stats = true,
-                "--verify-update" => parsed.verify_update = true,
-                "--update-failed" => parsed.update_failed = true,
                 "--seconds" => parsed.seconds = Some(value()?.parse()?),
                 "--profile" => {
                     let profile = value()?;
@@ -75,19 +64,6 @@ impl Args {
             }
         }
         Ok(parsed)
-    }
-
-    /// Argumentos a repetir ao trocar de versão.
-    fn for_relaunch(&self) -> Vec<OsString> {
-        let mut args = Vec::new();
-        if self.no_tray {
-            args.push("--no-tray".into());
-        }
-        if let Some(profile) = &self.profile {
-            args.push("--profile".into());
-            args.push(profile.into());
-        }
-        args
     }
 }
 
@@ -161,10 +137,10 @@ fn run(args: Args) -> anyhow::Result<()> {
 
 async fn run_async(args: Args, storage: Storage) -> anyhow::Result<()> {
     let pipe = pipe_name(args.profile.as_deref())?;
-    let server = match bind(&pipe, args.verify_update).await {
+    let server = match IpcServer::bind(&pipe) {
         Ok(server) => server,
         // Outro daemon já cuida de tudo: sair é o resultado esperado.
-        Err(IpcError::AlreadyRunning) if !args.verify_update => return Ok(()),
+        Err(IpcError::AlreadyRunning) => return Ok(()),
         Err(error) => return Err(error.into()),
     };
     // Depois da instância única, para não apagar o log de quem está rodando.
@@ -173,22 +149,7 @@ async fn run_async(args: Args, storage: Storage) -> anyhow::Result<()> {
         tracing::warn!(%error, "EcoQoS não pôde ser desativado");
     }
 
-    let version: Version = env!("CARGO_PKG_VERSION").parse()?;
-    let versions = VersionStore::new(storage.root());
-    let mut update_failed = args.update_failed;
-    match versions.startup(&version, args.verify_update)? {
-        Startup::Continue => {}
-        Startup::RolledBack => {
-            tracing::warn!("atualização não confirmada foi desfeita");
-            update_failed = true;
-        }
-        Startup::Redirect(exe) => {
-            drop(server);
-            Command::new(exe).args(args.for_relaunch()).spawn()?;
-            return Ok(());
-        }
-    }
-    tracing::info!(%version, "daemon iniciado");
+    tracing::info!(version = env!("CARGO_PKG_VERSION"), "daemon iniciado");
 
     let (command_sender, commands) = mpsc::unbounded_channel();
     if args.print_stats {
@@ -205,32 +166,21 @@ async fn run_async(args: Args, storage: Storage) -> anyhow::Result<()> {
         storage,
         server,
         tray: !args.no_tray,
-        update_failed,
+        auto_update: args.profile.is_none(),
         commands,
         command_sender,
     })
     .await?;
 
-    if let Exit::HandOver(new) = exit {
-        let own = std::env::current_exe()?;
-        let args = args.for_relaunch();
-        let healthy = hand_over(&versions, &new, &version, &pipe, &own, &args).await?;
-        tracing::info!(%new, healthy, "troca de versão concluída");
-    }
-    Ok(())
-}
-
-/// Ao verificar uma atualização, espera o daemon antigo soltar o pipe.
-async fn bind(pipe: &str, wait: bool) -> Result<IpcServer, IpcError> {
-    let deadline = Instant::now() + PIPE_RELEASE_TIMEOUT;
-    loop {
-        match IpcServer::bind(pipe) {
-            Err(IpcError::AlreadyRunning) if wait && Instant::now() < deadline => {
-                sleep(Duration::from_millis(100)).await;
-            }
-            result => return result,
+    if let Exit::Install(installer) = exit {
+        tracing::info!("instalando a atualização");
+        if let Err(error) = launch_installer(&installer) {
+            // Sem isto, o programa só sumiria da tela.
+            let _ = Command::new(std::env::current_exe()?.with_file_name(UI_EXE)).spawn();
+            return Err(error).context("o instalador não iniciou");
         }
     }
+    Ok(())
 }
 
 async fn print_stats(mut meter: ResourceMeter) {
@@ -260,10 +210,10 @@ mod tests {
     #[test]
     fn arguments() {
         let args = parse(&["--no-tray", "--print-stats", "--seconds", "5"]).unwrap();
-        assert!(args.no_tray && args.print_stats && !args.verify_update);
+        assert!(args.no_tray && args.print_stats);
         assert_eq!(args.seconds, Some(5));
         let args = parse(&["--profile", "teste-1", "--no-tray"]).unwrap();
-        assert_eq!(args.for_relaunch(), ["--no-tray", "--profile", "teste-1"]);
+        assert_eq!(args.profile.as_deref(), Some("teste-1"));
         for bad in [
             &["--x"][..],
             &["--seconds"],

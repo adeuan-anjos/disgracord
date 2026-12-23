@@ -19,11 +19,12 @@ use coss_gpui::{
     Separator, Spinner, Theme, ToastType, ToastViewport,
 };
 use disgracord_protocol::ipc::{
-    ConnectionState, DaemonSnapshot, IpcCommand, IpcEvent, ToastLevel, UiState,
+    ConnectionState, DaemonSnapshot, IpcCommand, IpcEvent, ToastLevel, UiState, UpdatePhase,
 };
 
 use crate::TITLE;
 use crate::admin::Admin;
+use crate::brand::brand;
 use crate::chat::{Attachment, History, PendingSend, Viewer};
 use crate::ipc::{Daemon, Link};
 use crate::lifecycle::{Grace, fullscreen_app_running};
@@ -42,7 +43,6 @@ const FULLSCREEN_POLL: Duration = Duration::from_secs(3);
 pub enum LinkState {
     Starting,
     Online,
-    Updating,
     Offline(String),
 }
 
@@ -61,7 +61,8 @@ pub struct Root {
     pub daemon: Daemon,
     pub model: Model,
     link: LinkState,
-    daemon_version: Option<String>,
+    /// Já recebeu um snapshot do daemon.
+    connected_once: bool,
 
     pub store: Rc<RefCell<Store>>,
     pub history: Entity<History>,
@@ -157,7 +158,7 @@ impl Root {
             daemon,
             model: Model::default(),
             link: LinkState::Starting,
-            daemon_version: None,
+            connected_once: false,
             store,
             history,
             restore_scroll: None,
@@ -239,24 +240,16 @@ impl Root {
     fn on_link(&mut self, link: Link, window: &mut Window, cx: &mut Context<Self>) {
         match link {
             Link::Connected(welcome) => {
-                let first = self.daemon_version.is_none();
-                let updated = self
-                    .daemon_version
-                    .replace(welcome.daemon_version.clone())
-                    .is_some_and(|old| old != welcome.daemon_version);
+                let first = !std::mem::replace(&mut self.connected_once, true);
                 self.link = LinkState::Online;
                 self.apply_snapshot(welcome.snapshot, first, window, cx);
-                if updated {
-                    let message = format!(
-                        "Atualizado para a versão {}. Reabra a janela para usar a nova interface.",
-                        welcome.daemon_version
-                    );
-                    toast(ToastType::Success, message, cx);
+                // Ao abrir: se houver versão nova, o daemon já a instala.
+                if first && !self.model.settings.update_repo.is_empty() {
+                    self.send(IpcCommand::CheckForUpdate);
                 }
             }
             Link::Event(event) => return self.on_event(*event, window, cx),
             Link::Offline(reason) => self.disconnected(LinkState::Offline(reason), window, cx),
-            Link::Updating => self.disconnected(LinkState::Updating, window, cx),
         }
         cx.notify();
     }
@@ -328,7 +321,14 @@ impl Root {
                 self.admin.loading = false;
                 self.model.users = Some(users);
             }
-            IpcEvent::UpdateStatus(update) => self.model.update = update,
+            IpcEvent::UpdateStatus(update) => {
+                let restarting = update.phase == UpdatePhase::Restarting;
+                self.model.update = update;
+                // O instalador só roda depois que a janela fecha, e a reabre.
+                if restarting {
+                    self.close(window, cx);
+                }
+            }
             IpcEvent::Toast { level, message } => {
                 let kind = match level {
                     ToastLevel::Info => ToastType::Info,
@@ -491,6 +491,8 @@ impl Root {
             .pr(px(TOTAL_WIDTH + 4.))
             .bg(theme.sidebar)
             .window_control_area(WindowControlArea::Drag)
+            .gap(px(8.))
+            .child(brand(20., window))
             .child(crate::widgets::heading(TITLE).flex_1())
             .child(div().occlude().child(icon_button(
                 "toggle-theme",
@@ -550,7 +552,6 @@ impl Root {
         match &self.link {
             LinkState::Online => None,
             LinkState::Starting => Some(waiting("Iniciando o Disgraçord…")),
-            LinkState::Updating => Some(waiting("Instalando a atualização…")),
             LinkState::Offline(reason) => Some(
                 div()
                     .size_full()
@@ -591,7 +592,7 @@ impl Root {
                     .flex()
                     .flex_1()
                     .min_h_0()
-                    .child(self.sidebar(cx))
+                    .child(self.sidebar(window, cx))
                     .child(Separator::vertical())
                     .child(self.chat(window, cx)),
             )
@@ -604,7 +605,7 @@ impl Render for Root {
         let theme = *cx.theme();
         let content = match self.link_screen(cx) {
             Some(screen) => screen,
-            None if self.model.account.is_none() => self.onboarding_screen(cx),
+            None if self.model.account.is_none() => self.onboarding_screen(window, cx),
             None => self.main_screen(window, cx),
         };
         let viewer = self.viewer_layer(window, cx);

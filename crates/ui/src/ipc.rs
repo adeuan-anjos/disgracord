@@ -8,13 +8,11 @@ use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::process::Command;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use disgracord_protocol::ipc::{
     FrameError, IPC_PROTOCOL_VERSION, IpcCommand, IpcEvent, IpcHello, IpcVersionMismatch,
-    IpcWelcome, UpdatePhase, decode_frame, encode_frame, frame_len,
+    IpcWelcome, decode_frame, encode_frame, frame_len,
 };
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
@@ -41,8 +39,6 @@ const RETRY: Duration = Duration::from_millis(100);
 const SETTLE: Duration = Duration::from_millis(50);
 /// Quanto esperar o daemon abrir o pipe antes de avisar a pessoa.
 const START_TIMEOUT: Duration = Duration::from_secs(3);
-/// Quanto a troca de versão do daemon pode levar, contando a volta atrás.
-const UPDATE_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, thiserror::Error)]
 pub enum IpcError {
@@ -69,8 +65,6 @@ pub enum Link {
     Event(Box<IpcEvent>),
     /// Sem daemon. As tentativas continuam.
     Offline(String),
-    /// O daemon está trocando de versão.
-    Updating,
 }
 
 enum Request {
@@ -155,18 +149,12 @@ impl Worker {
                     if self.links.send(Link::Connected(welcome)).await.is_err() {
                         return;
                     }
-                    let updating = match self.serve(pipe).await {
-                        Ok(updating) => updating,
-                        Err(Closed) => return,
-                    };
+                    if let Err(Closed) = self.serve(pipe).await {
+                        return;
+                    }
                     start = false;
-                    reported = !updating;
-                    deadline = Instant::now() + UPDATE_TIMEOUT;
-                    let link = if updating {
-                        Link::Updating
-                    } else {
-                        Link::Offline("O serviço do Disgraçord foi encerrado.".into())
-                    };
+                    reported = true;
+                    let link = Link::Offline("O serviço do Disgraçord foi encerrado.".into());
                     let _ = self.links.send(link).await;
                     continue;
                 }
@@ -212,18 +200,13 @@ impl Worker {
         }
     }
 
-    /// Atende até o daemon desconectar. Devolve se foi para atualizar.
-    async fn serve(&mut self, pipe: NamedPipeClient) -> Result<bool, Closed> {
+    /// Atende até o daemon desconectar.
+    async fn serve(&mut self, pipe: NamedPipeClient) -> Result<(), Closed> {
         // Só o número: o handle vive em `reader`/`writer` até o fim da função.
         let raw = pipe.as_raw_handle() as usize;
         let (reader, mut writer) = split(pipe);
-        let updating = Arc::new(AtomicBool::new(false));
         // Task própria: a leitura de um frame não pode ser cancelada no meio.
-        let mut events = tokio::spawn(read_events(
-            reader,
-            self.links.clone(),
-            Arc::clone(&updating),
-        ));
+        let mut events = tokio::spawn(read_events(reader, self.links.clone()));
         loop {
             let request = tokio::select! {
                 _ = &mut events => break,
@@ -263,19 +246,12 @@ impl Worker {
                 },
             }
         }
-        Ok(updating.load(Ordering::Relaxed))
+        Ok(())
     }
 }
 
-async fn read_events(
-    mut reader: ReadHalf<NamedPipeClient>,
-    links: async_channel::Sender<Link>,
-    updating: Arc<AtomicBool>,
-) {
+async fn read_events(mut reader: ReadHalf<NamedPipeClient>, links: async_channel::Sender<Link>) {
     while let Ok(event) = read_frame::<IpcEvent>(&mut reader).await {
-        if let IpcEvent::UpdateStatus(update) = &event {
-            updating.store(update.phase == UpdatePhase::Restarting, Ordering::Relaxed);
-        }
         if links.send(Link::Event(Box::new(event))).await.is_err() {
             return;
         }

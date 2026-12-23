@@ -14,6 +14,7 @@ use disgracord_protocol::ParticipantState;
 use disgracord_protocol::ipc::{ConnectionState, IpcCommand};
 
 use crate::app::{Root, connection_label};
+use crate::brand::brand;
 use crate::widgets::{
     caption, column, heading, icon_button, level_bar, mic_icon, on_value, row, sound_icon,
     speaking_avatar,
@@ -24,13 +25,13 @@ const WIDTH: f32 = 252.;
 const ROW_WIDTH: f32 = WIDTH - 32.;
 
 impl Root {
-    pub fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub fn sidebar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         column(0.)
             .w(px(WIDTH))
             .h_full()
             .flex_shrink_0()
             .bg(cx.theme().sidebar)
-            .child(self.squad_header(cx))
+            .child(self.squad_header(window, cx))
             .child(Separator::horizontal())
             .child(
                 ScrollArea::new("sidebar-people")
@@ -44,7 +45,7 @@ impl Root {
             .child(self.local_controls(cx))
     }
 
-    fn squad_header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn squad_header(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let domain = self
             .model
             .account
@@ -65,9 +66,13 @@ impl Root {
         column(8.)
             .p(px(16.))
             .child(
-                column(2.)
-                    .child(heading("Squad"))
-                    .child(caption(domain, cx).truncate()),
+                row(10.).child(brand(36., window)).child(
+                    column(2.)
+                        .flex_1()
+                        .min_w_0()
+                        .child(heading("Squad"))
+                        .child(caption(domain, cx).truncate()),
+                ),
             )
             .child(
                 row(6.)

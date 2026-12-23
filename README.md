@@ -17,16 +17,14 @@ Medido com o build de release em um Ryzen 9 9950X3D. A CPU em chamada varia com 
 
 Requer Windows 10 ou 11 de 64 bits.
 
-1. Em [**Releases**](https://github.com/adeuan-anjos/disgracord/releases/latest), baixe `disgracord-v<versão>-windows-x64.zip` e `SHA256SUMS.txt`.
-2. Confira o arquivo no PowerShell. O resultado precisa ser igual ao de `SHA256SUMS.txt`:
+1. Em [**Releases**](https://github.com/adeuan-anjos/disgracord/releases/latest), baixe `Disgracord-Setup-v<versão>.exe`.
+2. Execute. Não precisa de administrador: ele instala em `%LOCALAPPDATA%\Programs\Disgraçord` e cria os atalhos no Menu Iniciar e, se você quiser, na área de trabalho.
 
-   ```powershell
-   Get-FileHash .\disgracord-v<versão>-windows-x64.zip
-   ```
+Os executáveis não têm certificado Authenticode, então o SmartScreen pode exibir um aviso: clique em **Mais informações** e em **Executar assim mesmo**. Para conferir o arquivo antes, compare `Get-FileHash .\Disgracord-Setup-v<versão>.exe` com o `SHA256SUMS.txt` da release.
 
-3. Extraia tudo para uma pasta sua, como `%LOCALAPPDATA%\Programs\Disgracord`, e abra `disgracord.exe`. Mantenha os dois executáveis juntos.
+Para remover, use **Aplicativos instalados** do Windows. Sua conta e suas preferências continuam em `%LOCALAPPDATA%\Disgracord`; apague essa pasta se não for voltar.
 
-Os executáveis não têm certificado Authenticode, então o SmartScreen pode exibir um aviso na primeira execução.
+Quem usava o `.zip` da v0.1.0 precisa executar o instalador uma vez: aquela versão não sabe se atualizar para este formato.
 
 ### Entrar com um convite
 
@@ -34,7 +32,11 @@ Peça um código `DG1-...` a quem administra o servidor e cole-o na tela inicial
 
 ### Atualizações automáticas
 
-O daemon procura versões novas em `adeuan-anjos/disgracord`. Para usar outro repositório, mude `update_repo` em `%LOCALAPPDATA%\Disgracord\config.toml` com o programa fechado; com o campo vazio (`""`), a busca fica desligada. Ele só instala pacotes assinados pela chave embutida no programa, nunca durante uma chamada, e volta à versão anterior se a nova não iniciar.
+Ao abrir, o programa procura uma versão nova em `adeuan-anjos/disgracord`, baixa o instalador, fecha, atualiza e reabre sozinho. Durante uma chamada ele não interrompe: mostra o botão **Atualizar agora**, que encerra a chamada e atualiza. Só são aceitos instaladores assinados pela chave embutida no programa.
+
+Se uma versão der problema, baixe a anterior em Releases e execute o instalador dela. A versão que o programa já tentou instalar sozinho não é reinstalada sem você clicar no botão.
+
+Para usar outro repositório, mude `update_repo` em `%LOCALAPPDATA%\Disgracord\config.toml` com o programa fechado; com o campo vazio (`""`), a busca fica desligada.
 
 ## Hospedar o servidor
 
@@ -50,13 +52,14 @@ O backend fica em [`server/`](server/) e roda na sua conta da Cloudflare. O pass
 | `crates/net` | WebRTC (`str0m`) com o Cloudflare Realtime SFU e sinalização |
 | `crates/protocol` | Mensagens entre daemon, interface e servidor |
 | `server/` | Worker e Durable Object: presença, convites, chat e proxy do SFU |
+| `installer/` | Instalador por usuário (Inno Setup) |
 | `tools/release-signer` | Assinatura offline das versões |
 
 ## Segurança
 
 - **Token da conta:** cifrado no disco com o Windows DPAPI, vinculado ao seu usuário do Windows.
 - **Named Pipe:** a ACL só dá acesso ao usuário que iniciou o daemon.
-- **Atualizações:** manifesto assinado com Ed25519 e pacote conferido por SHA-256. Versões iguais ou mais antigas são recusadas.
+- **Atualizações:** manifesto assinado com Ed25519 e instalador conferido por SHA-256. Versões iguais ou mais antigas são recusadas.
 - **Imagens:** o bucket R2 é privado, e o Worker só entrega arquivos a usuários autenticados.
 - **Segredos do servidor:** existem apenas como secrets do Worker. O banco guarda somente o hash dos tokens.
 
@@ -77,7 +80,7 @@ Pontos de partida para a leitura:
 
 - [`security.rs`](crates/daemon/src/security.rs): DPAPI e ACL
 - [`ipc.rs`](crates/daemon/src/ipc.rs): Named Pipe
-- [`updater.rs`](crates/daemon/src/updater.rs): assinatura, instalação e rollback
+- [`updater.rs`](crates/daemon/src/updater.rs): assinatura, download e execução do instalador
 - [`media.ts`](server/src/media.ts): acesso às imagens
 
 ## Gerar uma release
@@ -96,8 +99,8 @@ O arquivo da chave privada não é cifrado. Guarde-o fora do repositório, com u
 
 ### A cada versão
 
-1. Atualize `version` em `Cargo.toml` (`[workspace.package]`) e em `crates/ui/Cargo.toml`. O script recusa uma versão diferente da compilada, porque o updater a desfaria.
-2. Teste o pacote localmente. O resultado fica em `dist/`:
+1. Atualize `version` em `Cargo.toml` (`[workspace.package]`) e em `crates/ui/Cargo.toml`. O script recusa uma versão diferente da compilada.
+2. Teste o instalador localmente. O resultado fica em `dist/`:
 
    ```powershell
    .\scripts\release.ps1 -Version 0.2.0
@@ -109,12 +112,12 @@ O arquivo da chave privada não é cifrado. Guarde-o fora do repositório, com u
    .\scripts\release.ps1 -Version 0.2.0 -Repo dono/repositorio -SigningKey E:\chaves\disgracord.key -Publish
    ```
 
-O script audita o repositório, roda os testes, compila, confere se os executáveis não contêm caminhos da sua máquina, monta o `.zip`, assina o manifesto e publica. `-SkipTests` pula os testes e o clippy em builds locais. Se o Windows bloquear o script, use `powershell -ExecutionPolicy Bypass -File scripts\release.ps1 ...`.
+O script audita o repositório, roda os testes, compila, confere se os executáveis não contêm caminhos da sua máquina, gera o instalador, assina o manifesto e publica. `-SkipTests` pula os testes e o clippy em builds locais. O Inno Setup, usado no instalador, é baixado para `target/` na primeira vez. Se o Windows bloquear o script, use `powershell -ExecutionPolicy Bypass -File scripts\release.ps1 ...`.
 
 Para conferir uma release já baixada:
 
 ```powershell
-cargo run --release --manifest-path tools/release-signer/Cargo.toml -- verify --pubkey <chave-pública> --manifest manifest.json --sig manifest.json.sig --zip disgracord-v0.2.0-windows-x64.zip
+cargo run --release --manifest-path tools/release-signer/Cargo.toml -- verify --pubkey <chave-pública> --manifest manifest.json --sig manifest.json.sig --package Disgracord-Setup-v0.2.0.exe
 ```
 
 ## Licença

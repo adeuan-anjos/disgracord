@@ -48,8 +48,8 @@ enum Command {
         #[arg(long)]
         version: Version,
         #[arg(long)]
-        zip: PathBuf,
-        /// URL HTTPS do pacote; deve terminar com o nome do `.zip`.
+        package: PathBuf,
+        /// URL HTTPS do pacote; deve terminar com o nome dele.
         #[arg(long)]
         download_url: String,
         #[arg(long)]
@@ -66,7 +66,7 @@ enum Command {
         #[arg(long)]
         sig: PathBuf,
         #[arg(long)]
-        zip: PathBuf,
+        package: PathBuf,
     },
 }
 
@@ -92,7 +92,7 @@ fn main() -> Result<()> {
         Command::Sign {
             key,
             version,
-            zip,
+            package,
             download_url,
             notes,
             out_dir,
@@ -100,7 +100,7 @@ fn main() -> Result<()> {
             let manifest = sign(
                 &read_key(&key)?,
                 version,
-                &zip,
+                &package,
                 download_url,
                 notes,
                 &out_dir,
@@ -111,9 +111,9 @@ fn main() -> Result<()> {
             pubkey,
             manifest,
             sig,
-            zip,
+            package,
         } => {
-            let manifest = verify(&pubkey, &manifest, &sig, &zip)?;
+            let manifest = verify(&pubkey, &manifest, &sig, &package)?;
             println!("OK: {} {}", manifest.file, manifest.version);
         }
     }
@@ -160,12 +160,12 @@ fn read_key(path: &Path) -> Result<SigningKey> {
 fn sign(
     key: &SigningKey,
     version: Version,
-    zip: &Path,
+    package: &Path,
     download_url: String,
     notes: Option<String>,
     out_dir: &Path,
 ) -> Result<Manifest> {
-    let file = zip
+    let file = package
         .file_name()
         .and_then(|name| name.to_str())
         .context("nome de pacote inválido")?
@@ -183,8 +183,8 @@ fn sign(
         "--download-url precisa ser HTTPS e terminar com /{file}"
     );
     ensure!(
-        fs::metadata(zip)
-            .with_context(|| format!("não foi possível ler {}", zip.display()))?
+        fs::metadata(package)
+            .with_context(|| format!("não foi possível ler {}", package.display()))?
             .len()
             <= MAX_PACKAGE,
         "o pacote passa do limite de 128 MiB do updater"
@@ -192,7 +192,7 @@ fn sign(
     let manifest = Manifest {
         version,
         file,
-        sha256: file_sha256(zip)?,
+        sha256: file_sha256(package)?,
         download_url,
         notes,
     };
@@ -208,7 +208,7 @@ fn sign(
     Ok(manifest)
 }
 
-fn verify(pubkey: &str, manifest: &Path, sig: &Path, zip: &Path) -> Result<Manifest> {
+fn verify(pubkey: &str, manifest: &Path, sig: &Path, package: &Path) -> Result<Manifest> {
     let key = decode_hex(pubkey.trim())
         .and_then(|bytes| VerifyingKey::from_bytes(&bytes).ok())
         // A chave zerada do marcador é fraca e aceitaria assinaturas forjadas.
@@ -222,12 +222,12 @@ fn verify(pubkey: &str, manifest: &Path, sig: &Path, zip: &Path) -> Result<Manif
         .context("a assinatura do manifesto é inválida")?;
     let manifest: Manifest = serde_json::from_slice(&bytes).context("manifesto inválido")?;
     ensure!(
-        zip.file_name().and_then(|name| name.to_str()) == Some(manifest.file.as_str()),
+        package.file_name().and_then(|name| name.to_str()) == Some(manifest.file.as_str()),
         "o manifesto é de outro arquivo: {}",
         manifest.file
     );
     ensure!(
-        file_sha256(zip)?.eq_ignore_ascii_case(&manifest.sha256),
+        file_sha256(package)?.eq_ignore_ascii_case(&manifest.sha256),
         "o SHA-256 do pacote não corresponde ao manifesto"
     );
     Ok(manifest)
@@ -263,7 +263,7 @@ fn decode_hex(hex: &str) -> Option<[u8; 32]> {
 mod tests {
     use super::*;
 
-    const ZIP: &str = "disgracord-v0.2.0-windows-x64.zip";
+    const PACKAGE: &str = "Disgracord-Setup-v0.2.0.exe";
 
     struct Release {
         dir: tempfile::TempDir,
@@ -280,7 +280,7 @@ mod tests {
                 &self.pubkey,
                 &self.path(MANIFEST_NAME),
                 &self.path(SIGNATURE_NAME),
-                &self.path(ZIP),
+                &self.path(PACKAGE),
             )
         }
 
@@ -291,14 +291,14 @@ mod tests {
 
     fn signed_release() -> Release {
         let dir = tempfile::tempdir().unwrap();
-        let (key, zip) = (dir.path().join("release.key"), dir.path().join(ZIP));
-        fs::write(&zip, b"conteudo do pacote").unwrap();
+        let (key, package) = (dir.path().join("release.key"), dir.path().join(PACKAGE));
+        fs::write(&package, b"conteudo do pacote").unwrap();
         let pubkey = keygen(&key).unwrap();
         sign(
             &read_key(&key).unwrap(),
             Version::new(0, 2, 0),
-            &zip,
-            format!("https://github.com/dono/repo/releases/download/v0.2.0/{ZIP}"),
+            &package,
+            format!("https://github.com/dono/repo/releases/download/v0.2.0/{PACKAGE}"),
             Some("Notas com acentuação".into()),
             dir.path(),
         )
@@ -311,13 +311,13 @@ mod tests {
         let release = signed_release();
         let manifest = release.verify().unwrap();
         assert_eq!(manifest.version, Version::new(0, 2, 0));
-        assert_eq!(manifest.file, ZIP);
+        assert_eq!(manifest.file, PACKAGE);
         assert_eq!(fs::read(release.path(SIGNATURE_NAME)).unwrap().len(), 64);
         // Campos que o updater exige.
         let json: serde_json::Value =
             serde_json::from_slice(&fs::read(release.path(MANIFEST_NAME)).unwrap()).unwrap();
         assert_eq!(json["version"], "0.2.0");
-        assert_eq!(json["file"], ZIP);
+        assert_eq!(json["file"], PACKAGE);
         assert_eq!(json["sha256"].as_str().unwrap().len(), 64);
     }
 
@@ -338,7 +338,7 @@ mod tests {
     #[test]
     fn modified_package_is_refused() {
         let release = signed_release();
-        fs::write(release.path(ZIP), b"conteudo do pacotE").unwrap();
+        fs::write(release.path(PACKAGE), b"conteudo do pacotE").unwrap();
         assert!(release.error().contains("SHA-256"));
     }
 
@@ -369,15 +369,15 @@ mod tests {
     #[test]
     fn download_url_must_be_https_and_match_the_package() {
         let dir = tempfile::tempdir().unwrap();
-        let zip = dir.path().join(ZIP);
-        fs::write(&zip, b"x").unwrap();
+        let package = dir.path().join(PACKAGE);
+        fs::write(&package, b"x").unwrap();
         let key = SigningKey::from_bytes(&[7; 32]);
         for url in [
-            format!("http://exemplo.com/{ZIP}"),
-            "https://exemplo.com/outro.zip".into(),
+            format!("http://exemplo.com/{PACKAGE}"),
+            "https://exemplo.com/outro.exe".into(),
         ] {
             let version = Version::new(0, 2, 0);
-            assert!(sign(&key, version, &zip, url, None, dir.path()).is_err());
+            assert!(sign(&key, version, &package, url, None, dir.path()).is_err());
         }
         assert!(!dir.path().join(MANIFEST_NAME).exists());
     }

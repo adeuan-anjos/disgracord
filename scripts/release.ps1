@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-Compila, empacota, assina e (opcionalmente) publica uma versão do Disgraçord.
+Compila, gera o instalador, assina e (opcionalmente) publica uma versão do Disgraçord.
 
 .EXAMPLE
 .\scripts\release.ps1 -Version 0.2.0 -SkipTests
@@ -30,11 +30,12 @@ Set-StrictMode -Version 2.0
 
 $Root = Split-Path -Parent $PSScriptRoot
 $Tag = "v$Version"
-$PackageName = "disgracord-$Tag-windows-x64.zip"
+$PackageName = "Disgracord-Setup-$Tag.exe"
 $Dist = Join-Path $Root 'dist'
 $Package = Join-Path $Dist $PackageName
 $SignerManifest = Join-Path $Root 'tools\release-signer\Cargo.toml'
 $UiManifest = Join-Path $Root 'crates\ui\Cargo.toml'
+$InnoDir = Join-Path $Root 'target\tools\inno-7.1.0'
 
 function Write-Step([string]$Text) {
     Write-Host "==> $Text" -ForegroundColor Cyan
@@ -88,6 +89,26 @@ function Assert-NoLocalPath([string]$Exe, [string[]]$Paths) {
     }
 }
 
+# Inno Setup oficial e portátil, dentro de target\: não instala nada no Windows.
+function Get-InnoCompiler {
+    $compiler = Join-Path $InnoDir 'ISCC.exe'
+    if (Test-Path -LiteralPath $compiler) { return $compiler }
+    Write-Step 'Baixando o Inno Setup 7.1.0'
+    New-Item -ItemType Directory -Force $InnoDir | Out-Null
+    $setup = Join-Path $InnoDir 'compiler-setup.exe'
+    $ProgressPreference = 'SilentlyContinue'
+    Invoke-WebRequest -UseBasicParsing 'https://github.com/jrsoftware/issrc/releases/download/is-7_1_0/innosetup-7.1.0-x64.exe' -OutFile $setup
+    if ((Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash -ne '0362A383ED217D4C4239B5933866DD96D3EB2102737DA92F80F6057A4B40DF2F') {
+        throw 'O download do Inno Setup não tem o hash esperado.'
+    }
+    $arguments = @('/PORTABLE=1', '/CURRENTUSER', '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', "/DIR=`"$InnoDir`"")
+    $process = Start-Process -FilePath $setup -ArgumentList $arguments -PassThru -Wait
+    if ($process.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $compiler)) {
+        throw 'O preparo do Inno Setup falhou.'
+    }
+    return $compiler
+}
+
 $savedFlags = $env:CARGO_ENCODED_RUSTFLAGS
 $savedCl = $env:CL
 Push-Location $Root
@@ -99,10 +120,15 @@ try {
         Invoke-Native gh @('auth', 'status')
     }
 
-    # O updater só confirma a troca se o daemon novo informar esta versão.
+    # Com outra versão no executável, o updater ofereceria a mesma release sempre.
     $daemonVersion = Get-PackageVersion (Join-Path $Root 'Cargo.toml') 'disgracord-daemon'
     if ($daemonVersion -ne $Version) {
         throw "O Cargo.toml da raiz está em $daemonVersion. Mude [workspace.package] version para $Version antes da release."
+    }
+
+    $uiVersion = Get-PackageVersion $UiManifest 'disgracord-ui'
+    if ($uiVersion -ne $Version) {
+        throw "crates/ui/Cargo.toml está em $uiVersion. Mude version para $Version antes da release."
     }
 
     if ($SigningKey) {
@@ -135,6 +161,8 @@ try {
         Write-Step 'Testes e clippy'
         Invoke-Native cargo @('test', '--workspace')
         Invoke-Native cargo @('clippy', '--workspace', '--all-targets', '--', '-D', 'warnings')
+        Invoke-Native cargo @('test', '--manifest-path', $UiManifest)
+        Invoke-Native cargo @('clippy', '--manifest-path', $UiManifest, '--all-targets', '--', '-D', 'warnings')
     }
 
     Write-Step 'Compilando em release'
@@ -155,50 +183,30 @@ try {
 
     # Pasta separada: estas flags invalidariam o cache do desenvolvimento.
     Invoke-Native cargo @('build', '--release', '--locked', '-p', 'disgracord-daemon', '--target-dir', 'target\dist')
-    $executables = @((Join-Path $Root 'target\dist\release\disgracord-daemon.exe'))
+    Invoke-Native cargo @('build', '--release', '--locked', '--manifest-path', $UiManifest, '--target-dir', 'target\dist-ui')
+    $daemonExe = Join-Path $Root 'target\dist\release\disgracord-daemon.exe'
+    $uiExe = Join-Path $Root 'target\dist-ui\release\disgracord.exe'
 
-    $uiProblem = $null
-    if (-not (Test-Path (Join-Path $Root 'crates\ui\src\main.rs'))) {
-        $uiProblem = 'crates/ui ainda não existe'
-    }
-    else {
-        & cargo build --release --locked --manifest-path $UiManifest --target-dir 'target\dist-ui'
-        if ($LASTEXITCODE -ne 0) {
-            $uiProblem = 'crates/ui não compilou'
-        }
-        else {
-            $executables += Join-Path $Root 'target\dist-ui\release\disgracord.exe'
-            $uiVersion = Get-PackageVersion $UiManifest 'disgracord-ui'
-            if ($uiVersion -ne $Version) { $uiProblem = "crates/ui está na versão $uiVersion" }
-        }
-    }
-    if ($uiProblem) {
-        if ($Publish) { throw "Não é possível publicar: $uiProblem." }
-        Write-Warning "$uiProblem; o pacote serve só para testes."
-    }
-
-    foreach ($exe in $executables) {
+    foreach ($exe in @($daemonExe, $uiExe)) {
         Assert-NoLocalPath $exe @($Root, $userHome, $cargoHome)
     }
 
     Write-Step "Montando $PackageName"
     New-Item -ItemType Directory -Force $Dist | Out-Null
-    # Só o que este script gera: um manifesto antigo não pode acompanhar um zip novo.
+    # Só o que este script gera: um manifesto antigo não pode acompanhar um instalador novo.
     foreach ($name in @($PackageName, 'manifest.json', 'manifest.json.sig', 'SHA256SUMS.txt')) {
         $old = Join-Path $Dist $name
         if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old }
     }
-    # O updater espera os executáveis na raiz do zip.
-    $files = $executables + (Join-Path $Root 'LICENSE') + (Join-Path $Root 'README.md')
-    Compress-Archive -LiteralPath $files -DestinationPath $Package -CompressionLevel Optimal
+    Invoke-Native (Get-InnoCompiler) @('/Qp', "/DAppVersion=$Version", "/DDaemonExe=$daemonExe", "/DUiExe=$uiExe", "/DOutputDir=$Dist", (Join-Path $Root 'installer\disgracord.iss'))
     $assets = @($Package)
 
     if ($SigningKey) {
         Write-Step 'Assinando o manifesto'
         $url = "https://github.com/$Repo/releases/download/$Tag/$PackageName"
-        Invoke-Native $signer @('sign', '--key', $SigningKey, '--version', $Version, '--zip', $Package, '--download-url', $url, '--out-dir', $Dist)
+        Invoke-Native $signer @('sign', '--key', $SigningKey, '--version', $Version, '--package', $Package, '--download-url', $url, '--out-dir', $Dist)
         $manifest = Join-Path $Dist 'manifest.json'
-        Invoke-Native $signer @('verify', '--pubkey', $publicKey, '--manifest', $manifest, '--sig', "$manifest.sig", '--zip', $Package)
+        Invoke-Native $signer @('verify', '--pubkey', $publicKey, '--manifest', $manifest, '--sig', "$manifest.sig", '--package', $Package)
         $assets += $manifest, "$manifest.sig"
     }
 

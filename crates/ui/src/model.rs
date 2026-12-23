@@ -118,16 +118,13 @@ impl Model {
     pub fn update_banner(&self) -> Option<(String, bool)> {
         let version = self.update.available_version.as_deref()?;
         Some(match &self.update.phase {
-            UpdatePhase::Available if self.voice.in_voice => (
-                format!("Versão {version} disponível. Saia da voz para atualizar."),
-                false,
-            ),
             UpdatePhase::Available => (format!("Versão {version} disponível."), true),
-            UpdatePhase::Downloading => (format!("Baixando a versão {version}…"), false),
-            UpdatePhase::Restarting => (format!("Instalando a versão {version}…"), false),
+            UpdatePhase::Downloading | UpdatePhase::Restarting => {
+                (format!("Atualizando para a versão {version}…"), false)
+            }
             UpdatePhase::Failed { message } => (
                 format!("A versão {version} não foi instalada: {message}."),
-                !self.voice.in_voice,
+                true,
             ),
             UpdatePhase::Idle | UpdatePhase::Checking | UpdatePhase::UpToDate => return None,
         })
@@ -430,13 +427,14 @@ mod tests {
     }
 
     #[test]
-    fn update_waits_for_the_call_to_end() {
+    fn update_can_be_applied_during_a_call() {
         let mut model = Model::default();
         assert_eq!(model.update_banner(), None);
         model.update.available_version = Some("2.0.0".into());
         model.update.phase = UpdatePhase::Available;
-        assert!(model.update_banner().unwrap().1);
         model.voice.in_voice = true;
+        assert!(model.update_banner().unwrap().1);
+        model.update.phase = UpdatePhase::Downloading;
         assert!(!model.update_banner().unwrap().1);
     }
 

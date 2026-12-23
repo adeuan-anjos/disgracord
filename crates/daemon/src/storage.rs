@@ -74,6 +74,15 @@ impl Storage {
         self.root.join("media-cache")
     }
 
+    /// Última versão cujo instalador foi executado.
+    pub fn update_attempt(&self) -> Option<String> {
+        std::fs::read_to_string(self.root.join("update-attempt")).ok()
+    }
+
+    pub fn save_update_attempt(&self, version: &str) -> io::Result<()> {
+        write_atomic(&self.root.join("update-attempt"), version.as_bytes())
+    }
+
     fn credentials_path(&self) -> PathBuf {
         self.root.join("credentials.dpapi")
     }

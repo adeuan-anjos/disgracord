@@ -1137,7 +1137,7 @@ dependencies = [
 
 [[package]]
 name = "disgracord-protocol"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64",
  "serde",
@@ -1147,12 +1147,13 @@ dependencies = [
 
 [[package]]
 name = "disgracord-ui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-channel",
  "coss-gpui",
  "disgracord-protocol",
+ "embed-resource",
  "image",
  "jiff 0.2.46",
  "mimalloc",

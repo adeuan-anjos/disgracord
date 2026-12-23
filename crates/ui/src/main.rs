@@ -4,6 +4,7 @@
 
 mod admin;
 mod app;
+mod brand;
 mod chat;
 mod clipboard;
 mod ipc;

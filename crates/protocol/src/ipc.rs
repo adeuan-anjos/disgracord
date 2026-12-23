@@ -408,7 +408,7 @@ pub enum UpdatePhase {
     UpToDate,
     Available,
     Downloading,
-    /// O daemon vai reiniciar; a interface deve reconectar.
+    /// O instalador vai rodar e reabrir o programa; a interface deve fechar.
     Restarting,
     Failed {
         message: String,
