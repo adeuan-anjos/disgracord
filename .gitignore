@@ -1,0 +1,36 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+
+# Local Cargo overrides (NEVER commit local D:\ paths)
+/.cargo/config.toml
+
+# Node / Cloudflare Worker
+/server/node_modules/
+/server/.cf/
+/server/.wrangler/
+/server/dist/
+/server/.dev.vars
+/server/.dev.vars.*
+/server/secrets*.json
+/server/secrets*.env
+
+# Local release keys & artifacts (NEVER commit Ed25519 private keys!)
+*.key
+*.pem
+*.sec
+/keys/
+/dist/
+/release/
+/tmp/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+*.log
+.vscode/
+.idea/
+
+/crates/ui/target/
+/crates/ui/.cargo/config.toml
+/tools/release-signer/target/

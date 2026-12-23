@@ -1,0 +1,67 @@
+[package]
+name = "disgracord-ui"
+version = "0.1.0"
+edition = "2024"
+description = "Interface do Disgraçord, feita sobre o coss-gpui"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "disgracord"
+path = "src/main.rs"
+
+[dependencies]
+disgracord-protocol = { path = "../protocol" }
+# Componentes e GPUI (re-exportado em `coss_gpui::kit`), fixados por tag. Sem
+# `media-foundation` nem `pdfium`: o chat só tem imagens.
+coss-gpui = { git = "https://github.com/adeuan-anjos/coss-gpui", tag = "v0.13.11", features = ["wic", "shell"] }
+anyhow = "1"
+async-channel = "2"
+image = { version = "0.25", default-features = false, features = ["bmp", "png", "jpeg", "webp"] }
+jiff = "0.2"
+# Só o cliente do Named Pipe, numa thread própria.
+tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros", "io-util"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+thiserror = "2"
+mimalloc = { version = "=0.1.52", default-features = false, features = ["win_direct_tls"] }
+
+[dependencies.windows]
+version = "0.62"
+features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+# Workspace próprio: mantém o GPUI fora do workspace da raiz.
+[workspace]
+resolver = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[profile.dev]
+debug = 0
+
+[profile.dev.package."*"]
+opt-level = 2
+
+# GPUI modificado, exigido pelo coss-gpui (o Cargo só aplica `[patch]` no
+# projeto que está sendo compilado).
+[patch.crates-io]
+gpui-pre = { git = "https://github.com/adeuan-anjos/gpui-anjos", branch = "main" }
+gpui-pre-windows = { git = "https://github.com/adeuan-anjos/gpui-anjos", branch = "main" }
+gpui-pre-apple = { git = "https://github.com/adeuan-anjos/gpui-anjos", branch = "main" }
+gpui-pre-wgpu = { git = "https://github.com/adeuan-anjos/gpui-anjos", branch = "main" }
+gpui-base = { git = "https://github.com/adeuan-anjos/gpui-anjos", branch = "main" }

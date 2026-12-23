@@ -1,0 +1,14 @@
+//! Motor headless do Disgraçord: voz, rede, credenciais, cache e atualização.
+//!
+//! O daemon é o único dono do estado. A interface conecta pelo Named Pipe
+//! ([`ipc`]), recebe um snapshot e envia comandos; nada aqui desenha janelas
+//! além do ícone da bandeja ([`tray`]).
+
+pub mod app;
+pub mod ipc;
+pub mod media;
+pub mod security;
+pub mod storage;
+pub mod tray;
+pub mod updater;
+pub mod voice_bridge;

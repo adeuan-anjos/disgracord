@@ -1,0 +1,433 @@
+//! O executável real, controlado pelo Named Pipe como a interface fará.
+//!
+//! Por padrão usa um Worker falso. Para conferir o contrato com o Worker de
+//! verdade, suba `wrangler dev` com um banco vazio e defina
+//! `DISGRACORD_TEST_SERVER` e `DISGRACORD_TEST_BOOTSTRAP`.
+
+mod harness;
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use disgracord_protocol::ipc::{ConnectionState, DaemonSnapshot, IpcCommand, IpcEvent, UiState};
+use disgracord_protocol::{ChatMessage, PROTOCOL_VERSION, ServerWsMessage};
+use futures_util::{SinkExt, StreamExt};
+use harness::{Daemon, send, until};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::broadcast;
+use tokio_tungstenite::tungstenite::Message;
+
+const SECRET: &str = "segredo-de-teste";
+const MEDIA_ID: &str = "midia-de-teste-0001";
+
+fn error_text(event: IpcEvent) -> Option<String> {
+    match event {
+        IpcEvent::Error { message } => Some(message),
+        _ => None,
+    }
+}
+
+fn message(event: IpcEvent) -> Option<ChatMessage> {
+    match event {
+        IpcEvent::MessageReceived(message) => Some(message),
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn single_instance_settings_and_clean_shutdown() {
+    let home = tempfile::tempdir().unwrap();
+    let mut daemon = Daemon::start(home.path(), "basic");
+    let (mut client, welcome) = daemon.connect().await;
+    assert_eq!(welcome.snapshot.account, None);
+    assert_eq!(welcome.snapshot.connection, ConnectionState::LoggedOut);
+
+    // Uma segunda instância sai sem erro e sem atrapalhar a primeira.
+    let profile = format!("it-basic-{}", std::process::id());
+    let mut second = Daemon::command(home.path(), &profile).spawn().unwrap();
+    let status = tokio::task::spawn_blocking(move || second.wait().unwrap())
+        .await
+        .unwrap();
+    assert!(status.success());
+
+    send(&mut client, IpcCommand::JoinVoice).await;
+    assert!(
+        until(&mut client, "erro sem conta", error_text)
+            .await
+            .contains("conta")
+    );
+    send(
+        &mut client,
+        IpcCommand::RedeemInvite {
+            invite_token: "DG1-lixo".to_owned().into(),
+            display_name: "Ana".into(),
+        },
+    )
+    .await;
+    until(&mut client, "convite inválido", error_text).await;
+
+    send(&mut client, IpcCommand::SetInputGain(1.5)).await;
+    send(&mut client, IpcCommand::SetVadThreshold(f32::MAX)).await;
+    send(
+        &mut client,
+        IpcCommand::SetUserVolume {
+            user_id: "u_1".into(),
+            volume: 0.25,
+        },
+    )
+    .await;
+    let diagnostics = until(&mut client, "diagnóstico a 1 Hz", |event| match event {
+        IpcEvent::Diagnostics(d) => Some(d),
+        _ => None,
+    })
+    .await;
+    assert!(diagnostics.private_mb > 0.5 && !diagnostics.ws_connected);
+
+    send(&mut client, IpcCommand::ShutdownDaemon).await;
+    assert!(daemon.exit().await.success());
+
+    let daemon = Daemon::start(home.path(), "basic");
+    let settings = daemon.connect().await.1.snapshot.settings;
+    assert_eq!((settings.input_gain, settings.vad_threshold), (1.5, 1.0));
+    assert_eq!(settings.user_volumes["u_1"], 0.25);
+}
+
+fn png(width: u32, height: u32) -> Vec<u8> {
+    let image = image::RgbImage::from_fn(width, height, |x, y| {
+        image::Rgb([(x / 16) as u8, (y / 16) as u8, 40])
+    });
+    let mut out = std::io::Cursor::new(Vec::new());
+    image.write_to(&mut out, image::ImageFormat::Png).unwrap();
+    out.into_inner()
+}
+
+#[tokio::test]
+async fn login_chat_image_and_session_survive_a_restart() {
+    let (url, secret) = match std::env::var("DISGRACORD_TEST_SERVER") {
+        Ok(url) => (url, std::env::var("DISGRACORD_TEST_BOOTSTRAP").unwrap()),
+        Err(_) => (Mock::start().await, SECRET.to_owned()),
+    };
+    let home = tempfile::tempdir().unwrap();
+    let mut daemon = Daemon::start(home.path(), "chat");
+    let (mut client, _) = daemon.connect().await;
+
+    let bootstrap = |secret: &str| IpcCommand::Bootstrap {
+        server_url: url.clone(),
+        bootstrap_secret: secret.to_owned().into(),
+        display_name: "Ana".into(),
+    };
+    send(&mut client, bootstrap("errado")).await;
+    until(&mut client, "segredo recusado", error_text).await;
+    send(&mut client, bootstrap(&secret)).await;
+    let snapshot: DaemonSnapshot = until(&mut client, "conectar", |event| match event {
+        IpcEvent::Snapshot(s) if s.connection == ConnectionState::Connected => Some(*s),
+        _ => None,
+    })
+    .await;
+    let account = snapshot.account.unwrap();
+    assert!(account.is_admin);
+
+    // Texto, resposta com imagem colada, e a imagem de volta pelo cache.
+    send(
+        &mut client,
+        IpcCommand::SendMessage {
+            body: "olá".into(),
+            reply_to: None,
+            image_path: None,
+            image_rgba_png: None,
+        },
+    )
+    .await;
+    let first = until(&mut client, "mensagem", message).await;
+    assert_eq!((&*first.body, &first.user_id), ("olá", &account.user_id));
+    send(
+        &mut client,
+        IpcCommand::SendMessage {
+            body: String::new(),
+            reply_to: Some(first.id.clone()),
+            image_path: None,
+            image_rgba_png: Some(png(3000, 1500)),
+        },
+    )
+    .await;
+    let second = until(&mut client, "imagem", message).await;
+    assert_eq!(second.reply_to.as_ref(), Some(&first.id));
+    assert_eq!(
+        (second.media_width, second.media_height),
+        (Some(2560), Some(1280))
+    );
+    assert_eq!(second.media_mime.as_deref(), Some("image/jpeg"));
+    let media_id = second.media_id.clone().unwrap();
+    send(&mut client, IpcCommand::FetchMedia { media_id }).await;
+    let (path, width) = until(&mut client, "mídia", |event| match event {
+        IpcEvent::MediaReady {
+            local_path, width, ..
+        } => Some((local_path, width)),
+        _ => None,
+    })
+    .await;
+    assert_eq!(width, 2560);
+    assert!(Path::new(&path).starts_with(home.path()));
+    assert!(Path::new(&path).is_file());
+
+    send(
+        &mut client,
+        IpcCommand::DeleteMessage {
+            id: first.id.clone(),
+        },
+    )
+    .await;
+    let deleted = until(&mut client, "deleção", |event| match event {
+        IpcEvent::MessageDeleted { id } => Some(id),
+        _ => None,
+    })
+    .await;
+    assert_eq!(deleted, first.id);
+
+    send(&mut client, IpcCommand::AdminListUsers).await;
+    let users = until(&mut client, "usuários", |event| match event {
+        IpcEvent::AdminUsersLoaded(users) => Some(users),
+        _ => None,
+    })
+    .await;
+    assert_eq!(users[0].user_id, account.user_id);
+    let older = IpcCommand::LoadOlderMessages {
+        before_seq: Some(second.seq),
+        limit: 1,
+    };
+    send(&mut client, older).await;
+    let page = until(&mut client, "histórico", |event| match event {
+        IpcEvent::MessagesLoaded {
+            messages,
+            prepend: true,
+            ..
+        } => Some(messages),
+        _ => None,
+    })
+    .await;
+    assert_eq!(page.len(), 1);
+    assert!(page[0].seq == first.seq && page[0].deleted_at.is_some());
+
+    let ui_state = UiState {
+        draft_text: "rascunho".into(),
+        reply_to: Some(second.id.clone()),
+        scroll_anchor_seq: Some(second.seq),
+    };
+    send(&mut client, IpcCommand::SaveUiState(ui_state.clone())).await;
+    send(&mut client, IpcCommand::ShutdownDaemon).await;
+    assert!(daemon.exit().await.success());
+
+    // O token só existe cifrado, e nada sensível foi para o log.
+    let data = home
+        .path()
+        .join(format!("Disgracord-it-chat-{}", std::process::id()));
+    let log = std::fs::read_to_string(data.join("daemon.log")).unwrap();
+    assert!(!log.contains(&secret) && !log.contains("Bearer"), "{log}");
+    assert!(data.join("credentials.dpapi").exists());
+
+    // Reinicia já conectado, com rascunho e histórico.
+    let mut daemon = Daemon::start(home.path(), "chat");
+    let (mut client, welcome) = daemon.connect().await;
+    assert_eq!(welcome.snapshot.account, Some(account));
+    assert_eq!(welcome.snapshot.ui_state, ui_state);
+    if welcome.snapshot.messages.is_empty() {
+        let messages = until(&mut client, "histórico recente", |event| match event {
+            IpcEvent::MessagesLoaded {
+                messages,
+                prepend: false,
+                ..
+            } => Some(messages),
+            _ => None,
+        })
+        .await;
+        assert!(messages.iter().any(|m| m.id == second.id));
+    }
+
+    send(&mut client, IpcCommand::Logout).await;
+    let snapshot = until(&mut client, "sair", |event| match event {
+        IpcEvent::Snapshot(s) if s.account.is_none() => Some(s),
+        _ => None,
+    })
+    .await;
+    assert!(snapshot.messages.is_empty() && snapshot.ui_state == UiState::default());
+    assert!(!data.join("credentials.dpapi").exists());
+    send(&mut client, IpcCommand::ShutdownDaemon).await;
+    assert!(daemon.exit().await.success());
+}
+
+/// O mínimo do Worker: conta única, chat e uma mídia.
+#[derive(Clone)]
+struct Mock {
+    messages: Arc<Mutex<Vec<ChatMessage>>>,
+    media: Arc<Mutex<(Vec<u8>, u32, u32)>>,
+    events: broadcast::Sender<String>,
+}
+
+impl Mock {
+    async fn start() -> String {
+        let mock = Self {
+            messages: Arc::default(),
+            media: Arc::default(),
+            events: broadcast::channel(64).0,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(mock.clone().serve(stream));
+            }
+        });
+        url
+    }
+
+    async fn serve(self, mut stream: TcpStream) {
+        let mut peek = [0; 16];
+        let n = stream.peek(&mut peek).await.unwrap_or(0);
+        if peek[..n].starts_with(b"GET /api/ws") {
+            return self.serve_ws(stream).await;
+        }
+        let mut data = Vec::new();
+        let (head, body) = loop {
+            let mut chunk = [0; 8192];
+            match stream.read(&mut chunk).await {
+                Ok(n) if n > 0 => data.extend_from_slice(&chunk[..n]),
+                _ => return,
+            }
+            let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") else {
+                continue;
+            };
+            let head = String::from_utf8_lossy(&data[..end]).into_owned();
+            let length = header(&head, "content-length").map_or(0, |v| v.parse().unwrap());
+            if data.len() >= end + 4 + length {
+                break (head, data[end + 4..].to_vec());
+            }
+        };
+        let mut line = head.split(' ');
+        let (method, path) = (line.next().unwrap(), line.next().unwrap());
+        let (status, mime, reply) = if path.starts_with("/api/media/") {
+            (200, "image/jpeg", self.media.lock().unwrap().0.clone())
+        } else {
+            let (status, reply) = self.route(method, path, &head, body);
+            (status, "application/json", reply.to_string().into_bytes())
+        };
+        let response = format!(
+            "HTTP/1.1 {status} X\r\ncontent-type: {mime}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            reply.len()
+        );
+        let _ = stream.write_all(response.as_bytes()).await;
+        let _ = stream.write_all(&reply).await;
+    }
+
+    fn route(&self, method: &str, path: &str, head: &str, body: Vec<u8>) -> (u16, Value) {
+        let route = path.split('?').next().unwrap();
+        if (method, route) == ("POST", "/api/bootstrap") {
+            return if header(head, "x-bootstrap-secret") == Some(SECRET) {
+                (201, json!({"user_id": "u_ana", "token": "token-da-ana"}))
+            } else {
+                (401, json!({"error": "unauthorized"}))
+            };
+        }
+        if header(head, "authorization") != Some("Bearer token-da-ana") {
+            return (401, json!({"error": "unauthorized"}));
+        }
+        let mut messages = self.messages.lock().unwrap();
+        match (method, route) {
+            ("GET", "/api/messages") => {
+                let before = path.split("before_seq=").nth(1).map(|v| v.parse().unwrap());
+                let page: Vec<_> = messages
+                    .iter()
+                    .filter(|m| before.is_none_or(|b: i64| m.seq < b))
+                    .collect();
+                (
+                    200,
+                    json!({"messages": page, "has_more": false, "next_before_seq": null}),
+                )
+            }
+            ("POST", "/api/messages") => {
+                let request: Value = serde_json::from_slice(&body).unwrap();
+                let has_media = !request["media_id"].is_null();
+                let (_, width, height) = *self.media.lock().unwrap();
+                let seq = messages.len() as i64 + 1;
+                let message: ChatMessage = serde_json::from_value(json!({
+                    "id": format!("m_{seq}"), "seq": seq, "user_id": "u_ana",
+                    "display_name": "Ana", "body": request["body"],
+                    "reply_to": request["reply_to"], "media_id": request["media_id"],
+                    "media_width": has_media.then_some(width),
+                    "media_height": has_media.then_some(height),
+                    "media_mime": has_media.then_some("image/jpeg"),
+                    "created_at": 1, "deleted_at": null,
+                }))
+                .unwrap();
+                messages.push(message.clone());
+                self.emit(&ServerWsMessage::ChatMessage {
+                    message: message.clone(),
+                });
+                (201, json!({ "message": message }))
+            }
+            ("DELETE", _) => {
+                let id = route.strip_prefix("/api/messages/").unwrap();
+                let found = messages.iter_mut().find(|m| m.id == id).unwrap();
+                found.mark_deleted(2);
+                self.emit(&ServerWsMessage::ChatMessageDeleted { id: id.into() });
+                (200, json!({"ok": true}))
+            }
+            ("POST", "/api/media") => {
+                let size = |name| header(head, name).unwrap().parse().unwrap();
+                let (width, height): (u32, u32) = (size("x-media-width"), size("x-media-height"));
+                let bytes = body.len();
+                *self.media.lock().unwrap() = (body, width, height);
+                (
+                    201,
+                    json!({"media_id": MEDIA_ID, "width": width, "height": height,
+                           "mime": "image/jpeg", "size_bytes": bytes}),
+                )
+            }
+            ("GET", "/api/admin/users") => (
+                200,
+                json!({"users": [{"user_id": "u_ana", "display_name": "Ana", "is_admin": true,
+                       "created_at": 1, "revoked_at": null, "in_voice": false}]}),
+            ),
+            _ => (404, json!({"error": "not_found"})),
+        }
+    }
+
+    fn emit(&self, message: &ServerWsMessage) {
+        let _ = self.events.send(serde_json::to_string(message).unwrap());
+    }
+
+    async fn serve_ws(self, stream: TcpStream) {
+        let mut events = self.events.subscribe();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let welcome = ServerWsMessage::Welcome {
+            protocol_version: PROTOCOL_VERSION,
+            min_protocol_version: PROTOCOL_VERSION,
+            self_user_id: "u_ana".into(),
+            self_display_name: "Ana".into(),
+            participants: Vec::new(),
+        };
+        let _ = ws
+            .send(Message::text(serde_json::to_string(&welcome).unwrap()))
+            .await;
+        loop {
+            tokio::select! {
+                Ok(event) = events.recv() => {
+                    let _ = ws.send(Message::text(event)).await;
+                }
+                incoming = ws.next() => {
+                    if !matches!(incoming, Some(Ok(_))) {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    head.lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.trim())
+}

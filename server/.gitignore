@@ -1,0 +1,12 @@
+node_modules/
+# Tipos gerados, build output e estado local do Wrangler
+worker-configuration.d.ts
+.wrangler/
+dist/
+# Segredos (nunca versionar)
+.dev.vars
+.dev.vars.*
+.env
+.env.*
+secrets*.json
+secrets*.env

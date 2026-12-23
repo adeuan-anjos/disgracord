@@ -1,0 +1,22 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  // Configuração genérica (self-hostable). Nunca versione account_id, domínio
+  // pessoal ou segredo aqui; SFU_APP_ID, SFU_APP_SECRET e BOOTSTRAP_SECRET são
+  // enviados com `wrangler secret put`.
+  "name": "disgracord-server",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-23",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true,
+    "redact_query_string": true,
+    // Invocation logs incluem metadados da requisição (ex: IP); só os logs do código ficam.
+    "logs": { "enabled": true, "invocation_logs": false },
+    "traces": { "enabled": true }
+  },
+  "durable_objects": {
+    "bindings": [{ "name": "ROOM_DO", "class_name": "RoomDurableObject" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["RoomDurableObject"] }],
+  "r2_buckets": [{ "binding": "MEDIA_BUCKET", "bucket_name": "disgracord-media" }]
+}

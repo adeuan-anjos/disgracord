@@ -1,0 +1,454 @@
+//! Estado recebido do daemon e as regras de apresentação, sem desenho.
+
+use std::collections::{HashMap, HashSet};
+
+use disgracord_protocol::ipc::{
+    AccountInfo, AudioDevice, AudioDeviceList, ConnectionState, DaemonDiagnostics, DaemonSnapshot,
+    LocalVoiceState, SpeakingLevel, UpdateInfo, UpdatePhase, UserSettings,
+};
+use disgracord_protocol::{
+    AdminUser, ChatMessage, InviteError, ParticipantState, decode_invite, encode_invite,
+};
+use jiff::tz::TimeZone;
+use jiff::{Timestamp, Zoned};
+
+/// Mensagens da mesma pessoa neste intervalo ficam no mesmo grupo.
+const GROUP_GAP_MS: i64 = 5 * 60 * 1000;
+/// Passos do medidor do microfone: menos que isso não muda o desenho.
+const LEVEL_STEPS: f32 = 24.0;
+pub const MAX_NAME: usize = 32;
+pub const MAX_MESSAGE_CHARS: usize = 4_000;
+
+#[derive(Default)]
+pub struct Model {
+    pub account: Option<AccountInfo>,
+    pub connection: ConnectionState,
+    pub participants: Vec<ParticipantState>,
+    pub voice: LocalVoiceState,
+    pub settings: UserSettings,
+    pub devices: AudioDeviceList,
+    pub last_read_seq: i64,
+    pub update: UpdateInfo,
+    pub diagnostics: Option<DaemonDiagnostics>,
+    pub users: Option<Vec<AdminUser>>,
+    /// Quem está falando agora.
+    pub speaking: HashSet<String>,
+    /// Nível do próprio microfone, já em passos do medidor.
+    pub mic_level: f32,
+}
+
+impl Model {
+    /// Aplica tudo do snapshot menos as mensagens. Devolve se a conta mudou.
+    pub fn apply_snapshot(&mut self, snapshot: &DaemonSnapshot) -> bool {
+        let account_changed = self.user_id() != snapshot.account.as_ref().map(|a| &*a.user_id);
+        self.account.clone_from(&snapshot.account);
+        self.connection = snapshot.connection.clone();
+        self.participants.clone_from(&snapshot.participants);
+        self.voice = snapshot.voice;
+        self.settings = snapshot.settings.clone();
+        self.devices = snapshot.devices.clone();
+        self.last_read_seq = snapshot.last_read_seq;
+        self.update = snapshot.update.clone();
+        if account_changed {
+            self.users = None;
+        }
+        if !self.voice.in_voice {
+            self.speaking.clear();
+        }
+        account_changed
+    }
+
+    /// Devolve se algo visível mudou: chega cerca de 15 vezes por segundo.
+    pub fn apply_levels(&mut self, levels: &[SpeakingLevel]) -> bool {
+        let speaking: HashSet<String> = levels
+            .iter()
+            .filter(|l| l.speaking)
+            .map(|l| l.user_id.clone())
+            .collect();
+        let own = self.user_id().unwrap_or_default();
+        let level = levels
+            .iter()
+            .find(|l| l.user_id == own)
+            .map_or(0.0, |l| meter_level(l.level));
+        let changed = speaking != self.speaking || level != self.mic_level;
+        self.speaking = speaking;
+        self.mic_level = level;
+        changed
+    }
+
+    pub fn set_voice(&mut self, voice: LocalVoiceState) {
+        self.voice = voice;
+        if !voice.in_voice && !voice.mic_test {
+            self.speaking.clear();
+            self.mic_level = 0.0;
+        }
+    }
+
+    pub fn user_id(&self) -> Option<&str> {
+        self.account.as_ref().map(|a| a.user_id.as_str())
+    }
+
+    pub fn is_own(&self, user_id: &str) -> bool {
+        self.user_id() == Some(user_id)
+    }
+
+    pub fn is_admin(&self) -> bool {
+        self.account.as_ref().is_some_and(|a| a.is_admin)
+    }
+
+    pub fn can_delete(&self, message: &ChatMessage) -> bool {
+        message.deleted_at.is_none() && (self.is_own(&message.user_id) || self.is_admin())
+    }
+
+    /// Quem está na voz e quem só está online, cada lista em ordem alfabética.
+    pub fn split_participants(&self) -> (Vec<&ParticipantState>, Vec<&ParticipantState>) {
+        let mut all: Vec<_> = self.participants.iter().collect();
+        all.sort_by_key(|p| p.display_name.to_lowercase());
+        all.into_iter().partition(|p| p.in_voice)
+    }
+
+    pub fn display_name<'a>(&'a self, user_id: &'a str) -> &'a str {
+        self.participants
+            .iter()
+            .find(|p| p.user_id == user_id)
+            .map_or(user_id, |p| &p.display_name)
+    }
+
+    /// O aviso de atualização só aparece quando há algo a fazer ou esperar.
+    pub fn update_banner(&self) -> Option<(String, bool)> {
+        let version = self.update.available_version.as_deref()?;
+        Some(match &self.update.phase {
+            UpdatePhase::Available if self.voice.in_voice => (
+                format!("Versão {version} disponível. Saia da voz para atualizar."),
+                false,
+            ),
+            UpdatePhase::Available => (format!("Versão {version} disponível."), true),
+            UpdatePhase::Downloading => (format!("Baixando a versão {version}…"), false),
+            UpdatePhase::Restarting => (format!("Instalando a versão {version}…"), false),
+            UpdatePhase::Failed { message } => (
+                format!("A versão {version} não foi instalada: {message}."),
+                !self.voice.in_voice,
+            ),
+            UpdatePhase::Idle | UpdatePhase::Checking | UpdatePhase::UpToDate => return None,
+        })
+    }
+}
+
+/// Fração do medidor para um RMS linear: de -60 dB a 0 dB.
+pub fn meter_level(rms: f32) -> f32 {
+    if rms.is_nan() || rms <= 0.001 {
+        return 0.0;
+    }
+    let fraction = (1.0 + rms.log10() / 3.0).clamp(0.0, 1.0);
+    (fraction * LEVEL_STEPS).round() / LEVEL_STEPS
+}
+
+/// Nome do dispositivo em uso e se o alerta de Bluetooth deve aparecer.
+pub fn device_label(devices: &[AudioDevice], selected: Option<&str>) -> (String, bool) {
+    let device = match selected {
+        Some(id) => devices.iter().find(|d| d.id == id),
+        None => devices.iter().find(|d| d.is_default),
+    };
+    let handsfree = device.is_some_and(|d| d.is_likely_bluetooth_handsfree);
+    let label = match (selected, device) {
+        (Some(_), Some(device)) => device.name.clone(),
+        (Some(_), None) => "Dispositivo desconectado".into(),
+        (None, _) => "Padrão do Windows".into(),
+    };
+    (label, handsfree)
+}
+
+/// O que a tela de entrada mostra para o texto do convite.
+#[derive(Debug, PartialEq, Eq)]
+pub enum InviteField {
+    Empty,
+    Invalid(InviteError),
+    Server(String),
+}
+
+pub fn invite_field(text: &str) -> InviteField {
+    if text.trim().is_empty() {
+        return InviteField::Empty;
+    }
+    match decode_invite(text) {
+        Ok(invite) => InviteField::Server(invite.display_domain().to_owned()),
+        Err(error) => InviteField::Invalid(error),
+    }
+}
+
+/// O servidor conta em unidades UTF-16.
+pub fn valid_name(name: &str) -> bool {
+    (1..=MAX_NAME).contains(&name.trim().encode_utf16().count())
+}
+
+/// A mesma validação de endereço dos convites.
+pub fn valid_server_url(url: &str) -> bool {
+    encode_invite(url.trim(), "x").is_ok()
+}
+
+pub fn local_time(ms: i64) -> Zoned {
+    Timestamp::from_millisecond(ms)
+        .unwrap_or_default()
+        .to_zoned(TimeZone::system())
+}
+
+pub fn clock(ms: i64) -> String {
+    local_time(ms).strftime("%H:%M").to_string()
+}
+
+/// "Hoje", "Ontem" ou a data, para `at` visto em `now`.
+pub fn day_label(at: &Zoned, now: &Zoned) -> String {
+    const MONTHS: [&str; 12] = [
+        "janeiro",
+        "fevereiro",
+        "março",
+        "abril",
+        "maio",
+        "junho",
+        "julho",
+        "agosto",
+        "setembro",
+        "outubro",
+        "novembro",
+        "dezembro",
+    ];
+    let (date, today) = (at.date(), now.date());
+    if date == today {
+        return "Hoje".into();
+    }
+    if today.yesterday().is_ok_and(|yesterday| yesterday == date) {
+        return "Ontem".into();
+    }
+    let month = MONTHS[date.month() as usize - 1];
+    if date.year() == today.year() {
+        format!("{} de {month}", date.day())
+    } else {
+        format!("{} de {month} de {}", date.day(), date.year())
+    }
+}
+
+pub fn same_day(a: &ChatMessage, b: &ChatMessage) -> bool {
+    local_time(a.created_at).date() == local_time(b.created_at).date()
+}
+
+/// `next` continua o grupo de `previous`: sem repetir autor nem horário.
+pub fn grouped(previous: &ChatMessage, next: &ChatMessage) -> bool {
+    previous.user_id == next.user_id
+        && next.created_at - previous.created_at < GROUP_GAP_MS
+        && same_day(previous, next)
+}
+
+/// Uma linha para citações e para o aviso de resposta.
+pub fn preview(message: &ChatMessage) -> String {
+    if message.deleted_at.is_some() {
+        "Mensagem apagada".into()
+    } else if message.body.is_empty() {
+        "Imagem".into()
+    } else {
+        message
+            .body
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+pub fn capitalize(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect()
+    })
+}
+
+/// Código virtual do Windows → nome aceito pelo daemon nos atalhos.
+pub fn key_name(vk: u16) -> Option<String> {
+    Some(match vk {
+        0x30..=0x39 | 0x41..=0x5A => char::from(vk as u8).to_string(),
+        0x60..=0x69 => format!("Num{}", vk - 0x60),
+        0x70..=0x87 => format!("F{}", vk - 0x70 + 1),
+        0x05 => "XButton1".into(),
+        0x06 => "XButton2".into(),
+        0x14 => "CapsLock".into(),
+        0x13 => "Pause".into(),
+        0x91 => "ScrollLock".into(),
+        0x2D => "Insert".into(),
+        0x2E => "Delete".into(),
+        0x24 => "Home".into(),
+        0x23 => "End".into(),
+        0x21 => "PageUp".into(),
+        0x22 => "PageDown".into(),
+        _ => return None,
+    })
+}
+
+/// Monta o atalho a partir das teclas pressionadas agora.
+pub fn hotkey_from_keys(pressed: impl Fn(u16) -> bool) -> Option<String> {
+    let key = (0x05..=0x91u16).find_map(|vk| key_name(vk).filter(|_| pressed(vk)))?;
+    let mut text = String::new();
+    for (vk, name) in [(0x11, "Ctrl+"), (0x12, "Alt+"), (0x10, "Shift+")] {
+        if pressed(vk) {
+            text.push_str(name);
+        }
+    }
+    Some(text + &key)
+}
+
+/// Estado das mídias pedidas ao daemon.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Media {
+    Loading,
+    Ready(std::path::PathBuf),
+    Failed,
+}
+
+pub type MediaMap = HashMap<String, Media>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::tests::message;
+    use jiff::civil::date;
+
+    #[test]
+    fn invite_shows_the_domain_before_joining() {
+        let invite = encode_invite("https://voz.example:8443/sala", "abc123").unwrap();
+        assert_eq!(
+            invite_field(&format!("  {invite}\n")),
+            InviteField::Server("voz.example:8443".into())
+        );
+        assert_eq!(invite_field("  "), InviteField::Empty);
+        assert_eq!(
+            invite_field("https://voz.example"),
+            InviteField::Invalid(InviteError::MissingPrefix)
+        );
+        assert!(matches!(
+            invite_field(&invite[..invite.len() - 5]),
+            InviteField::Invalid(_)
+        ));
+    }
+
+    #[test]
+    fn names_and_urls_follow_the_server_rules() {
+        assert!(valid_name(" Ana "));
+        assert!(!valid_name("   "));
+        assert!(valid_name(&"a".repeat(32)));
+        assert!(!valid_name(&"a".repeat(33)));
+        assert!(!valid_name(&"🎮".repeat(17)), "conta em UTF-16");
+        assert!(valid_server_url(" https://voz.example "));
+        assert!(!valid_server_url("http://voz.example"));
+        assert!(!valid_server_url("https://ana@voz.example"));
+    }
+
+    #[test]
+    fn messages_group_by_author_and_time() {
+        let first = message(1);
+        let mut second = message(2);
+        assert!(grouped(&first, &second));
+        second.created_at = first.created_at + GROUP_GAP_MS;
+        assert!(!grouped(&first, &second));
+        second.created_at = first.created_at + 1;
+        second.user_id = "bia".into();
+        assert!(!grouped(&first, &second));
+    }
+
+    #[test]
+    fn previews_fit_in_one_line() {
+        let mut m = message(1);
+        m.body = "oi\n\n  tudo   bem?".into();
+        assert_eq!(preview(&m), "oi tudo bem?");
+        m.body.clear();
+        m.media_id = Some("x".into());
+        assert_eq!(preview(&m), "Imagem");
+        m.mark_deleted(1);
+        assert_eq!(preview(&m), "Mensagem apagada");
+    }
+
+    #[test]
+    fn days_are_named_relative_to_today() {
+        let zoned = |y, m, d| {
+            date(y, m, d)
+                .at(12, 0, 0, 0)
+                .to_zoned(TimeZone::UTC)
+                .unwrap()
+        };
+        let now = zoned(2026, 1, 1);
+        assert_eq!(day_label(&now, &now), "Hoje");
+        assert_eq!(day_label(&zoned(2025, 12, 31), &now), "Ontem");
+        assert_eq!(
+            day_label(&zoned(2025, 12, 30), &now),
+            "30 de dezembro de 2025"
+        );
+        assert_eq!(
+            day_label(&zoned(2026, 3, 5), &zoned(2026, 4, 1)),
+            "5 de março"
+        );
+    }
+
+    #[test]
+    fn levels_only_redraw_when_something_visible_changes() {
+        let mut model = Model {
+            account: Some(AccountInfo {
+                server_url: String::new(),
+                user_id: "ana".into(),
+                display_name: "Ana".into(),
+                is_admin: false,
+            }),
+            ..Model::default()
+        };
+        let level = |user: &str, level, speaking| SpeakingLevel {
+            user_id: user.into(),
+            level,
+            speaking,
+        };
+        assert!(model.apply_levels(&[level("ana", 0.1, false), level("bia", 1.0, true)]));
+        assert!(model.speaking.contains("bia"));
+        assert!(!model.apply_levels(&[level("ana", 0.1001, false), level("bia", 1.0, true)]));
+        assert!(model.apply_levels(&[level("ana", 0.1, false), level("bia", 0.0, false)]));
+        assert_eq!(meter_level(1.0), 1.0);
+        assert_eq!(meter_level(0.0), 0.0);
+        assert_eq!(meter_level(f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn device_warning_follows_the_device_in_use() {
+        let device = |id: &str, default, bluetooth| AudioDevice {
+            id: id.into(),
+            name: format!("Fone {id}"),
+            is_default: default,
+            is_likely_bluetooth_handsfree: bluetooth,
+        };
+        let devices = [device("a", false, false), device("b", true, true)];
+        assert_eq!(device_label(&devices, Some("a")), ("Fone a".into(), false));
+        assert_eq!(
+            device_label(&devices, None),
+            ("Padrão do Windows".into(), true)
+        );
+        assert_eq!(
+            device_label(&devices, Some("sumiu")),
+            ("Dispositivo desconectado".into(), false)
+        );
+    }
+
+    #[test]
+    fn update_waits_for_the_call_to_end() {
+        let mut model = Model::default();
+        assert_eq!(model.update_banner(), None);
+        model.update.available_version = Some("2.0.0".into());
+        model.update.phase = UpdatePhase::Available;
+        assert!(model.update_banner().unwrap().1);
+        model.voice.in_voice = true;
+        assert!(!model.update_banner().unwrap().1);
+    }
+
+    #[test]
+    fn hotkeys_use_the_daemon_names() {
+        let down = |keys: &'static [u16]| move |vk| keys.contains(&vk);
+        assert_eq!(hotkey_from_keys(down(&[0x78])).as_deref(), Some("F9"));
+        assert_eq!(
+            hotkey_from_keys(down(&[0x11, 0x10, 0x4D])).as_deref(),
+            Some("Ctrl+Shift+M")
+        );
+        assert_eq!(hotkey_from_keys(down(&[0x05])).as_deref(), Some("XButton1"));
+        assert_eq!(hotkey_from_keys(down(&[0x11])), None, "só modificador");
+    }
+}

@@ -1,0 +1,500 @@
+//! Contrato entre o daemon e a interface pelo Named Pipe.
+//!
+//! Cada frame é um `u32` little-endian com o tamanho, seguido de JSON UTF-8. A
+//! interface envia [`IpcHello`]; o daemon responde com [`IpcWelcome`] ou, se as
+//! versões forem diferentes, com [`IpcVersionMismatch`] e fecha. Depois disso só
+//! trafegam [`IpcCommand`] em um sentido e [`IpcEvent`] no outro.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+use crate::{AdminUser, ChatMessage, ParticipantState};
+
+pub const IPC_PROTOCOL_VERSION: u32 = 1;
+/// Tamanho máximo do JSON de um frame.
+pub const MAX_IPC_FRAME: usize = 4 * 1024 * 1024;
+/// Maior PNG que cabe em `SendMessage::image_rgba_png` (vai em base64). Acima
+/// disso a interface deve gravar um arquivo e usar `image_path`.
+pub const MAX_INLINE_PNG: usize = 2_900_000;
+
+#[derive(Debug, thiserror::Error)]
+pub enum FrameError {
+    #[error("frame de {0} bytes excede o limite do IPC")]
+    TooLarge(usize),
+    #[error("frame vazio")]
+    Empty,
+    #[error("JSON inválido no IPC: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+/// Serializa com o prefixo de tamanho.
+pub fn encode_frame<T: Serialize>(value: &T) -> Result<Vec<u8>, FrameError> {
+    let mut frame = vec![0; 4];
+    serde_json::to_writer(&mut frame, value)?;
+    let len = frame.len() - 4;
+    if len > MAX_IPC_FRAME {
+        return Err(FrameError::TooLarge(len));
+    }
+    frame[..4].copy_from_slice(&(len as u32).to_le_bytes());
+    Ok(frame)
+}
+
+/// Valida o prefixo antes de alocar qualquer coisa.
+pub fn frame_len(prefix: [u8; 4]) -> Result<usize, FrameError> {
+    match u32::from_le_bytes(prefix) as usize {
+        0 => Err(FrameError::Empty),
+        len if len > MAX_IPC_FRAME => Err(FrameError::TooLarge(len)),
+        len => Ok(len),
+    }
+}
+
+pub fn decode_frame<T: DeserializeOwned>(payload: &[u8]) -> Result<T, FrameError> {
+    Ok(serde_json::from_slice(payload)?)
+}
+
+/// Texto sensível: igual a uma string no JSON, censurado em `Debug`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Sensitive(pub String);
+
+impl fmt::Debug for Sensitive {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("***")
+    }
+}
+
+impl From<String> for Sensitive {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct IpcHello {
+    pub ipc_version: u32,
+    pub client_pid: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct IpcWelcome {
+    pub ipc_version: u32,
+    pub daemon_version: String,
+    pub snapshot: DaemonSnapshot,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct IpcVersionMismatch {
+    pub ipc_version: u32,
+    pub daemon_version: String,
+}
+
+/// Interface → daemon.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum IpcCommand {
+    Bootstrap {
+        server_url: String,
+        bootstrap_secret: Sensitive,
+        display_name: String,
+    },
+    RedeemInvite {
+        invite_token: Sensitive,
+        display_name: String,
+    },
+    /// Apaga a credencial local e desconecta.
+    Logout,
+    JoinVoice,
+    LeaveVoice,
+    SetMuted(bool),
+    SetDeafened(bool),
+    ToggleMuted,
+    ToggleDeafened,
+    SetNoiseSuppression(bool),
+    SetInputGain(f32),
+    SetVadThreshold(f32),
+    /// `None` segue o dispositivo padrão do Windows.
+    SetInputDevice(Option<String>),
+    SetOutputDevice(Option<String>),
+    RefreshDevices,
+    SetUserVolume {
+        user_id: String,
+        volume: f32,
+    },
+    SetUserLocalMute {
+        user_id: String,
+        muted: bool,
+    },
+    /// Devolve o próprio microfone no fone. Enquanto ativo, a sala não ouve nada.
+    SetMicTest(bool),
+    SetHotkeys(HotkeySettings),
+    SetMinimizeBehavior(MinimizeBehavior),
+    LoadOlderMessages {
+        before_seq: Option<i64>,
+        limit: u32,
+    },
+    SendMessage {
+        body: String,
+        reply_to: Option<String>,
+        image_path: Option<String>,
+        /// Arquivo PNG colado com Ctrl+V, em base64 no JSON (ver [`MAX_INLINE_PNG`]).
+        #[serde(default, with = "base64_bytes")]
+        image_rgba_png: Option<Vec<u8>>,
+    },
+    DeleteMessage {
+        id: String,
+    },
+    FetchMedia {
+        media_id: String,
+    },
+    /// Enviado antes de a interface encerrar.
+    SaveUiState(UiState),
+    MarkChatRead {
+        last_seq: i64,
+    },
+    AdminCreateInvite {
+        ttl_seconds: u64,
+    },
+    AdminListUsers,
+    AdminRevokeUser {
+        user_id: String,
+    },
+    CheckForUpdate,
+    ApplyUpdate,
+    ShutdownDaemon,
+}
+
+/// Daemon → interface.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum IpcEvent {
+    Snapshot(Box<DaemonSnapshot>),
+    PresenceChanged(Vec<ParticipantState>),
+    VoiceStateChanged(LocalVoiceState),
+    /// Cerca de 15 vezes por segundo, só com áudio ativo.
+    SpeakingLevels(Vec<SpeakingLevel>),
+    /// Uma vez por segundo.
+    Diagnostics(DaemonDiagnostics),
+    MessagesLoaded {
+        messages: Vec<ChatMessage>,
+        has_more: bool,
+        next_before_seq: Option<i64>,
+        /// `true` para histórico mais antigo; `false` substitui a lista inteira.
+        prepend: bool,
+    },
+    MessageReceived(ChatMessage),
+    MessageDeleted {
+        id: String,
+    },
+    MediaReady {
+        media_id: String,
+        local_path: String,
+        width: u32,
+        height: u32,
+    },
+    MediaError {
+        media_id: String,
+        message: String,
+    },
+    DevicesUpdated(AudioDeviceList),
+    AdminInviteCreated {
+        invite_token: Sensitive,
+        /// Epoch em milissegundos.
+        expires_at: u64,
+    },
+    AdminUsersLoaded(Vec<AdminUser>),
+    UpdateStatus(UpdateInfo),
+    Toast {
+        level: ToastLevel,
+        message: String,
+    },
+    Error {
+        message: String,
+    },
+    /// O ícone da bandeja foi clicado com a interface já aberta.
+    FocusWindow,
+}
+
+/// Tudo que a interface precisa para desenhar a primeira tela.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DaemonSnapshot {
+    /// `None`: mostrar a tela de entrada.
+    pub account: Option<AccountInfo>,
+    pub connection: ConnectionState,
+    pub participants: Vec<ParticipantState>,
+    pub voice: LocalVoiceState,
+    pub settings: UserSettings,
+    pub devices: AudioDeviceList,
+    /// Mensagens mais recentes, da mais antiga para a mais nova.
+    pub messages: Vec<ChatMessage>,
+    pub has_more: bool,
+    pub next_before_seq: Option<i64>,
+    pub unread_count: u32,
+    pub last_read_seq: i64,
+    pub ui_state: UiState,
+    pub update: UpdateInfo,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountInfo {
+    pub server_url: String,
+    pub user_id: String,
+    pub display_name: String,
+    pub is_admin: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ConnectionState {
+    #[default]
+    LoggedOut,
+    Connecting,
+    Connected,
+    Reconnecting,
+    /// O servidor recusou o acesso; não há novas tentativas.
+    Rejected {
+        reason: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalVoiceState {
+    pub in_voice: bool,
+    /// A mídia está fluindo (ICE e DTLS de pé).
+    pub connected: bool,
+    pub muted: bool,
+    pub deafened: bool,
+    /// Há tecla de falar configurada: só transmite com ela pressionada.
+    pub push_to_talk: bool,
+    pub mic_test: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SpeakingLevel {
+    pub user_id: String,
+    /// RMS de `0.0..=1.0`: do próprio microfone ou da voz recebida do
+    /// participante, antes do volume escolhido para ele.
+    pub level: f32,
+    pub speaking: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DaemonDiagnostics {
+    pub private_mb: f32,
+    pub cpu_ms_per_s: f32,
+    pub ice_connected: bool,
+    pub ws_connected: bool,
+    pub tx_kbps: f32,
+    pub rx_peers: u32,
+    pub per_peer: Vec<PeerDiagnostics>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PeerDiagnostics {
+    pub user_id: String,
+    pub jitter_ms: f32,
+    pub buffer_ms: f32,
+    pub packets_received: u64,
+    pub packets_lost: u64,
+    pub fec_recovered: u64,
+    pub underruns: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioDeviceList {
+    pub inputs: Vec<AudioDevice>,
+    pub outputs: Vec<AudioDevice>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioDevice {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+    pub is_likely_bluetooth_handsfree: bool,
+}
+
+/// Repositório oficial, de onde as versões assinadas são baixadas por padrão.
+pub const DEFAULT_UPDATE_REPO: &str = "adeuan-anjos/disgracord";
+
+/// Preferências persistidas em `config.toml`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UserSettings {
+    pub input_device: Option<String>,
+    pub output_device: Option<String>,
+    pub noise_suppression: bool,
+    /// `0.0..=2.0`
+    pub input_gain: f32,
+    /// `0.0..=1.0`
+    pub vad_threshold: f32,
+    /// `owner/repo` no GitHub; vazio desativa as atualizações.
+    pub update_repo: String,
+    pub hotkeys: HotkeySettings,
+    pub minimize_behavior: MinimizeBehavior,
+    /// Volume por `user_id`, `0.0..=2.0`.
+    pub user_volumes: BTreeMap<String, f32>,
+    pub local_mutes: std::collections::BTreeSet<String>,
+}
+
+impl Default for UserSettings {
+    fn default() -> Self {
+        Self {
+            input_device: None,
+            output_device: None,
+            noise_suppression: true,
+            input_gain: 1.0,
+            vad_threshold: 0.5,
+            update_repo: DEFAULT_UPDATE_REPO.to_owned(),
+            hotkeys: HotkeySettings::default(),
+            minimize_behavior: MinimizeBehavior::default(),
+            user_volumes: BTreeMap::new(),
+            local_mutes: Default::default(),
+        }
+    }
+}
+
+/// Atalhos no formato `F9`, `Ctrl+Shift+M` ou `XButton1`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HotkeySettings {
+    pub mute: Option<String>,
+    pub deafen: Option<String>,
+    pub ptt: Option<String>,
+    /// Usa `RegisterHotKey`, que funciona sobre jogos elevados mas consome a tecla.
+    pub use_register_hotkey_fallback: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MinimizeBehavior {
+    pub quit_delay_secs: u32,
+    pub auto_close_on_fullscreen_game: bool,
+}
+
+impl Default for MinimizeBehavior {
+    fn default() -> Self {
+        Self {
+            quit_delay_secs: 25,
+            auto_close_on_fullscreen_game: true,
+        }
+    }
+}
+
+/// O que a interface precisa reencontrar ao ser reaberta.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiState {
+    pub draft_text: String,
+    pub reply_to: Option<String>,
+    pub scroll_anchor_seq: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateInfo {
+    pub current_version: String,
+    pub available_version: Option<String>,
+    pub phase: UpdatePhase,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum UpdatePhase {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Available,
+    Downloading,
+    /// O daemon vai reiniciar; a interface deve reconectar.
+    Restarting,
+    Failed {
+        message: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToastLevel {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+/// Um array JSON de números gastaria quase quatro bytes por byte.
+mod base64_bytes {
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
+
+    pub fn serialize<S: Serializer>(value: &Option<Vec<u8>>, s: S) -> Result<S::Ok, S::Error> {
+        value.as_ref().map(|b| STANDARD.encode(b)).serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<u8>>, D::Error> {
+        Option::<String>::deserialize(d)?
+            .map(|text| STANDARD.decode(text).map_err(D::Error::custom))
+            .transpose()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frames_are_length_prefixed_and_bounded() {
+        let frame = encode_frame(&IpcCommand::SetMuted(true)).unwrap();
+        let len = frame_len(frame[..4].try_into().unwrap()).unwrap();
+        assert_eq!(len, frame.len() - 4);
+        assert_eq!(&frame[4..], br#"{"type":"set_muted","data":true}"#);
+
+        assert!(matches!(frame_len([0; 4]), Err(FrameError::Empty)));
+        assert!(matches!(frame_len([0xFF; 4]), Err(FrameError::TooLarge(_))));
+        assert!(matches!(
+            encode_frame(&"x".repeat(MAX_IPC_FRAME)),
+            Err(FrameError::TooLarge(_))
+        ));
+    }
+
+    #[test]
+    fn largest_inline_png_fits_in_a_frame() {
+        let command = IpcCommand::SendMessage {
+            body: "\u{1}".repeat(4_000),
+            reply_to: None,
+            image_path: None,
+            image_rgba_png: Some(vec![0xAB; MAX_INLINE_PNG]),
+        };
+        let frame = encode_frame(&command).unwrap();
+        let IpcCommand::SendMessage { image_rgba_png, .. } = decode_frame(&frame[4..]).unwrap()
+        else {
+            panic!("variante errada")
+        };
+        assert_eq!(image_rgba_png.unwrap(), vec![0xAB; MAX_INLINE_PNG]);
+    }
+
+    #[test]
+    fn debug_hides_secrets() {
+        let command = IpcCommand::Bootstrap {
+            server_url: "https://voz.example".into(),
+            bootstrap_secret: "valor-sensivel".to_owned().into(),
+            display_name: "Ana".into(),
+        };
+        assert!(!format!("{command:?}").contains("valor-sensivel"));
+        assert!(
+            serde_json::to_string(&command)
+                .unwrap()
+                .contains(r#""bootstrap_secret":"valor-sensivel""#)
+        );
+    }
+
+    #[test]
+    fn older_settings_files_still_load() {
+        let settings: UserSettings = serde_json::from_str(r#"{"input_gain":1.5}"#).unwrap();
+        assert_eq!(settings.input_gain, 1.5);
+        assert!(settings.noise_suppression);
+    }
+}

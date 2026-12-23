@@ -1,0 +1,28 @@
+[package]
+name = "disgracord-release-signer"
+version = "0.1.0"
+edition = "2024"
+description = "Gera chaves, assina e confere os manifestos de atualização do Disgraçord"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "disgracord-sign"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+ed25519-dalek = "3"
+getrandom = "0.4"
+semver = { version = "1", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+
+[dev-dependencies]
+tempfile = "3"
+
+# Workspace próprio: a ferramenta não entra no build do aplicativo.
+[workspace]
+resolver = "3"

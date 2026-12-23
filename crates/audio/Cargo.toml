@@ -1,0 +1,47 @@
+[package]
+name = "disgracord-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "disgracord-audio-lab"
+path = "src/bin/audio_lab.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap = { version = "4", features = ["derive"] }
+nnnoiseless = { version = "0.5.2", default-features = false }
+opus = "0.4"
+# Só para `opus_packet_has_lbrr`, que o wrapper seguro ainda não expõe.
+opusic-sys = "0.7"
+ringbuf = "0.6"
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+# `#[implement]` gera código que referencia `windows_core` diretamente.
+windows-core = "0.62"
+
+[dependencies.windows]
+version = "0.62"
+features = [
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_Devices_Properties",
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_Multimedia",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_LibraryLoader",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Input",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
+]
