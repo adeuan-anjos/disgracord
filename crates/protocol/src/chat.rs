@@ -1,4 +1,4 @@
-//! Mensagens, mídia e administração (HTTP e WebSocket do Worker).
+//! Mensagens e mídia (HTTP e WebSocket do Worker).
 
 use serde::{Deserialize, Serialize};
 
@@ -63,20 +63,4 @@ pub struct UploadedMedia {
     pub height: u32,
     pub mime: String,
     pub size_bytes: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AdminUser {
-    pub user_id: String,
-    pub display_name: String,
-    pub is_admin: bool,
-    pub created_at: i64,
-    pub revoked_at: Option<i64>,
-    pub in_voice: bool,
-}
-
-/// Resposta de `GET /api/admin/users`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct AdminUsersResponse {
-    pub users: Vec<AdminUser>,
 }

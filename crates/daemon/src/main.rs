@@ -10,9 +10,11 @@ use anyhow::{Context, bail};
 use disgracord_audio::platform::{ResourceMeter, disable_power_throttling};
 use disgracord_daemon::app::{App, AppOptions, Exit, UI_EXE};
 use disgracord_daemon::ipc::{IpcError, IpcServer, pipe_name};
+use disgracord_daemon::login::open_browser;
 use disgracord_daemon::storage::Storage;
 use disgracord_daemon::tray::TrayCommand;
 use disgracord_daemon::updater::launch_installer;
+use disgracord_daemon::voice_bridge::AudioBackend;
 use tokio::sync::mpsc;
 use tokio::time::sleep;
 use tracing::Level;
@@ -27,6 +29,8 @@ use windows::Win32::System::Console::{
 const USAGE: &str = "\
 Uso: disgracord-daemon [opções]
   --no-tray          não mostra o ícone na bandeja nem avisos do Windows
+  --null-audio       não abre microfone nem saída de som (testes)
+  --print-login-url  imprime o endereço de login em vez de abrir o navegador
   --print-stats      imprime RAM privada e CPU a cada segundo
   --seconds <N>      encerra sozinho após N segundos
   --profile <nome>   usa pasta de dados e pipe separados (testes)";
@@ -34,6 +38,8 @@ Uso: disgracord-daemon [opções]
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Args {
     no_tray: bool,
+    null_audio: bool,
+    print_login_url: bool,
     print_stats: bool,
     seconds: Option<u64>,
     profile: Option<String>,
@@ -47,6 +53,8 @@ impl Args {
             let mut value = || args.next().with_context(|| format!("{arg} exige um valor"));
             match arg.as_str() {
                 "--no-tray" => parsed.no_tray = true,
+                "--null-audio" => parsed.null_audio = true,
+                "--print-login-url" => parsed.print_login_url = true,
                 "--print-stats" => parsed.print_stats = true,
                 "--seconds" => parsed.seconds = Some(value()?.parse()?),
                 "--profile" => {
@@ -167,6 +175,16 @@ async fn run_async(args: Args, storage: Storage) -> anyhow::Result<()> {
         server,
         tray: !args.no_tray,
         auto_update: args.profile.is_none(),
+        audio: if args.null_audio {
+            AudioBackend::Null
+        } else {
+            AudioBackend::Wasapi
+        },
+        browser: if args.print_login_url {
+            print_login_url
+        } else {
+            open_browser
+        },
         commands,
         command_sender,
     })
@@ -181,6 +199,12 @@ async fn run_async(args: Args, storage: Storage) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Para testes, que fazem o papel do navegador.
+fn print_login_url(url: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    writeln!(std::io::stdout(), "{url}")
 }
 
 async fn print_stats(mut meter: ResourceMeter) {

@@ -58,6 +58,9 @@ impl State {
             .map(|(user, (session, track, muted))| ParticipantState {
                 user_id: user.clone(),
                 display_name: user.clone(),
+                bio: String::new(),
+                avatar_id: None,
+                role: Role::User,
                 online: true,
                 in_voice: true,
                 muted: *muted,
@@ -152,9 +155,13 @@ impl Mock {
             .and_then(|v| v.strip_prefix("Bearer "))
             .unwrap_or_default();
         let (status, reply) = self.route(&path, user, &body).await;
+        // Só o começo do login redireciona, como o Worker faz pelo navegador.
+        let location = reply["location"]
+            .as_str()
+            .map_or(String::new(), |to| format!("location: {to}\r\n"));
         let reply = reply.to_string();
         let response = format!(
-            "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+            "HTTP/1.1 {status} X\r\n{location}content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
             reply.len()
         );
         let _ = stream.write_all(response.as_bytes()).await;
@@ -168,9 +175,23 @@ impl Mock {
             (session.user == user).then(|| session.commands.clone())
         };
         let not_owned = (403, json!({"error": "session_not_owned"}));
+        let profile = |user: &str| {
+            json!({"user_id": user, "display_name": user, "bio": "", "avatar_id": null,
+                   "role": "user"})
+        };
         match path {
             _ if user == "intruso" => (401, json!({"error": "unauthorized"})),
-            "/api/bootstrap" => (201, json!({"user_id": "ana", "token": "ana"})),
+            _ if path.starts_with("/desktop/login?") => {
+                let query = |name: &str| {
+                    let (_, value) = path.split_once(&format!("{name}=")).unwrap();
+                    value.split('&').next().unwrap().to_owned()
+                };
+                let (port, state) = (query("port"), query("state"));
+                let to = format!("http://127.0.0.1:{port}/callback?code=c&state={state}");
+                (302, json!({ "location": to }))
+            }
+            "/desktop/token" => (200, json!({"token": "ana", "user": profile("ana")})),
+            "/api/me" => (200, profile(user)),
             "/health" => (
                 200,
                 json!({"ok": true, "protocol_version": PROTOCOL_VERSION}),

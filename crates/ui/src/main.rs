@@ -13,6 +13,8 @@ mod lifecycle;
 mod memory;
 mod model;
 mod onboarding;
+mod photos;
+mod profile;
 mod settings;
 mod sidebar;
 mod store;

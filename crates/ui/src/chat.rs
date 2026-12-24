@@ -435,11 +435,25 @@ impl Root {
     }
 
     fn pick_image(&mut self, cx: &mut Context<Self>) {
+        self.choose_image(
+            "Anexar",
+            |this, paths, cx| this.attach_paths(&paths, cx),
+            cx,
+        );
+    }
+
+    /// Abre a janela de arquivos do Windows, só com imagens.
+    pub fn choose_image(
+        &mut self,
+        prompt: &'static str,
+        chosen: impl FnOnce(&mut Self, Vec<PathBuf>, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Anexar".into()),
+            prompt: Some(prompt.into()),
             filters: vec![PathPromptFilter {
                 name: "Imagens".into(),
                 patterns: clipboard::EXTENSIONS
@@ -450,7 +464,7 @@ impl Root {
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = picked.await {
-                let _ = this.update(cx, |this, cx| this.attach_paths(&paths, cx));
+                let _ = this.update(cx, |this, cx| chosen(this, paths, cx));
             }
         })
         .detach();
@@ -940,7 +954,10 @@ fn message_view(
             Avatar::new()
                 .size(28.)
                 .fallback(Avatar::initials(&message.display_name))
-                .fallback_background(wallpaper::bubble(theme, true)),
+                .fallback_background(wallpaper::bubble(theme, true))
+                .when_some(state.photo_of(&message.user_id), |this, photo| {
+                    this.image(photo)
+                }),
         )
         // O balão da biblioteca é translúcido demais para ficar sobre a arte:
         // `bare` mantém a linha e as ações, e o balão é o daqui.
