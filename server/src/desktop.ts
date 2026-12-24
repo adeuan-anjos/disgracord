@@ -85,7 +85,7 @@ export async function completeLogin(
   const providerError = url.searchParams.get("error");
   if (providerError !== null) {
     // O valor vem da URL: só repassa o que o aplicativo conhece.
-    const known = ["access_denied", "not_allowed"].includes(providerError);
+    const known = ["access_denied", "not_allowed", "approval_pending"].includes(providerError);
     return toApp(flow, { error: known ? providerError : "login_failed" });
   }
 

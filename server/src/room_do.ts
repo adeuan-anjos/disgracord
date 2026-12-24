@@ -1,6 +1,12 @@
 import { DurableObject } from "cloudflare:workers";
 import { randomBase64Url, timingSafeEqualStrings } from "./crypto.ts";
-import { initialDisplayName, isAdminEmail, isAllowedEmail, type AccessLists } from "./profile.ts";
+import {
+  initialDisplayName,
+  isAdminEmail,
+  isAllowedEmail,
+  parseEmail,
+  type AccessLists,
+} from "./profile.ts";
 import { closeSessions, type ClosedSession } from "./sfu.ts";
 
 export const PROTOCOL_VERSION = 2;
@@ -24,6 +30,15 @@ const BACKUP_RETRY_MS = 15 * 60 * 1000;
 const BACKUP_KEY = "backups/messages-latest.json.gz";
 /** Mensagens lidas do SQLite por vez no backup (não carrega o histórico todo na memória). */
 const BACKUP_PAGE_SIZE = 500;
+
+/** O endereço do servidor é público: limita o que desconhecidos podem gravar. */
+const MAX_PENDING_REQUESTS = 50;
+const PENDING_REQUEST_TTL_MS = 30 * 86_400_000;
+/** Repetir o login antes disso, com o mesmo nome, não grava nada. */
+const REQUEST_REFRESH_MS = 86_400_000;
+/** Pendentes e aprovados que ainda não entraram: o que o admin vê e pode recusar. */
+const OPEN_REQUEST = `(approved_at IS NULL
+  OR NOT EXISTS (SELECT 1 FROM members WHERE lower(members.email) = access_requests.email))`;
 
 /** Limite do texto de uma mensagem, em caracteres (code points). */
 const MAX_MESSAGE_CHARS = 4_000;
@@ -63,6 +78,10 @@ export interface LoginIdentity {
   email: string;
   emailVerified: boolean;
 }
+
+/** Login a conferir antes de o Better Auth gravar algo; `userId` nulo é uma conta nova. */
+export type AccessCheck = Omit<LoginIdentity, "userId"> & { userId: string | null };
+export type AccessError = "not_allowed" | "approval_pending";
 
 export interface LoginCode {
   codeHash: string;
@@ -155,6 +174,13 @@ export interface AdminUserInfo {
   in_voice: boolean;
 }
 
+export interface AccessRequest {
+  email: string;
+  name: string;
+  requested_at: number;
+  approved_at: number | null;
+}
+
 /** Sessão já removida do banco; o chamador deve fechar todos os `mids` no SFU. */
 export interface ClosedVoiceSession extends ClosedSession {
   /** `mid` publicado; `mids` traz também os inscritos. */
@@ -221,6 +247,14 @@ export class RoomDurableObject extends DurableObject<Env> {
           email_verified INTEGER NOT NULL,
           created_at INTEGER NOT NULL,
           revoked_at INTEGER
+        );
+
+        -- Pedidos de entrada; os aprovados ficam aqui e valem como ALLOWED_EMAILS.
+        CREATE TABLE IF NOT EXISTS access_requests (
+          email TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          requested_at INTEGER NOT NULL,
+          approved_at INTEGER
         );
 
         CREATE TABLE IF NOT EXISTS login_codes (
@@ -372,6 +406,122 @@ export class RoomDurableObject extends DurableObject<Env> {
   }
 
   /**
+   * Primeira etapa do login, antes de qualquer gravação no D1: `null` se a pessoa pode entrar.
+   * Um e-mail verificado ainda sem acesso vira um pedido para os admins.
+   */
+  async checkAccess(login: AccessCheck): Promise<AccessError | null> {
+    if (this.canLogin(login)) return null;
+    const email = parseEmail(login.email);
+    if (!login.emailVerified || email === null) return "not_allowed";
+
+    const sql = this.ctx.storage.sql;
+    const revoked = sql
+      .exec(
+        "SELECT 1 FROM members WHERE revoked_at IS NOT NULL AND (lower(email) = ? OR user_id = ?)",
+        email,
+        login.userId,
+      )
+      .toArray();
+    if (revoked.length > 0) return "not_allowed";
+
+    const now = Date.now();
+    const name = initialDisplayName(login.name);
+    const recent = sql
+      .exec(
+        "SELECT 1 FROM access_requests WHERE email = ? AND name = ? AND requested_at > ?",
+        email,
+        name,
+        now - REQUEST_REFRESH_MS,
+      )
+      .toArray();
+    if (recent.length > 0) return "approval_pending";
+
+    const before = this.pendingRequests();
+    sql.exec(
+      "DELETE FROM access_requests WHERE approved_at IS NULL AND requested_at <= ?",
+      now - PENDING_REQUEST_TTL_MS,
+    );
+    // Lotado, só quem já tem pedido pode atualizá-lo.
+    const saved = sql
+      .exec(
+        `INSERT INTO access_requests (email, name, requested_at)
+         SELECT ?1, ?2, ?3
+         WHERE (SELECT COUNT(*) FROM access_requests WHERE approved_at IS NULL AND email <> ?1) < ?4
+         ON CONFLICT(email) DO UPDATE SET name = excluded.name, requested_at = excluded.requested_at
+         RETURNING email`,
+        email,
+        name,
+        now,
+        MAX_PENDING_REQUESTS,
+      )
+      .toArray();
+    this.notifyPendingRequests(before);
+    return saved.length > 0 ? "approval_pending" : "not_allowed";
+  }
+
+  async listAccessRequests(): Promise<AccessRequest[]> {
+    return this.ctx.storage.sql
+      .exec<AccessRequest & Record<string, SqlStorageValue>>(
+        `SELECT email, name, requested_at, approved_at FROM access_requests
+         WHERE ${OPEN_REQUEST} ORDER BY requested_at, email`,
+      )
+      .toArray();
+  }
+
+  /** Recebe o e-mail já normalizado, como `refuseAccess`. */
+  async approveAccess(email: string): Promise<{ ok: true } | { error: "request_not_found" }> {
+    const before = this.pendingRequests();
+    const found = this.ctx.storage.sql
+      .exec(
+        `UPDATE access_requests SET approved_at = COALESCE(approved_at, ?)
+         WHERE email = ? RETURNING email`,
+        Date.now(),
+        email,
+      )
+      .toArray();
+    if (found.length === 0) return { error: "request_not_found" };
+    this.notifyPendingRequests(before);
+    // Um membro que tinha saído da lista volta a aparecer na hora.
+    this.broadcastPresence();
+    return { ok: true };
+  }
+
+  async refuseAccess(email: string): Promise<{ ok: true } | { error: "request_not_found" }> {
+    const before = this.pendingRequests();
+    const found = this.ctx.storage.sql
+      .exec(`DELETE FROM access_requests WHERE email = ? AND ${OPEN_REQUEST} RETURNING email`, email)
+      .toArray();
+    if (found.length === 0) return { error: "request_not_found" };
+    this.notifyPendingRequests(before);
+    return { ok: true };
+  }
+
+  private pendingRequests(): number {
+    return this.ctx.storage.sql
+      .exec<{ total: number }>(
+        "SELECT COUNT(*) AS total FROM access_requests WHERE approved_at IS NULL",
+      )
+      .one().total;
+  }
+
+  /** Avisa os admins conectados, se o número de pendentes mudou. */
+  private notifyPendingRequests(before: number): void {
+    const count = this.pendingRequests();
+    if (count === before) return;
+    const data = JSON.stringify({ type: "access_requests", count });
+    for (const ws of this.ctx.getWebSockets()) {
+      const att = ws.deserializeAttachment() as WsAttachment | null;
+      const member = att && this.activeMember(att.userId);
+      if (!member || this.roleOf(member) !== "admin") continue;
+      try {
+        ws.send(data);
+      } catch {
+        // socket morto será limpo em webSocketClose/Error
+      }
+    }
+  }
+
+  /**
    * Fim do login no navegador: cria ou atualiza o membro e guarda o código de uso único.
    * Quem foi revogado continua revogado e não recebe código.
    */
@@ -379,12 +529,24 @@ export class RoomDurableObject extends DurableObject<Env> {
     identity: LoginIdentity,
     code: LoginCode,
   ): Promise<{ error: "not_allowed" | "revoked" | null }> {
-    // A lista pode ter mudado desde o callback do Google.
-    if (!isAllowedEmail(this.env, identity.email, identity.emailVerified)) {
+    // As listas ou a aprovação podem ter mudado desde o callback do Google.
+    if (!this.canLogin(identity)) {
       return { error: "not_allowed" };
     }
     const sql = this.ctx.storage.sql;
     const now = Date.now();
+    const pending = this.pendingRequests();
+    const email = parseEmail(identity.email);
+    const previous = parseEmail(this.member(identity.userId)?.email);
+    if (previous !== email) {
+      // A aprovação não fica para trás na troca de e-mail, a menos que já seja de outro membro.
+      sql.exec(
+        `DELETE FROM access_requests WHERE email = ?1 AND NOT EXISTS
+           (SELECT 1 FROM members WHERE lower(email) = ?1 AND user_id <> ?2)`,
+        previous,
+        identity.userId,
+      );
+    }
     sql.exec(
       `INSERT INTO members (user_id, display_name, email, email_verified, created_at)
        VALUES (?, ?, ?, ?, ?)
@@ -397,6 +559,9 @@ export class RoomDurableObject extends DurableObject<Env> {
       identity.emailVerified ? 1 : 0,
       now,
     );
+    // Quem entrou por uma das listas não precisa mais do pedido que tinha feito.
+    sql.exec("DELETE FROM access_requests WHERE email = ? AND approved_at IS NULL", email);
+    this.notifyPendingRequests(pending);
     sql.exec("DELETE FROM login_codes WHERE expires_at <= ?", now);
     if (!this.activeMember(identity.userId)) return { error: "revoked" };
 
@@ -452,12 +617,40 @@ export class RoomDurableObject extends DurableObject<Env> {
     );
   }
 
-  /** Não foi revogado e continua na lista de e-mails permitidos. */
+  /** Está em uma das listas ou foi aprovado pelo app, sempre com e-mail verificado. */
+  private canEnter(email: string, verified: boolean): boolean {
+    if (isAllowedEmail(this.env, email, verified)) return true;
+    if (!verified) return false;
+    // Leitura pela chave primária: roda para cada membro fora das listas a cada presença.
+    const approved = this.ctx.storage.sql
+      .exec(
+        "SELECT 1 FROM access_requests WHERE email = ? AND approved_at IS NOT NULL",
+        parseEmail(email),
+      )
+      .toArray();
+    return approved.length > 0;
+  }
+
+  /**
+   * `canEnter` para quem está fazendo login: a aprovação de um e-mail não serve a outra conta
+   * se o membro que o usava foi revogado. As listas são decisão direta do admin e continuam valendo.
+   */
+  private canLogin({ userId, email, emailVerified }: AccessCheck): boolean {
+    if (!this.canEnter(email, emailVerified)) return false;
+    if (isAllowedEmail(this.env, email, emailVerified)) return true;
+    const revoked = this.ctx.storage.sql
+      .exec(
+        "SELECT 1 FROM members WHERE revoked_at IS NOT NULL AND lower(email) = ? AND user_id IS NOT ?",
+        parseEmail(email),
+        userId,
+      )
+      .toArray();
+    return revoked.length === 0;
+  }
+
+  /** Não foi revogado e continua podendo entrar. */
   private hasAccess(member: MemberRow): boolean {
-    return (
-      member.revoked_at === null &&
-      isAllowedEmail(this.env, member.email, member.email_verified === 1)
-    );
+    return member.revoked_at === null && this.canEnter(member.email, member.email_verified === 1);
   }
 
   /** Retorna o membro se ele existe e tem acesso. */
@@ -573,6 +766,12 @@ export class RoomDurableObject extends DurableObject<Env> {
       targetUserId,
     );
     this.ctx.storage.sql.exec("DELETE FROM login_codes WHERE user_id = ?", targetUserId);
+    const pending = this.pendingRequests();
+    this.ctx.storage.sql.exec(
+      "DELETE FROM access_requests WHERE email = ? AND approved_at IS NULL",
+      parseEmail(target.email),
+    );
+    this.notifyPendingRequests(pending);
     const voice = this.takeVoiceSession(targetUserId);
     const screens = this.takeScreens("user_id", targetUserId);
     this.closeSockets((att) => att.userId === targetUserId, 4003, "revoked", "Acesso revogado.");
@@ -1242,6 +1441,9 @@ export class RoomDurableObject extends DurableObject<Env> {
             participants: this.buildParticipants(),
           }),
         );
+        if (this.roleOf(self) === "admin") {
+          ws.send(JSON.stringify({ type: "access_requests", count: this.pendingRequests() }));
+        }
         break;
       }
 
