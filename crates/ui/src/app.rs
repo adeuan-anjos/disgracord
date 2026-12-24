@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use coss_gpui::kit::prelude::FluentBuilder as _;
 use coss_gpui::kit::{
     AnyElement, App, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Window,
-    WindowControlArea, div, px, white,
+    IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString, Styled as _, Subscription,
+    Window, WindowControlArea, div, px, white,
 };
 use coss_gpui::theme::with_alpha;
 use coss_gpui::window_controls::{TOTAL_WIDTH, window_controls};
@@ -20,7 +20,8 @@ use coss_gpui::{
     Separator, Spinner, ToastType, ToastViewport,
 };
 use disgracord_protocol::ipc::{
-    ConnectionState, DaemonSnapshot, IpcCommand, IpcEvent, ToastLevel, UiState, UpdatePhase,
+    ConnectionState, DaemonSnapshot, IpcCommand, IpcEvent, LocalScreenState, ToastLevel, UiState,
+    UpdatePhase,
 };
 
 use crate::admin::Admin;
@@ -32,7 +33,7 @@ use crate::lifecycle::{Grace, fullscreen_app_running};
 use crate::model::{Media, MediaMap, Model, capitalize};
 use crate::onboarding::Onboarding;
 use crate::photos::{Photo, Photos};
-use crate::screen::ScreenPicker;
+use crate::screen::{Embedded, ScreenPicker};
 use crate::settings::SettingsView;
 use crate::store::{Change, Source, Store};
 use crate::suggestion::Suggestion;
@@ -96,6 +97,10 @@ pub struct Root {
     pub settings: SettingsView,
     pub admin: Admin,
     pub screen_picker: ScreenPicker,
+    /// A tela mostrada no lugar das mensagens.
+    pub embedded: Option<Embedded>,
+    /// Fora das capturas de tela agora.
+    pub hidden_from_capture: bool,
     /// Problema a mostrar dentro do diálogo aberto, que cobre os toasts.
     pub dialog_error: Option<SharedString>,
     confirm: Option<Confirm>,
@@ -196,6 +201,8 @@ impl Root {
             settings,
             admin: Admin::new(cx),
             screen_picker: ScreenPicker::new(cx),
+            embedded: None,
+            hidden_from_capture: false,
             dialog_error: None,
             confirm: None,
             confirm_dialog: DialogHandle::create(cx),
@@ -256,6 +263,8 @@ impl Root {
             .minimize_behavior
             .auto_close_on_fullscreen_game
             && !window.is_window_active()
+            // A pessoa pode estar jogando em um monitor e assistindo em outro.
+            && !(self.embedded.is_some() && window.visibility().is_visible())
             && fullscreen_app_running()
         {
             self.close(window, cx);
@@ -287,6 +296,8 @@ impl Root {
         self.model.login_in_progress = false;
         self.settings.profile.busy = false;
         self.settings.capture = None;
+        self.model.screen = LocalScreenState::default();
+        self.screens_changed(window, cx);
         self.store.borrow_mut().finish_older(true);
         // Os pedidos de mídia em andamento se perderam.
         self.media.retain(|_, media| *media != Media::Loading);
@@ -359,7 +370,10 @@ impl Root {
             }
             IpcEvent::ScreenSourcesLoaded(sources) => self.screen_sources_loaded(sources, cx),
             IpcEvent::ScreenSourcesFailed { message } => self.screen_sources_failed(message),
-            IpcEvent::ScreenStateChanged(screen) => self.model.screen = screen,
+            IpcEvent::ScreenStateChanged(screen) => {
+                self.model.screen = screen;
+                self.screens_changed(window, cx);
+            }
             IpcEvent::UpdateStatus(update) => {
                 let restarting = update.phase == UpdatePhase::Restarting;
                 self.model.update = update;
@@ -412,6 +426,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         let account_changed = self.model.apply_snapshot(&snapshot);
+        self.screens_changed(window, cx);
         self.settings.profile.busy = false;
         self.request_photos(true, cx);
         if self.model.account.is_none()
@@ -688,6 +703,12 @@ impl Render for Root {
             .line_height(px(20.))
             .bg(theme.background)
             .text_color(theme.foreground)
+            // Só chega aqui o Esc que o campo, um menu ou um diálogo não usou.
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" && this.viewer.is_none() {
+                    this.escape(window, cx);
+                }
+            }))
             // Coberta pelo visualizador, a barra não pode responder por baixo.
             .when(viewer.is_none(), |this| {
                 this.child(self.title_bar(window, cx))

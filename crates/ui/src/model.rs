@@ -4,8 +4,8 @@ use std::collections::{HashMap, HashSet};
 
 use disgracord_protocol::ipc::{
     AccountInfo, AudioDevice, AudioDeviceList, ConnectionState, DaemonDiagnostics, DaemonSnapshot,
-    LocalScreenState, LocalVoiceState, ScreenShareStatus, SpeakingLevel, UpdateInfo, UpdatePhase,
-    UserSettings,
+    LocalScreenState, LocalVoiceState, ScreenShareStatus, ScreenView, SpeakingLevel, UpdateInfo,
+    UpdatePhase, UserSettings,
 };
 use disgracord_protocol::{
     AdminUser, ChatMessage, MAX_BIO, MAX_DISPLAY_NAME, ParticipantState, Role,
@@ -107,6 +107,21 @@ impl Model {
 
     pub fn is_watching(&self, user_id: &str) -> bool {
         self.screen.watching.iter().any(|w| w.user_id == user_id)
+    }
+
+    /// A tela mostrada dentro da janela: de quem é e, assim que existir, o nome da
+    /// imagem.
+    pub fn embedded(&self) -> Option<(&str, Option<&str>)> {
+        self.screen.watching.iter().find_map(|w| match &w.view {
+            ScreenView::Embedded { surface } => Some((&*w.user_id, surface.as_deref())),
+            ScreenView::Window => None,
+        })
+    }
+
+    /// A janela mostra o monitor em que pode estar: na captura, ela apareceria
+    /// dentro de si mesma sem fim.
+    pub fn mirrors_itself(&self) -> bool {
+        self.screen.sharing_monitor && self.embedded().is_some_and(|(id, _)| self.is_own(id))
     }
 
     /// A própria tela só pode ser vista no computador que a compartilha. Já
@@ -499,8 +514,40 @@ mod tests {
             user_id: "ana".into(),
             live: true,
             overloaded: false,
+            view: ScreenView::Window,
         });
         assert!(model.can_watch(&shared("ana")));
+    }
+
+    #[test]
+    fn only_the_own_monitor_inside_the_window_hides_it_from_capture() {
+        let watched = |id: &str, view| WatchedScreen {
+            user_id: id.into(),
+            live: true,
+            overloaded: false,
+            view,
+        };
+        let inside = |name: Option<&str>| ScreenView::Embedded {
+            surface: name.map(Into::into),
+        };
+        let mut model = Model {
+            account: Some(ana()),
+            ..Model::default()
+        };
+        model.screen.sharing_monitor = true;
+        assert_eq!(model.embedded(), None);
+        // Uma janela separada não ocupa o lugar.
+        model.screen.watching = vec![watched("ana", ScreenView::Window)];
+        assert_eq!(model.embedded(), None);
+        assert!(!model.mirrors_itself());
+        model.screen.watching.push(watched("bia", inside(None)));
+        assert_eq!(model.embedded(), Some(("bia", None)));
+        assert!(!model.mirrors_itself());
+        model.screen.watching = vec![watched("ana", inside(Some("x")))];
+        assert_eq!(model.embedded(), Some(("ana", Some("x"))));
+        assert!(model.mirrors_itself());
+        model.screen.sharing_monitor = false;
+        assert!(!model.mirrors_itself(), "a fonte é uma janela");
     }
 
     #[test]

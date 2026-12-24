@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{AdminUser, ChatMessage, ParticipantState, Role};
 
-pub const IPC_PROTOCOL_VERSION: u32 = 3;
+pub const IPC_PROTOCOL_VERSION: u32 = 4;
 /// Tamanho máximo do JSON de um frame.
 pub const MAX_IPC_FRAME: usize = 4 * 1024 * 1024;
 /// Maior PNG que cabe em `SendMessage::image_rgba_png` (vai em base64). Acima
@@ -161,9 +161,13 @@ pub enum IpcCommand {
         source_id: String,
     },
     StopScreenShare,
-    /// Abre uma janela com a tela da pessoa. Exige estar na chamada.
+    /// Mostra a tela da pessoa. Exige estar na chamada.
     WatchScreen {
         user_id: String,
+        /// Placa de vídeo da interface (o LUID), para mostrar a tela dentro dela
+        /// no lugar da que estiver lá. `None` abre uma janela separada, ou leva
+        /// para uma a tela que está na interface.
+        adapter: Option<i64>,
     },
     StopWatching {
         user_id: String,
@@ -291,6 +295,8 @@ pub struct LocalVoiceState {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalScreenState {
     pub share: ScreenShareStatus,
+    /// A fonte compartilhada é um monitor inteiro, e não uma janela.
+    pub sharing_monitor: bool,
     pub watching: Vec<WatchedScreen>,
 }
 
@@ -327,6 +333,19 @@ pub struct WatchedScreen {
     pub live: bool,
     /// A conexão deste computador não comporta o vídeo.
     pub overloaded: bool,
+    pub view: ScreenView,
+}
+
+/// Onde uma tela assistida aparece.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ScreenView {
+    /// Em uma janela do próprio processo de tela.
+    #[default]
+    Window,
+    /// Dentro da interface. `surface` é o nome da imagem (ver
+    /// [`surface`](crate::surface)), assim que existir.
+    Embedded { surface: Option<String> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

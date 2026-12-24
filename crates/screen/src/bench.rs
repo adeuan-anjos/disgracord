@@ -124,7 +124,7 @@ pub fn run(config: &BenchConfig) -> Result<BenchReport> {
         let (viewer, notices) = Viewer::open(ViewerConfig {
             title: "Tela de teste".into(),
             adapter: config.share.adapter,
-            hide_from_capture: false,
+            ..Default::default()
         })?;
         Sink::Window { viewer, notices }
     } else {

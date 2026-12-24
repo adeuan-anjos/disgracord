@@ -9,6 +9,7 @@ mod chat;
 pub mod ipc;
 mod profile;
 mod screen;
+pub mod surface;
 
 pub use chat::*;
 pub use profile::*;

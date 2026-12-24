@@ -18,6 +18,7 @@ mod profile;
 mod screen;
 mod settings;
 mod sidebar;
+mod stage;
 mod store;
 mod suggestion;
 mod theme;

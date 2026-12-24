@@ -539,8 +539,10 @@ impl App {
         }
         if self.clients.is_empty() {
             self.engine.handle().set_monitored(false);
-            // Sem janela aberta, ninguém conseguiria desligar o teste.
+            // Sem janela aberta, ninguém conseguiria desligar o teste nem ver a
+            // tela que estava nela.
             self.set_mic_test(false);
+            self.screens.close_embedded();
         }
     }
 
@@ -660,7 +662,9 @@ impl App {
                 self.use_screens(|screens, access| screens.start_share(access, source_id));
             }
             IpcCommand::StopScreenShare => self.screens.stop_share(),
-            IpcCommand::WatchScreen { user_id } => self.watch_screen(&user_id),
+            IpcCommand::WatchScreen { user_id, adapter } => {
+                self.watch_screen(&user_id, adapter);
+            }
             IpcCommand::StopWatching { user_id } => self.screens.stop_watching(&user_id),
             IpcCommand::CheckForUpdate => self.check_for_update(),
             IpcCommand::ApplyUpdate => self.apply_update(),
@@ -1207,12 +1211,12 @@ impl App {
         }
     }
 
-    fn watch_screen(&mut self, user_id: &str) {
+    fn watch_screen(&mut self, user_id: &str, adapter: Option<i64>) {
         let person = self.participants.iter().find(|p| p.user_id == user_id);
         let Some(person) = person.cloned() else {
             return self.toast(ToastLevel::Error, "Esta pessoa não está mais na sala");
         };
-        self.use_screens(|screens, access| screens.watch(access, &person));
+        self.use_screens(|screens, access| screens.watch(access, &person, adapter));
     }
 
     fn on_screen(&mut self, report: Report) {

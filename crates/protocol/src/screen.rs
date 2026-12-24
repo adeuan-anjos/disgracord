@@ -79,6 +79,9 @@ pub mod helper {
         pub user_id: String,
         /// Para o título da janela.
         pub display_name: String,
+        /// Placa de vídeo da interface, para mostrar a tela dentro dela. `None`
+        /// abre uma janela.
+        pub adapter: Option<i64>,
     }
 
     /// O fim da stdin equivale a `Stop`.
@@ -88,10 +91,14 @@ pub mod helper {
         Stop,
         /// Só em `watch`: quem compartilha trocou de sessão.
         Refresh,
-        /// Só em `share`, como o seguinte: mostra a própria tela em uma janela, sem
-        /// usar a rede.
-        OpenPreview,
+        /// Só em `share`, como o seguinte: mostra a própria tela, sem usar a rede.
+        /// `adapter` é como em `WatchSetup`.
+        OpenPreview {
+            adapter: Option<i64>,
+        },
         ClosePreview,
+        /// Leva para uma janela a tela mostrada dentro da interface.
+        OpenWindow,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,10 +114,16 @@ pub mod helper {
         Overloaded {
             active: bool,
         },
-        /// Só em `share`: a janela da prévia abriu, ou fechou por qualquer motivo.
-        /// `problem`, quando há, já serve para mostrar à pessoa.
+        /// Só em `watch`: a tela vai aparecer dentro da interface, na imagem com este
+        /// nome (ver [`surface`](crate::surface)), ou em uma janela.
+        View {
+            surface: Option<String>,
+        },
+        /// Só em `share`: a prévia abriu, com `surface` como em `View`, ou fechou
+        /// por qualquer motivo. `problem`, quando há, já serve para mostrar à pessoa.
         Preview {
             open: bool,
+            surface: Option<String>,
             problem: Option<String>,
         },
         /// Uma vez por segundo enquanto conectado.

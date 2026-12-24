@@ -1,21 +1,23 @@
-//! Compartilhamento de tela: escolha da fonte, aviso de transmissão e o botão
-//! de assistir. A imagem dos outros aparece em janelas do próprio daemon.
+//! Compartilhamento de tela: escolha da fonte, aviso de transmissão, o botão de
+//! assistir e o painel com a tela, sobre as mensagens.
 
 use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use coss_gpui::group::Segment;
 use coss_gpui::kit::prelude::FluentBuilder as _;
 use coss_gpui::kit::{
-    AnyElement, App, AppContext as _, Context, Div, ElementId, Entity, IntoElement, ObjectFit,
-    ParentElement as _, RenderImage, SharedString, Styled as _, StyledImage as _, Window, div, img,
+    AnyElement, App, AppContext as _, ClickEvent, Context, Div, ElementId, Entity, FontWeight,
+    InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, RenderImage, Role,
+    SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window, div, img,
     px,
 };
 use coss_gpui::theme::with_alpha;
 use coss_gpui::{
     ActiveTheme as _, Button, ButtonSize, ButtonVariant, Dialog, DialogClose, DialogDescription,
-    DialogFooter, DialogHandle, DialogHeader, DialogPanel, DialogPopup, DialogTitle, IconName,
-    Spinner, Tabs, TabsList, TabsPanel, TabsTab,
+    DialogFooter, DialogHandle, DialogHeader, DialogPanel, DialogPopup, DialogTitle, Group,
+    IconName, Side, Spinner, Tabs, TabsList, TabsPanel, TabsTab, Tooltip,
 };
 use disgracord_protocol::ParticipantState;
 use disgracord_protocol::ipc::{IpcCommand, ScreenShareStatus, ScreenSource, ScreenSourceKind};
@@ -24,6 +26,7 @@ use image::{ImageFormat, ImageReader, Limits};
 use crate::app::Root;
 use crate::icons::{Glyph, glyph};
 use crate::model::capitalize;
+use crate::stage::{self, Broken, Stage};
 use crate::widgets::{caption, column, error_line, heading, on_click, row};
 
 const MONITORS: &str = "monitors";
@@ -38,6 +41,16 @@ const PREVIEW_WIDTH: f32 = CARD_WIDTH - 2. * CARD_PADDING;
 const PREVIEW_HEIGHT: f32 = PREVIEW_WIDTH * 9. / 16.;
 /// O daemon envia até 320x180.
 const MAX_THUMBNAIL_SIDE: u32 = 1024;
+
+pub const WEAK_CONNECTION: &str = "Sua conexão não está comportando o vídeo";
+
+/// A tela mostrada dentro da janela.
+pub struct Embedded {
+    user_id: String,
+    surface: Option<String>,
+    /// `None` até o processo de tela informar a imagem.
+    stage: Option<Entity<Stage>>,
+}
 
 struct Choice {
     source: ScreenSource,
@@ -260,6 +273,155 @@ impl Root {
         )
     }
 
+    /// Acompanha o daemon: abre, troca ou fecha a tela mostrada na janela.
+    pub fn screens_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let hidden = self.model.mirrors_itself();
+        if std::mem::replace(&mut self.hidden_from_capture, hidden) != hidden {
+            stage::hide_from_capture(window, hidden);
+        }
+        let wanted = self.model.embedded();
+        let current = self.embedded.as_ref();
+        if wanted == current.map(|e| (&*e.user_id, e.surface.as_deref())) {
+            return;
+        }
+        self.embedded = wanted.map(|(user_id, surface)| Embedded {
+            user_id: user_id.to_owned(),
+            surface: surface.map(str::to_owned),
+            stage: surface.and_then(|name| match Stage::open(name, cx) {
+                Ok(stage) => {
+                    cx.subscribe(&stage, |root, _, _: &Broken, _| root.open_in_window())
+                        .detach();
+                    Some(stage)
+                }
+                Err(_) => {
+                    self.open_in_window();
+                    None
+                }
+            }),
+        });
+    }
+
+    /// Também a saída quando não dá para mostrar a imagem aqui.
+    fn open_in_window(&self) {
+        if let Some((user_id, _)) = self.model.embedded() {
+            self.send(IpcCommand::WatchScreen {
+                user_id: user_id.to_owned(),
+                adapter: None,
+            });
+        }
+    }
+
+    fn close_embedded(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((user_id, _)) = self.model.embedded() {
+            self.send(IpcCommand::StopWatching {
+                user_id: user_id.to_owned(),
+            });
+            self.focus_composer(window, cx);
+        }
+    }
+
+    /// Com a tela aberta, o Esc desfaz uma coisa por vez: a resposta em andamento
+    /// e, depois, o painel.
+    pub fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.embedded.is_none() {
+            return;
+        }
+        if self.reply_to.take().is_none() {
+            self.close_embedded(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// O painel com a tela, que cobre as mensagens.
+    pub fn screen_panel(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let embedded = self.embedded.as_ref()?;
+        let theme = *cx.theme();
+        let root = cx.entity();
+        let title = if self.model.is_own(&embedded.user_id) {
+            "Sua tela".to_owned()
+        } else {
+            format!("Tela de {}", self.model.display_name(&embedded.user_id))
+        };
+        let weak = self.model.is_overloaded(&embedded.user_id);
+        let status = weak
+            .then(|| WEAK_CONNECTION.to_owned())
+            .into_iter()
+            .chain(unread_label(self.unread_count()))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let open = header_button(
+            "screen-window",
+            "Abrir em janela",
+            IconName::ExternalLink,
+            on_click(&root, |root, window, cx| {
+                root.open_in_window();
+                root.focus_composer(window, cx);
+            }),
+        );
+        let close = header_button(
+            "screen-close",
+            "Fechar",
+            IconName::X,
+            on_click(&root, |root, window, cx| root.close_embedded(window, cx)),
+        );
+        let header = row(12.)
+            .flex_shrink_0()
+            .h(px(48.))
+            .pl(px(16.))
+            .pr(px(10.))
+            .border_b_1()
+            .border_color(theme.border)
+            .child(glyph(Glyph::Screen, 18., theme.muted_foreground))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(16.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(title.clone()),
+            )
+            .child(caption(status, cx).flex_1().min_w_0().truncate())
+            .child(
+                Group::new("screen-actions")
+                    .accessibility_label("Ações da tela")
+                    .custom(open)
+                    .separator()
+                    .custom(close),
+            );
+        let image = match &embedded.stage {
+            Some(stage) => stage.clone().into_any_element(),
+            None => stage::waiting(cx).into_any_element(),
+        };
+        Some(
+            div().size_full().p(px(8.)).child(
+                column(0.)
+                    .id("screen")
+                    .role(Role::Group)
+                    .aria_label(title)
+                    .size_full()
+                    .overflow_hidden()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.background)
+                    .text_color(theme.foreground)
+                    .child(header)
+                    .child(div().flex_1().min_h_0().child(image)),
+            ),
+        )
+    }
+
+    /// Mensagens dos outros que chegaram enquanto o painel as cobria.
+    fn unread_count(&self) -> usize {
+        let store = self.store.borrow();
+        let unread = store.iter().filter(|m| {
+            m.seq > self.model.last_read_seq
+                && m.deleted_at.is_none()
+                && !self.model.is_own(&m.user_id)
+        });
+        unread.count()
+    }
+
     /// Só para quem está na chamada. Na própria linha, abre a prévia.
     pub fn watch_button(
         &self,
@@ -287,15 +449,47 @@ impl Root {
                 .min_w(width)
                 .label(label)
                 .accessibility_label(description)
-                .on_click(on_click(root, move |root, _, _| {
+                .on_click(on_click(root, move |root, window, _| {
                     let user_id = user_id.clone();
                     root.send(if watching {
                         IpcCommand::StopWatching { user_id }
                     } else {
-                        IpcCommand::WatchScreen { user_id }
+                        let adapter = stage::adapter(window);
+                        IpcCommand::WatchScreen { user_id, adapter }
                     });
                 })),
         )
+    }
+}
+
+/// Um botão do grupo no cabeçalho do painel, com o nome na dica.
+fn header_button(
+    id: &'static str,
+    label: &'static str,
+    icon: IconName,
+    handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl FnOnce(Segment) -> Tooltip + 'static {
+    move |segment| {
+        Tooltip::new(
+            (id, 0usize),
+            Button::new(id)
+                .variant(ButtonVariant::Outline)
+                .size(ButtonSize::IconSm)
+                .icon(icon)
+                .segment(segment)
+                .accessibility_label(label)
+                .on_click(handler),
+        )
+        .side(Side::Bottom)
+        .content(label)
+    }
+}
+
+fn unread_label(count: usize) -> Option<String> {
+    match count {
+        0 => None,
+        1 => Some("1 mensagem nova".into()),
+        _ => Some(format!("{count} mensagens novas")),
     }
 }
 
