@@ -35,9 +35,9 @@ Quem usava o `.zip` da v0.1.0 precisa executar o instalador uma vez: aquela vers
 
 ### Entrar com o Google
 
-Peça o endereço do servidor (`https://...`) a quem o administra, cole-o na tela inicial e clique em **Continuar com o Google**. O login acontece no seu navegador; ao terminar, volte ao programa. Se desistir, clique em **Cancelar**: a espera também acaba sozinha em 5 minutos.
+Clique em **Continuar com o Google**. Se a tela inicial pedir o endereço do servidor (`https://...`), peça-o a quem o administra e cole-o antes. Quando o instalador já traz um servidor, dá para trocar em **Usar outro servidor**. O login acontece no seu navegador; ao terminar, volte ao programa. Se desistir, clique em **Cancelar**: a espera também acaba sozinha em 5 minutos.
 
-Confira o endereço antes de entrar: quem administra o servidor vê seu nome e seu e-mail do Google. Nome, foto e bio podem ser mudados em **Configurações → Perfil**.
+Entre só em um servidor em que você confia: quem administra o servidor vê seu nome e seu e-mail do Google. Nome, foto e bio podem ser mudados em **Configurações → Perfil**.
 
 Quem usava um convite de uma versão anterior precisa entrar de novo. O endereço do servidor já aparece preenchido.
 
@@ -135,8 +135,10 @@ O arquivo da chave privada não é cifrado. Guarde-o fora do repositório, com u
 3. Faça o commit, envie-o ao GitHub e publique (requer o [GitHub CLI](https://cli.github.com/) autenticado):
 
    ```powershell
-   .\scripts\release.ps1 -Version 0.2.0 -Repo dono/repositorio -SigningKey E:\chaves\disgracord.key -Publish
+   .\scripts\release.ps1 -Version 0.2.0 -Repo dono/repositorio -SigningKey E:\chaves\disgracord.key -Server https://voz.example -Publish
    ```
+
+   `-Server` põe o endereço do seu servidor no instalador, e as pessoas só precisam entrar com o Google. Repita-o em toda versão: sem ele, a tela inicial pede o endereço. Ele fica legível no executável, então não o trate como segredo.
 
 O script audita o repositório, roda os testes, compila, confere se os executáveis não contêm caminhos da sua máquina, gera o instalador, assina o manifesto e publica. `-SkipTests` pula os testes e o clippy em builds locais. O Inno Setup, usado no instalador, é baixado para `target/` na primeira vez. Se o Windows bloquear o script, use `powershell -ExecutionPolicy Bypass -File scripts\release.ps1 ...`.
 

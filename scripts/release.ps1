@@ -6,7 +6,7 @@ Compila, gera o instalador, assina e (opcionalmente) publica uma versão do Disg
 .\scripts\release.ps1 -Version 0.2.0 -SkipTests
 
 .EXAMPLE
-.\scripts\release.ps1 -Version 0.2.0 -Repo dono/repo -SigningKey E:\chaves\disgracord.key -Publish
+.\scripts\release.ps1 -Version 0.2.0 -Repo dono/repo -SigningKey E:\chaves\disgracord.key -Server https://voz.example -Publish
 #>
 [CmdletBinding()]
 param(
@@ -19,6 +19,11 @@ param(
 
     [ValidatePattern('^[A-Za-z0-9_-]+/[A-Za-z0-9_-][A-Za-z0-9._-]*$')]
     [string]$Repo,
+
+    # Servidor que já vem no instalador. Sem ele, cada pessoa digita o endereço.
+    # Só minúsculas no esquema: a interface ignoraria "HTTPS://".
+    [ValidatePattern('^(https://([A-Za-z0-9-]+\.)+[A-Za-z0-9-]+|https?://localhost)(:\d{1,5})?$', Options = 'None')]
+    [string]$Server,
 
     [switch]$Publish,
 
@@ -111,6 +116,7 @@ function Get-InnoCompiler {
 
 $savedFlags = $env:CARGO_ENCODED_RUSTFLAGS
 $savedCl = $env:CL
+$savedServer = $env:DISGRACORD_SERVER
 Push-Location $Root
 try {
     Write-Step 'Conferindo parâmetros'
@@ -118,6 +124,9 @@ try {
         if (-not $Repo) { throw '-Publish exige -Repo dono/repositorio.' }
         Assert-CleanTree
         Invoke-Native gh @('auth', 'status')
+        if (-not $Server) {
+            Write-Warning 'Sem -Server, cada pessoa vai ter de digitar o endereço do servidor.'
+        }
     }
 
     # Com outra versão no executável, o updater ofereceria a mesma release sempre.
@@ -181,6 +190,10 @@ try {
     $trim = @($userHome, $cargoHome, $Root) | ForEach-Object { "`"/d1trimfile:$_`"" }
     $env:CL = (@($savedCl) + $trim | Where-Object { $_ }) -join ' '
 
+    # Sem -Server a variável sai, para uma sobra do ambiente não ir no instalador.
+    $env:DISGRACORD_SERVER = $null
+    if ($Server) { $env:DISGRACORD_SERVER = $Server }
+
     # Pasta separada: estas flags invalidariam o cache do desenvolvimento.
     Invoke-Native cargo @('build', '--release', '--locked', '-p', 'disgracord-daemon', '-p', 'disgracord-screen', '--target-dir', 'target\dist')
     Invoke-Native cargo @('build', '--release', '--locked', '--manifest-path', $UiManifest, '--target-dir', 'target\dist-ui')
@@ -233,5 +246,6 @@ try {
 finally {
     $env:CARGO_ENCODED_RUSTFLAGS = $savedFlags
     $env:CL = $savedCl
+    $env:DISGRACORD_SERVER = $savedServer
     Pop-Location
 }
