@@ -76,7 +76,7 @@ O backend fica em [`server/`](server/) e roda na sua conta da Cloudflare. O pass
 ## Segurança
 
 - **Login:** feito no navegador do sistema (RFC 8252) com PKCE. O programa nunca vê sua senha do Google. A resposta chega por uma porta temporária, aberta só em `127.0.0.1` e só durante o login.
-- **Token da sessão:** cifrado no disco com o Windows DPAPI, vinculado ao seu usuário do Windows. Sair da conta encerra a sessão também no servidor.
+- **Token da sessão:** cifrado no disco com o Windows DPAPI, vinculado ao seu usuário do Windows. Sair da conta encerra a sessão também no servidor; se ele estiver fora do ar, o programa avisa, e a sessão só vence depois de 90 dias sem uso.
 - **Named Pipe:** a ACL só dá acesso ao usuário que iniciou o daemon.
 - **Atualizações:** manifesto assinado com Ed25519 e instalador conferido por SHA-256. Versões iguais ou mais antigas são recusadas.
 - **Imagens:** o bucket R2 é privado, e o Worker só entrega arquivos a usuários autenticados.

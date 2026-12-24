@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use disgracord_daemon::storage::{ChatState, Storage, protect};
 use disgracord_protocol::ipc::{ConnectionState, IpcCommand, IpcEvent, UiState};
 use disgracord_protocol::{ChatMessage, PROTOCOL_VERSION, Role, ServerWsMessage};
 use futures_util::{SinkExt, StreamExt};
@@ -296,6 +297,68 @@ async fn login_chat_image_and_session_survive_a_restart() {
         .unwrap();
     send(&mut client, IpcCommand::ShutdownDaemon).await;
     assert!(daemon.exit().await.success());
+}
+
+#[tokio::test]
+async fn a_failed_login_is_still_explained_when_the_window_reopens() {
+    let (_mock, url) = Mock::start().await;
+    let home = tempfile::tempdir().unwrap();
+    let mut daemon = Daemon::start(home.path(), "failed", false);
+    let (mut client, _) = daemon.connect().await;
+    let server_url = url.clone();
+    send(&mut client, IpcCommand::LoginWithGoogle { server_url }).await;
+    let login = reqwest::Url::parse(&daemon.login_url().await).unwrap();
+    drop(client);
+
+    let query = |name: &str| login.query_pairs().find(|(k, _)| k == name).unwrap().1;
+    let (port, state) = (query("port"), query("state"));
+    // Um cancelamento: as outras falhas abririam a interface.
+    let back = format!("http://127.0.0.1:{port}/callback?error=access_denied&state={state}");
+    reqwest::get(back).await.unwrap();
+
+    let (mut client, welcome) = daemon.connect().await;
+    let mut snapshot = welcome.snapshot;
+    if snapshot.login_in_progress {
+        snapshot = until(&mut client, "fim do login", |event| match event {
+            IpcEvent::Snapshot(s) if !s.login_in_progress => Some(*s),
+            _ => None,
+        })
+        .await;
+    }
+    let reason = "login cancelado".to_owned();
+    assert_eq!(snapshot.connection, ConnectionState::Rejected { reason });
+}
+
+#[tokio::test]
+async fn invite_era_account_leads_to_a_clean_sign_in_screen() {
+    let home = tempfile::tempdir().unwrap();
+    let folder = format!("Disgracord-it-old-{}", std::process::id());
+    let storage = Storage::at(home.path().join(folder)).unwrap();
+    let old = br#"{"server_url":"https://voz.example","user_id":"u_1","display_name":"Ana",
+        "is_admin":true,"token":"antigo"}"#;
+    let credentials = storage.root().join("credentials.dpapi");
+    std::fs::write(&credentials, protect(old).unwrap()).unwrap();
+    let chat = ChatState {
+        ui: UiState {
+            draft_text: "rascunho".into(),
+            ..UiState::default()
+        },
+        last_read_seq: 9,
+    };
+    storage.save_chat_state(&chat).unwrap();
+
+    let daemon = Daemon::start(home.path(), "old", false);
+    let snapshot = daemon.connect().await.1.snapshot;
+    assert_eq!(snapshot.account, None);
+    assert_eq!(snapshot.connection, ConnectionState::LoggedOut);
+    let server = snapshot.settings.last_server.as_deref();
+    assert_eq!(server, Some("https://voz.example"));
+    assert_eq!(
+        (snapshot.ui_state, snapshot.last_read_seq),
+        (UiState::default(), 0)
+    );
+    assert_eq!(storage.load_chat_state(), ChatState::default());
+    assert!(!credentials.exists());
 }
 
 /// O mínimo do Worker: conta única, chat e uma mídia.

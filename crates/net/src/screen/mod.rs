@@ -260,7 +260,13 @@ async fn supervise<R: Role>(mut role: R, client: SfuClient, mut stop: oneshot::R
             }
             Err(error) => {
                 let give_up = match &error {
-                    ScreenError::Api(ApiError::Status { status, .. }) => match status {
+                    ScreenError::Api(ApiError::Status { status, code }) => match status {
+                        // Encerrada no servidor durante a negociação, por exemplo
+                        // porque quem compartilha trocou de sessão.
+                        403 if code == "session_not_owned" => {
+                            refusals += 1;
+                            refusals >= MAX_REFUSALS
+                        }
                         401 | 403 => true,
                         404 | 409 => {
                             refusals += 1;

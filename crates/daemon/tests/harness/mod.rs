@@ -1,5 +1,6 @@
 //! Inicia o executável real com dados isolados e conversa pelo Named Pipe.
 
+use std::ffi::OsString;
 use std::io::{BufRead as _, BufReader};
 use std::path::Path;
 use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
@@ -10,6 +11,11 @@ use disgracord_protocol::ipc::{ConnectionState, DaemonSnapshot, IpcCommand, IpcE
 use tokio::time::{Instant, sleep, timeout};
 
 const WAIT: Duration = Duration::from_secs(15);
+
+pub fn daemon_exe() -> OsString {
+    std::env::var_os("DISGRACORD_DAEMON_EXE")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_disgracord-daemon").into())
+}
 
 pub struct Daemon {
     pub child: Child,
@@ -26,10 +32,13 @@ impl Daemon {
     }
 
     fn command_with_devices(home: &Path, profile: &str) -> Command {
-        let mut command = Command::new(
-            std::env::var_os("DISGRACORD_DAEMON_EXE")
-                .unwrap_or_else(|| env!("CARGO_BIN_EXE_disgracord-daemon").into()),
-        );
+        // Uma cópia em `home`, se o teste a fez para pôr outros executáveis ao lado.
+        let copy = home.join("disgracord-daemon.exe");
+        let mut command = Command::new(if copy.exists() {
+            copy.into()
+        } else {
+            daemon_exe()
+        });
         command
             .args(["--no-tray", "--print-login-url", "--profile", profile])
             .env("LOCALAPPDATA", home);

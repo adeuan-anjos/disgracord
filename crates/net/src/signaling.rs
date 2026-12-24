@@ -160,8 +160,12 @@ async fn connect(url: &str, token: &Secret) -> Result<Socket, Ended> {
         Ok(Err(WsError::Http(response))) => {
             let status = response.status().as_u16();
             match status {
-                401 => return Err(Ended::Fatal("sua sessão terminou; entre de novo".into())),
-                403 => return Err(Ended::Fatal("seu acesso foi revogado".into())),
+                401 => {
+                    return Err(Ended::Fatal(
+                        "sua sessão terminou; saia da conta e entre de novo".into(),
+                    ));
+                }
+                403 => return Err(Ended::Fatal("acesso recusado pelo servidor".into())),
                 _ => {}
             }
             tracing::warn!(status, "upgrade WebSocket recusado");

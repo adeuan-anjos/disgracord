@@ -643,14 +643,13 @@ mod tests {
             fps: 60,
             kbps: 8_000,
         });
-        for line in lines {
-            match serde_json::from_str(&line).unwrap() {
-                HelperCommand::Stop => break,
+        end(
+            match serde_json::from_str(&lines.next().unwrap()).unwrap() {
+                HelperCommand::Stop => EndReason::Stopped,
                 // Desiste, como se o servidor ainda não tivesse a sessão nova.
-                HelperCommand::Refresh => return end(EndReason::NotSharing),
-            }
-        }
-        end(EndReason::Stopped);
+                HelperCommand::Refresh => EndReason::NotSharing,
+            },
+        );
     }
 
     fn access() -> Access {

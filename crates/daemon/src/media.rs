@@ -86,7 +86,10 @@ fn avatar_from_bytes(source: &[u8]) -> Result<PreparedImage, MediaError> {
     let image = decode(source)?;
     let side = image.width().min(image.height());
     let (x, y) = ((image.width() - side) / 2, (image.height() - side) / 2);
-    let mut rgb = flatten(image.crop_imm(x, y, side, side));
+    let square = image.crop_imm(x, y, side, side);
+    // A original pode ter centenas de MB: sai antes da conversão.
+    drop(image);
+    let mut rgb = flatten(square);
     if side > AVATAR_SIDE {
         rgb = image::imageops::resize(&rgb, AVATAR_SIDE, AVATAR_SIDE, FilterType::CatmullRom);
     }

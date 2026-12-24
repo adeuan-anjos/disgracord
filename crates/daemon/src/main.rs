@@ -29,8 +29,9 @@ use windows::Win32::System::Console::{
 const USAGE: &str = "\
 Uso: disgracord-daemon [opções]
   --no-tray          não mostra o ícone na bandeja nem avisos do Windows
-  --null-audio       não abre microfone nem saída de som (testes)
+  --null-audio       não abre microfone nem saída de som (só com --profile)
   --print-login-url  imprime o endereço de login em vez de abrir o navegador
+                     (só com --profile)
   --print-stats      imprime RAM privada e CPU a cada segundo
   --seconds <N>      encerra sozinho após N segundos
   --profile <nome>   usa pasta de dados e pipe separados (testes)";
@@ -70,6 +71,9 @@ impl Args {
                 }
                 _ => bail!("opção desconhecida: {arg}\n{USAGE}"),
             }
+        }
+        if parsed.profile.is_none() && (parsed.null_audio || parsed.print_login_url) {
+            bail!("--null-audio e --print-login-url exigem --profile");
         }
         Ok(parsed)
     }

@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use disgracord_net::sfu_client::{Secret, SfuClient};
 use disgracord_net::voice_client::{
-    self, AudioPorts, ClientOptions, VoiceCommand, VoiceError, VoiceStatus, WsState,
+    self, AudioPorts, ClientOptions, VOICE_REPLACED, VoiceCommand, VoiceError, VoiceStatus, WsState,
 };
 use disgracord_net::{EncodedAudioFrame, IncomingRtp};
 use disgracord_protocol::ServerWsMessage;
@@ -207,6 +207,51 @@ async fn real_audio_is_delivered_with_its_author_and_voice_is_optional() {
         client.send(VoiceCommand::Leave).await;
         client.task.await.unwrap().unwrap();
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn voice_taken_by_another_login_is_not_taken_back() {
+    let (mock, url) = Mock::start().await;
+    let (mut first, _audio, _rx, mut messages) = Client::online(&url, "ana");
+    first.send(VoiceCommand::JoinVoice).await;
+    first.until("entrar", |s| s.stats.ice_connected).await;
+    let mut second = Client::join(&url, "ana+2", false);
+    second.until("assumir", |s| s.stats.ice_connected).await;
+    first.until("sair", |s| !s.in_voice).await;
+    let told = async {
+        while let Some(message) = messages.recv().await {
+            if matches!(message, ServerWsMessage::Error { code, .. } if code == VOICE_REPLACED) {
+                return;
+            }
+        }
+        panic!("sem aviso");
+    };
+    tokio::time::timeout(Duration::from_secs(5), told)
+        .await
+        .unwrap();
+    // A nova sessão gera presença; nada disso pode virar `voice_leave`.
+    second.send(VoiceCommand::ReconnectSfu).await;
+    second
+        .until("nova sessão", |s| s.stats.sfu_reconnects == 1)
+        .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    {
+        let mut state = mock.state.lock().unwrap();
+        assert_eq!(state.publishes, ["ana", "ana+2", "ana+2"]);
+        assert!(state.leaves.is_empty(), "{:?}", state.leaves);
+        state.lose_replaced = true;
+    }
+
+    // A volta, agora sem o aviso: só `session_not_owned` depois de reconectar.
+    first.send(VoiceCommand::JoinVoice).await;
+    first.until("retomar", |s| s.stats.ice_connected).await;
+    second.send(VoiceCommand::DropWebSocket).await;
+    second.until("sair sem o aviso", |s| !s.in_voice).await;
+    let state = mock.state.lock().unwrap();
+    assert_eq!(state.publishes.last().unwrap(), "ana");
+    assert_eq!(state.publishes.len(), 4);
+    assert!(state.voices.contains_key("ana"));
+    assert!(first.status.borrow().in_voice);
 }
 
 #[tokio::test]

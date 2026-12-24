@@ -13,11 +13,15 @@ use std::time::Duration;
 
 use disgracord_audio::FRAME_SAMPLES;
 use disgracord_audio::codec::{DEFAULT_BITRATE, MAX_PACKET_BYTES, VoiceEncoder};
+use disgracord_daemon::screen::SCREEN_EXE;
 use disgracord_net::EncodedAudioFrame;
 use disgracord_net::sfu_client::{Secret, SfuClient};
 use disgracord_net::voice_client::{self, AudioPorts, ClientOptions, VoiceCommand, VoiceStatus};
-use disgracord_protocol::ipc::{DaemonDiagnostics, IpcCommand, IpcEvent};
-use harness::{Daemon, send, until};
+use disgracord_protocol::helper::HelperEvent;
+use disgracord_protocol::ipc::{
+    DaemonDiagnostics, IpcCommand, IpcEvent, LocalScreenState, ScreenShareStatus,
+};
+use harness::{Daemon, daemon_exe, send, until};
 use support::Mock;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{MissedTickBehavior, interval};
@@ -187,4 +191,83 @@ async fn call(tag: &str, devices: bool) {
     for leak in ["a=ice", "a=candidate", "fingerprint", ip.as_str()] {
         assert!(!log.contains(leak), "vazou {leak}: {log}");
     }
+}
+
+/// Este executável, copiado como `disgracord-screen.exe`, no papel dele: o
+/// daemon passa `share` ou `watch`, que o libtest trata como filtro e que só
+/// este nome contém.
+#[test]
+fn fake_share_and_watch_helper() {
+    use std::io::Write as _;
+    let exe = std::env::current_exe().unwrap();
+    if exe.file_name() != Some(SCREEN_EXE.as_ref()) {
+        return;
+    }
+    // Direto na saída: `println!` seria capturado pelo libtest.
+    let connected = serde_json::to_string(&HelperEvent::Connected).unwrap();
+    writeln!(std::io::stdout(), "\n{connected}").unwrap();
+    let lines: Vec<_> = std::io::stdin().lines().map_while(Result::ok).collect();
+    assert_eq!(lines.last().unwrap(), "\"stop\"");
+    let mark = exe.with_file_name(format!("stopped-{}", std::process::id()));
+    std::fs::write(mark, "").unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn screens_stop_when_the_call_ends_here() {
+    let (mock, url) = Mock::start().await;
+    let shared = ("bia".to_owned(), "tela-1".to_owned());
+    mock.state.lock().unwrap().screens.extend([shared]);
+    let _bia = Friend::join(&url, "bia");
+    let home = tempfile::tempdir().unwrap();
+    let copy = |from: &std::path::Path, name: &str| {
+        std::fs::copy(from, home.path().join(name)).unwrap();
+    };
+    copy(daemon_exe().as_ref(), "disgracord-daemon.exe");
+    copy(&std::env::current_exe().unwrap(), SCREEN_EXE);
+    let mut daemon = Daemon::start(home.path(), "screens", false);
+    let (mut client, _) = daemon.connect().await;
+    daemon.sign_in(&mut client, &url).await;
+
+    let screen = |event| match event {
+        IpcEvent::ScreenStateChanged(screen) => Some(screen),
+        _ => None,
+    };
+    // Primeiro sai da voz; depois, a mesma conta entra em outro computador.
+    for replaced in [false, true] {
+        send(&mut client, IpcCommand::JoinVoice).await;
+        until(&mut client, "voz com a bia", |event| {
+            diagnostics(event).filter(|d| d.ice_connected && d.rx_peers == 1)
+        })
+        .await;
+        let source_id = "monitor:DISPLAY1".into();
+        send(&mut client, IpcCommand::StartScreenShare { source_id }).await;
+        let user_id = "bia".into();
+        send(&mut client, IpcCommand::WatchScreen { user_id }).await;
+        until(&mut client, "telas ao vivo", |event| {
+            screen(event).filter(|s| {
+                matches!(s.share, ScreenShareStatus::Live { .. })
+                    && s.watching.iter().any(|w| w.live)
+            })
+        })
+        .await;
+
+        let _other = if replaced {
+            Some(Friend::join(&url, "ana+2"))
+        } else {
+            send(&mut client, IpcCommand::LeaveVoice).await;
+            None
+        };
+        until(&mut client, "telas encerradas", |event| {
+            screen(event).filter(|s| *s == LocalScreenState::default())
+        })
+        .await;
+    }
+    send(&mut client, IpcCommand::ShutdownDaemon).await;
+    assert!(daemon.exit().await.success());
+    let stopped = std::fs::read_dir(home.path())
+        .unwrap()
+        .filter_map(|file| file.unwrap().file_name().into_string().ok())
+        .filter(|name| name.starts_with("stopped-"))
+        .count();
+    assert_eq!(stopped, 4, "algum processo não recebeu o pedido de parada");
 }
