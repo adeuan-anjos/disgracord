@@ -32,6 +32,7 @@ use crate::lifecycle::{Grace, fullscreen_app_running};
 use crate::model::{Media, MediaMap, Model, capitalize};
 use crate::onboarding::Onboarding;
 use crate::photos::{Photo, Photos};
+use crate::screen::ScreenPicker;
 use crate::settings::SettingsView;
 use crate::store::{Change, Source, Store};
 use crate::suggestion::Suggestion;
@@ -94,6 +95,7 @@ pub struct Root {
     pub onboarding: Onboarding,
     pub settings: SettingsView,
     pub admin: Admin,
+    pub screen_picker: ScreenPicker,
     /// Problema a mostrar dentro do diálogo aberto, que cobre os toasts.
     pub dialog_error: Option<SharedString>,
     confirm: Option<Confirm>,
@@ -193,6 +195,7 @@ impl Root {
             onboarding,
             settings,
             admin: Admin::new(cx),
+            screen_picker: ScreenPicker::new(cx),
             dialog_error: None,
             confirm: None,
             confirm_dialog: DialogHandle::create(cx),
@@ -354,6 +357,9 @@ impl Root {
                 self.model.users = Some(users);
                 self.request_photos(false, cx);
             }
+            IpcEvent::ScreenSourcesLoaded(sources) => self.screen_sources_loaded(sources, cx),
+            IpcEvent::ScreenSourcesFailed { message } => self.screen_sources_failed(message),
+            IpcEvent::ScreenStateChanged(screen) => self.model.screen = screen,
             IpcEvent::UpdateStatus(update) => {
                 let restarting = update.phase == UpdatePhase::Restarting;
                 self.model.update = update;
@@ -691,6 +697,7 @@ impl Render for Root {
             .when(online, |this| {
                 this.child(self.settings_dialog(cx))
                     .child(self.admin_dialog(cx))
+                    .child(self.screen_dialog(cx))
             })
             .children(self.confirm_dialog(cx))
             .children(viewer)

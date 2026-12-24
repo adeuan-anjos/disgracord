@@ -15,6 +15,7 @@ mod model;
 mod onboarding;
 mod photos;
 mod profile;
+mod screen;
 mod settings;
 mod sidebar;
 mod store;

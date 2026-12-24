@@ -19,6 +19,7 @@ pub enum Glyph {
     Headphones,
     HeadphonesOff,
     Sliders,
+    Screen,
 }
 
 impl Glyph {
@@ -35,6 +36,9 @@ impl Glyph {
             ),
             Self::HeadphonesOff => icon!(
                 r#"<path d="M3 14v-2a9 9 0 0 1 18 0v2M3 14h3a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1H5a2 2 0 0 1-2-2zM21 14h-3a1 1 0 0 0-1 1v4a1 1 0 0 0 1 1h1a2 2 0 0 0 2-2zM3 3l18 18"/>"#
+            ),
+            Self::Screen => icon!(
+                r#"<path d="M5 4h14a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zM8 21h8M12 17v4"/>"#
             ),
             Self::Sliders => icon!(
                 r#"<path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="16" cy="7" r="3"/><circle cx="8" cy="17" r="3"/>"#

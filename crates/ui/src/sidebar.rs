@@ -30,6 +30,7 @@ const ROW_RADIUS: f32 = 8.;
 const DOCK_PADDING: f32 = 12.;
 const DOCK_WIDTH: f32 = INNER_WIDTH - 2. * DOCK_PADDING;
 const DOCK_GAP: f32 = 8.;
+const WATCH_WIDTH: f32 = 72.;
 /// Fundo da faixa de quem está na chamada.
 const CALL_BACKGROUND: u32 = 0x1a1a1a;
 
@@ -98,6 +99,7 @@ impl Root {
                     .child(self.people(cx)),
             )
             .children(self.rejected_notice(cx))
+            .children(self.share_notice(cx))
             .child(self.dock(cx))
     }
 
@@ -198,8 +200,13 @@ impl Root {
         );
         let talking = mark == VoiceMark::Talking;
         let name = self.name_of(person);
+        let watch = self.watch_button(person, root, WATCH_WIDTH);
+        let width = match watch {
+            Some(_) => ROW_WIDTH - WATCH_WIDTH - 8.,
+            None => ROW_WIDTH,
+        };
         let content = row(12.)
-            .w(px(ROW_WIDTH))
+            .w(px(width))
             .h(px(44.))
             .px(px(8.))
             .rounded(px(ROW_RADIUS))
@@ -223,14 +230,21 @@ impl Root {
             )
             .child(div().flex_1().min_w_0().truncate().child(name.clone()))
             .children(
-                mark.icon()
+                (person.screen.as_ref().map(|_| Glyph::Screen))
+                    .into_iter()
+                    .chain(mark.icon())
                     .map(|icon| glyph(icon, 16., theme.muted_foreground)),
             );
-        let label = match mark.description() {
-            Some(state) => format!("{name}, {state}"),
-            None => name.to_string(),
-        };
-        person_popover(root, person, name, label, content)
+        let mut label = name.to_string();
+        let sharing = person.screen.as_ref().map(|_| "compartilhando a tela");
+        for state in mark.description().into_iter().chain(sharing) {
+            label = format!("{label}, {state}");
+        }
+        row(0.)
+            .justify_between()
+            .child(person_popover(root, person, name, label, content))
+            .children(watch)
+            .into_any_element()
     }
 
     /// Quem está fora da voz, com o título e a contagem.
@@ -337,7 +351,8 @@ impl Root {
                     .on_click(cx.listener(|this, _, _, _| this.send(IpcCommand::JoinVoice))),
             );
         }
-        let width = (DOCK_WIDTH - 2. * DOCK_GAP) / 3.;
+        let width = (DOCK_WIDTH - 3. * DOCK_GAP) / 4.;
+        let sharing = self.model.screen.share.is_active();
         let toggle = |off: bool, on_icon, off_icon| {
             let (background, icon, color) = if off {
                 let red = theme.destructive_foreground;
@@ -367,6 +382,27 @@ impl Root {
             },
             toggle(voice.deafened, Glyph::Headphones, Glyph::HeadphonesOff),
             cx.listener(|this, _, _, _| this.send(IpcCommand::ToggleDeafened)),
+        ))
+        .child(dock_button(
+            "toggle-screen",
+            if sharing {
+                "Parar de compartilhar a tela"
+            } else {
+                "Compartilhar tela"
+            },
+            if sharing {
+                let dark = rgb(0x171717).into();
+                dock_surface(width, theme.primary).child(glyph(Glyph::Screen, 20., dark))
+            } else {
+                toggle(false, Glyph::Screen, Glyph::Screen)
+            },
+            cx.listener(move |this, _, window, cx| {
+                if sharing {
+                    this.send(IpcCommand::StopScreenShare);
+                } else {
+                    this.open_screen_picker(window, cx);
+                }
+            }),
         ))
         .child(dock_button(
             "leave-voice",

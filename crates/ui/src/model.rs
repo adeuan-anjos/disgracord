@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use disgracord_protocol::ipc::{
     AccountInfo, AudioDevice, AudioDeviceList, ConnectionState, DaemonDiagnostics, DaemonSnapshot,
-    LocalVoiceState, SpeakingLevel, UpdateInfo, UpdatePhase, UserSettings,
+    LocalScreenState, LocalVoiceState, SpeakingLevel, UpdateInfo, UpdatePhase, UserSettings,
 };
 use disgracord_protocol::{
     AdminUser, ChatMessage, MAX_BIO, MAX_DISPLAY_NAME, ParticipantState, Role,
@@ -25,6 +25,7 @@ pub struct Model {
     pub connection: ConnectionState,
     pub participants: Vec<ParticipantState>,
     pub voice: LocalVoiceState,
+    pub screen: LocalScreenState,
     pub settings: UserSettings,
     pub devices: AudioDeviceList,
     pub last_read_seq: i64,
@@ -54,6 +55,7 @@ impl Model {
         self.connection = snapshot.connection.clone();
         self.participants.clone_from(&snapshot.participants);
         self.voice = snapshot.voice;
+        self.screen = snapshot.screen.clone();
         self.settings = snapshot.settings.clone();
         self.devices = snapshot.devices.clone();
         self.last_read_seq = snapshot.last_read_seq;
@@ -100,6 +102,10 @@ impl Model {
 
     pub fn is_own(&self, user_id: &str) -> bool {
         self.user_id() == Some(user_id)
+    }
+
+    pub fn is_watching(&self, user_id: &str) -> bool {
+        self.screen.watching.iter().any(|w| w.user_id == user_id)
     }
 
     pub fn is_admin(&self) -> bool {
