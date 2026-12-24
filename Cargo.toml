@@ -4,6 +4,7 @@ members = [
     "crates/net",
     "crates/audio",
     "crates/daemon",
+    "crates/screen",
 ]
 resolver = "3"
 
