@@ -1,4 +1,4 @@
-//! Publicador → SFU falso → espectador em UDP local, a 8 Mbps e 60 fps com 2% de
+//! Publicador → SFU falso → espectador em UDP local, de 3,2 a 8 Mbps e 60 fps com 2% de
 //! perda no caminho. Não substitui o teste contra o Cloudflare Realtime.
 
 #[path = "support/screen_sfu.rs"]
@@ -17,13 +17,11 @@ use screen_sfu::ScreenSfu;
 use tokio::time::timeout;
 
 const FRAME: Duration = Duration::from_nanos(16_666_667);
-/// 8 Mbps a 60 fps.
-const FRAME_BYTES: usize = 8_000_000 / 8 / 60;
 const LIMIT: Duration = Duration::from_secs(10);
 
 /// Unidade de acesso determinística; o índice vai logo após o tipo do NAL. Os
 /// bytes nunca são zero, para não imitar um start code.
-fn synthetic_frame(index: u32, keyframe: bool) -> Vec<u8> {
+fn synthetic_frame(index: u32, keyframe: bool, size: usize) -> Vec<u8> {
     let mut data = Vec::new();
     if keyframe {
         data.extend([0, 0, 0, 1, 0x67, 0x64, 0x00, 0x2a, 0xac, 0xd9]);
@@ -31,11 +29,6 @@ fn synthetic_frame(index: u32, keyframe: bool) -> Vec<u8> {
     }
     data.extend([0, 0, 0, 1, if keyframe { 0x65 } else { 0x41 }]);
     data.extend((0..4).map(|i| (index >> (7 * i)) as u8 & 0x7f | 0x80));
-    let size = if keyframe {
-        5 * FRAME_BYTES
-    } else {
-        FRAME_BYTES
-    };
     let mut state = index.wrapping_mul(2_654_435_761) | 1;
     data.resize_with(size, || {
         state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -55,7 +48,7 @@ fn frame_index(data: &[u8]) -> u32 {
 }
 
 /// Encoder em uma thread própria, como no aplicativo.
-fn encode(sender: &FrameSender, keyframe: &AtomicBool, stop: &AtomicBool) {
+fn encode(sender: &FrameSender, keyframe: &AtomicBool, bitrate: &AtomicU32, stop: &AtomicBool) {
     let start = Instant::now();
     for index in 0.. {
         if stop.load(Ordering::Relaxed) {
@@ -64,8 +57,9 @@ fn encode(sender: &FrameSender, keyframe: &AtomicBool, stop: &AtomicBool) {
         let due = start + index * FRAME;
         std::thread::sleep(due.saturating_duration_since(Instant::now()));
         let is_key = keyframe.swap(false, Ordering::Relaxed);
+        let size = bitrate.load(Ordering::Relaxed) as usize / 8 / 60 * if is_key { 5 } else { 1 };
         sender.send(VideoFrame {
-            data: synthetic_frame(index, is_key),
+            data: synthetic_frame(index, is_key, size),
             captured_at: Instant::now(),
             keyframe: is_key,
         });
@@ -74,15 +68,24 @@ fn encode(sender: &FrameSender, keyframe: &AtomicBool, stop: &AtomicBool) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn frames_survive_loss_and_keyframe_requests_reach_the_encoder() {
+    // Falha em vez de travar se algum evento esperado nunca vier.
+    timeout(3 * LIMIT, share_and_watch())
+        .await
+        .expect("o teste passou do prazo total");
+}
+
+async fn share_and_watch() {
     let (sfu, url) = ScreenSfu::start().await;
     let client = |name: &str| SfuClient::new(&url, Some(Secret::new(name))).unwrap();
 
     let mut publisher = ScreenPublisher::start(client("ana"), BitrateConfig::default());
     let keyframe = Arc::new(AtomicBool::new(false));
+    let bitrate = Arc::new(AtomicU32::new(3_200_000));
     let stop = Arc::new(AtomicBool::new(false));
     let encoder = {
-        let (sender, keyframe, stop) = (publisher.frame_sender(), keyframe.clone(), stop.clone());
-        std::thread::spawn(move || encode(&sender, &keyframe, &stop))
+        let sender = publisher.frame_sender();
+        let (keyframe, bitrate, stop) = (keyframe.clone(), bitrate.clone(), stop.clone());
+        std::thread::spawn(move || encode(&sender, &keyframe, &bitrate, &stop))
     };
     match timeout(LIMIT, publisher.next_event()).await.unwrap() {
         Some(PublisherEvent::Connected) => {}
@@ -100,8 +103,9 @@ async fn frames_survive_loss_and_keyframe_requests_reach_the_encoder() {
                         requests.fetch_add(1, Ordering::Relaxed);
                         keyframe.store(true, Ordering::Relaxed);
                     }
-                    Ok(Some(PublisherEvent::TargetBitrate(bitrate))) => {
-                        assert_eq!(bitrate, 8_000_000, "2% de perda não é congestionamento");
+                    Ok(Some(PublisherEvent::TargetBitrate(target))) => {
+                        let before = bitrate.swap(target, Ordering::Relaxed);
+                        assert!(target >= before, "2% de perda não é congestionamento");
                     }
                     Ok(other) => panic!("evento inesperado: {other:?}"),
                     Err(_) => {}
@@ -136,7 +140,7 @@ async fn frames_survive_loss_and_keyframe_requests_reach_the_encoder() {
         let index = frame_index(&frame.data);
         assert_eq!(
             frame.data,
-            synthetic_frame(index, frame.keyframe),
+            synthetic_frame(index, frame.keyframe, frame.data.len()),
             "íntegro"
         );
         match indexes.last() {
@@ -166,7 +170,7 @@ async fn frames_survive_loss_and_keyframe_requests_reach_the_encoder() {
     assert!(span <= 225, "faltaram {} de {span} quadros", span - 180);
 
     let received = viewer.stats();
-    assert!(received.kbps > 5_000, "{received:?}");
+    assert!(received.kbps > 2_500, "{received:?}");
     viewer.stop().await;
     // Para o encoder e a task de eventos.
     stop.store(true, Ordering::Relaxed);
@@ -176,6 +180,6 @@ async fn frames_survive_loss_and_keyframe_requests_reach_the_encoder() {
     publisher.stop().await;
     encoder.join().unwrap();
     let state = sfu.state.lock().unwrap();
-    assert!(state.lost_packets > 30, "{}", state.lost_packets);
+    assert!(state.lost_packets > 15, "{}", state.lost_packets);
     assert_eq!(state.stopped.len(), 2, "{:?}", state.stopped);
 }

@@ -43,6 +43,12 @@ pub struct Assembler {
     packets: BTreeMap<u64, Packet>,
     /// Início do próximo quadro; `None` quando só um quadro-chave serve.
     next: Option<u64>,
+    /// Tudo antes disto já foi entregue. Sem isto, retransmissões tardias
+    /// poderiam remontar um quadro-chave antigo e voltar no tempo.
+    delivered: u64,
+    /// Pacotes recebidos e o intervalo de sequência que eles cobrem.
+    received: u64,
+    span: Option<(u64, u64)>,
     /// Pacote que falta e desde quando.
     gap: Option<(u64, Instant)>,
     repair: Duration,
@@ -59,14 +65,26 @@ impl Assembler {
     }
 
     pub fn push(&mut self, packet: Packet) {
-        if self.next.is_some_and(|next| packet.seq < next) {
+        if packet.seq < self.delivered {
             return; // retransmissão tardia
         }
         if self.packets.len() >= MAX_PACKETS {
             self.packets.clear();
             self.next = None;
         }
-        self.packets.insert(packet.seq, packet);
+        let (first, last) = self.span.unwrap_or((packet.seq, packet.seq));
+        self.span = Some((first.min(packet.seq), last.max(packet.seq)));
+        let seq = packet.seq;
+        self.received += u64::from(self.packets.insert(seq, packet).is_none());
+    }
+
+    /// Fração dos pacotes que nunca chegou, nem por retransmissão.
+    pub fn missing(&self) -> f32 {
+        let Some((first, last)) = self.span else {
+            return 0.0;
+        };
+        let expected = last - first + 1;
+        expected.saturating_sub(self.received) as f32 / expected as f32
     }
 
     /// Falta uma referência, ou provavelmente vai faltar: vale pedir um
@@ -163,6 +181,7 @@ impl Assembler {
         let rest = self.packets.split_off(&(last + 1));
         let mut packets = std::mem::replace(&mut self.packets, rest);
         self.next = Some(last + 1);
+        self.delivered = last + 1;
         self.gap = None;
 
         let mut depacketizer = H264Depacketizer::default();
@@ -284,5 +303,9 @@ mod tests {
         assert_eq!(drain(&mut assembler, end), []);
         assert!(assembler.packets.is_empty());
         assert!(assembler.wants_keyframe(end));
+
+        // Um quadro-chave já entregue não volta por retransmissão.
+        push_all(&mut assembler, frame(1, true, end));
+        assert_eq!(drain(&mut assembler, end), []);
     }
 }

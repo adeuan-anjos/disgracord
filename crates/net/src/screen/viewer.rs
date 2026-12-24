@@ -6,16 +6,17 @@ use std::time::{Duration, Instant};
 use disgracord_protocol::{RenegotiateRequest, ScreenWatchRequest, SessionDescription};
 use str0m::change::SdpOffer;
 use str0m::media::{KeyframeRequestKind, Mid};
+use str0m::rtp::{RawPacket, RtpHeader};
 use str0m::{Event, Rtc};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use super::assembler::{Assembler, Frame, Packet};
-use super::keyframe::KeyframeGate;
+use super::keyframe::KeyframeRequester;
 use super::publisher::round_trip;
 use super::transport::{Transport, add_h264, negotiated_h264, open};
 use super::{
-    End, H264Profile, Handle, RateMeter, ReceivedFrame, Role, ScreenError, ScreenStats,
-    ViewerEvent, supervise,
+    End, H264Profile, Handle, OpenedSession, RateMeter, ReceivedFrame, Role, ScreenError,
+    ScreenStats, ViewerEvent, supervise,
 };
 use crate::rtc_session::normalize_candidates;
 use crate::sfu_client::SfuClient;
@@ -27,6 +28,9 @@ const FRAME_CHANNEL: usize = 16;
 const STALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// O PLI precisa do SSRC, que pode só ser conhecido no primeiro pacote.
 const PLI_RETRY: Duration = Duration::from_millis(50);
+/// Pedidos seguidos (cerca de 8 s) sem o vídeo se firmar.
+const STRUGGLING_AFTER: u32 = 5;
+const STRUGGLING_LOSS: f32 = 0.01;
 /// O SFU repassa o perfil de quem publica; aqui aceitamos todos os comuns.
 const PROFILES: [H264Profile; 5] = [
     H264Profile::High,
@@ -110,8 +114,16 @@ struct Viewer {
 impl Role for Viewer {
     const STOP_LOST_SESSION: bool = true;
 
-    async fn connect(&self, client: &SfuClient) -> Result<Transport, ScreenError> {
-        let mut config = Rtc::builder().set_rtp_mode(true).clear_codecs();
+    async fn connect(
+        &self,
+        client: &SfuClient,
+        opened: &OpenedSession,
+    ) -> Result<Transport, ScreenError> {
+        let mut config = Rtc::builder()
+            .set_rtp_mode(true)
+            // Para ver as retransmissões que o `str0m` descarta: ver `repaired`.
+            .enable_raw_packets(true)
+            .clear_codecs();
         add_h264(config.codec_config(), &PROFILES);
         let (rtc, socket) = open(config)?;
 
@@ -121,24 +133,18 @@ impl Role for Viewer {
             })
             .await?;
         let session_id = response.session_id;
-        let result = async {
-            let (rtc, mid, answer) = answer_offer(rtc, &response.offer.sdp)?;
-            client
-                .screen_renegotiate(&RenegotiateRequest {
-                    session_id: session_id.clone(),
-                    answer: SessionDescription {
-                        sdp_type: "answer".to_owned(),
-                        sdp: answer,
-                    },
-                })
-                .await?;
-            Ok(Transport::new(rtc, socket, mid, session_id.clone())?)
-        }
-        .await;
-        if result.is_err() {
-            client.screen_stop(session_id).await;
-        }
-        result
+        opened.set(&session_id);
+        let (rtc, mid, answer) = answer_offer(rtc, &response.offer.sdp)?;
+        client
+            .screen_renegotiate(&RenegotiateRequest {
+                session_id: session_id.clone(),
+                answer: SessionDescription {
+                    sdp_type: "answer".to_owned(),
+                    sdp: answer,
+                },
+            })
+            .await?;
+        Ok(Transport::new(rtc, socket, mid)?)
     }
 
     async fn run(&mut self, transport: &mut Transport, stop: &mut oneshot::Receiver<()>) -> End {
@@ -147,7 +153,9 @@ impl Role for Viewer {
             waiting: true,
             assembler: Assembler::default(),
             interrupted: false,
-            gate: KeyframeGate::default(),
+            newest: None,
+            struggling: false,
+            gate: KeyframeRequester::default(),
             meter: RateMeter::default(),
             last_media: Instant::now(),
         };
@@ -169,7 +177,7 @@ impl Role for Viewer {
                 _ = &mut *stop => return End::Stopped,
                 () = keyframe_wanted.notified() => {
                     if session.connected {
-                        session.gate.request();
+                        session.gate.request(now);
                     }
                     continue;
                 }
@@ -213,6 +221,40 @@ fn answer_offer(mut rtc: Rtc, offer: &str) -> Result<(Rtc, Mid, String), ScreenE
     Ok((rtc, mid, answer.to_sdp_string()))
 }
 
+/// Pacote original contido em uma retransmissão (RFC 4588).
+///
+/// O `str0m` só aceita retransmissões entre os 100 pacotes mais novos, cerca de
+/// 110 ms a 8 Mbps, e menos ainda dentro de um quadro-chave. Com RTT de 80 ms boa
+/// parte chega tarde para ele, mas ainda a tempo para o [`Assembler`], que ignora
+/// repetidos e o que já passou.
+pub(super) fn repaired(
+    rtc: &Rtc,
+    newest: Option<(u64, u64)>,
+    header: &RtpHeader,
+    data: &[u8],
+    now: Instant,
+) -> Option<Packet> {
+    let is_rtx = rtc
+        .codec_config()
+        .params()
+        .iter()
+        .any(|p| p.resend() == Some(header.payload_type));
+    let (original_seq, payload) = data.split_first_chunk::<2>()?;
+    if !is_rtx || payload.is_empty() {
+        return None;
+    }
+    let (newest_seq, newest_time) = newest?;
+    let seq_behind = (newest_seq as u16).wrapping_sub(u16::from_be_bytes(*original_seq)) as i16;
+    let time_behind = (newest_time as u32).wrapping_sub(header.timestamp) as i32;
+    Some(Packet {
+        seq: newest_seq.checked_add_signed(-i64::from(seq_behind))?,
+        time: newest_time.checked_add_signed(-i64::from(time_behind))?,
+        marker: header.marker,
+        payload: payload.into(),
+        arrival: now,
+    })
+}
+
 /// Estado que vale só para uma conexão.
 struct Session {
     connected: bool,
@@ -221,7 +263,10 @@ struct Session {
     /// Houve descarte desde o último quadro entregue.
     interrupted: bool,
     assembler: Assembler,
-    gate: KeyframeGate,
+    /// Mais novos vistos, para estender os campos de uma retransmissão.
+    newest: Option<(u64, u64)>,
+    struggling: bool,
+    gate: KeyframeRequester,
     meter: RateMeter,
     last_media: Instant,
 }
@@ -243,6 +288,9 @@ impl Viewer {
                 }
                 Event::RtpPacket(packet) => {
                     session.last_media = now;
+                    session.newest = session
+                        .newest
+                        .max(Some((*packet.seq_no, packet.time.numer())));
                     session.assembler.push(Packet {
                         seq: *packet.seq_no,
                         time: packet.time.numer(),
@@ -250,6 +298,14 @@ impl Viewer {
                         payload: packet.payload,
                         arrival: now,
                     });
+                }
+                Event::RawPacket(raw) => {
+                    if let RawPacket::RtpRx(header, data) = *raw
+                        && let Some(packet) =
+                            repaired(&transport.rtc, session.newest, &header, &data, now)
+                    {
+                        session.assembler.push(packet);
+                    }
                 }
                 Event::PeerStats(stats) => {
                     let (kbps, fps) = session.meter.report(now, stats.bytes_rx);
@@ -274,7 +330,7 @@ impl Viewer {
             return Err("nenhum vídeo recebido do SFU".into());
         }
         if session.connected && (session.waiting || session.assembler.wants_keyframe(now)) {
-            session.gate.request();
+            session.gate.request(now);
         }
         if session.gate.poll(now) {
             let mut api = transport.rtc.direct_api();
@@ -284,12 +340,25 @@ impl Viewer {
                 .is_some();
             if requested {
                 self.stats.send_modify(|s| s.keyframe_requests += 1);
+                self.check_struggle(session);
                 transport.advance(now)?;
             } else {
                 session.gate.retry_at(now + PLI_RETRY);
             }
         }
         Ok(())
+    }
+
+    /// Avisa uma vez por episódio: vários pedidos seguidos, com pacotes que nunca
+    /// chegam. Sem perda, o problema seria de quem publica.
+    fn check_struggle(&self, session: &mut Session) {
+        let struggling = session.gate.attempts() >= STRUGGLING_AFTER
+            && session.assembler.missing() >= STRUGGLING_LOSS;
+        if struggling && !session.struggling {
+            let _ = self.control.send(ViewerEvent::Struggling);
+        }
+        // Um episódio novo recomeça a contagem de pedidos.
+        session.struggling = struggling || (session.struggling && session.gate.attempts() > 1);
     }
 
     fn deliver(&self, frame: Frame, session: &mut Session) {

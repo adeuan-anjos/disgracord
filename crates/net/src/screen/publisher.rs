@@ -3,7 +3,7 @@
 use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use disgracord_protocol::{ScreenPublishRequest, SessionDescription};
 use str0m::bwe::Bitrate;
@@ -14,12 +14,13 @@ use str0m::stats::PeerStats;
 use str0m::{Event, Rtc};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use super::keyframe::KeyframeGate;
+use super::bitrate::{Action, Sample};
+use super::keyframe::KeyframeLimiter;
 use super::send_queue::{Packet, SendQueue};
 use super::transport::{Transport, Wake, add_h264, negotiated_h264, open};
 use super::{
-    BitrateConfig, BitrateController, End, H264Profile, Handle, PublisherEvent, RateMeter, Role,
-    ScreenError, ScreenStats, VideoFrame, supervise,
+    BitrateConfig, BitrateController, End, H264Profile, Handle, OpenedSession, PublisherEvent,
+    RateMeter, Role, ScreenError, ScreenStats, VideoFrame, supervise,
 };
 use crate::rtc_session::normalize_candidates;
 use crate::sfu_client::SfuClient;
@@ -27,6 +28,8 @@ use crate::sfu_client::SfuClient;
 /// Quadros entre a thread do encoder e a rede. Só absorve atrasos da task; o
 /// limite de latência de verdade está na [`SendQueue`].
 const FRAME_CHANNEL: usize = 4;
+/// A Cloudflare descarta a track após 30 s sem pacotes, e nada a traz de volta.
+const TRACK_EXPIRES: Duration = Duration::from_secs(25);
 const RTP_CLOCK: u128 = 90_000;
 const PROFILES: [H264Profile; 3] = [
     H264Profile::High,
@@ -131,7 +134,11 @@ struct Publisher {
 impl Role for Publisher {
     const STOP_LOST_SESSION: bool = false;
 
-    async fn connect(&self, client: &SfuClient) -> Result<Transport, ScreenError> {
+    async fn connect(
+        &self,
+        client: &SfuClient,
+        opened: &OpenedSession,
+    ) -> Result<Transport, ScreenError> {
         // Modo RTP: o espaçamento e o descarte são da `SendQueue`; o `str0m` cuida
         // de NACK/RTX, TWCC e da estimativa de banda.
         let mut config = Rtc::builder()
@@ -154,6 +161,7 @@ impl Role for Publisher {
                 },
             })
             .await?;
+        opened.set(&response.session_id);
         let answer = SdpAnswer::from_sdp_string(&normalize_candidates(&response.answer.sdp))
             .map_err(|_| ScreenError::InvalidSdp)?;
         rtc.sdp_api().accept_answer(pending, answer)?;
@@ -163,7 +171,7 @@ impl Role for Publisher {
         if let Some(stream) = rtc.direct_api().stream_tx_by_mid(mid, None) {
             stream.set_unpaced(true);
         }
-        Ok(Transport::new(rtc, socket, mid, response.session_id)?)
+        Ok(Transport::new(rtc, socket, mid)?)
     }
 
     async fn run(&mut self, transport: &mut Transport, stop: &mut oneshot::Receiver<()>) -> End {
@@ -204,11 +212,13 @@ impl Role for Publisher {
 struct Session {
     connected: bool,
     queue: SendQueue,
-    gate: KeyframeGate,
+    gate: KeyframeLimiter,
     meter: RateMeter,
     clock: Option<RtpClock>,
     pt: Option<Pt>,
     next_seq: u64,
+    /// Último pacote de vídeo enviado, ou a conexão.
+    last_sent: Instant,
     /// Perda informada em RTCP RR, para SFUs que não respondem TWCC.
     reported_loss: Option<f32>,
 }
@@ -218,12 +228,13 @@ impl Session {
         Self {
             connected: false,
             queue: SendQueue::new(Instant::now(), bitrate),
-            gate: KeyframeGate::default(),
+            gate: KeyframeLimiter::default(),
             meter: RateMeter::default(),
             clock: None,
             pt: None,
             // Abaixo de 65.536, como o SRTP exige na partida.
             next_seq: 1,
+            last_sent: Instant::now(),
             reported_loss: None,
         }
     }
@@ -244,6 +255,9 @@ impl Publisher {
         }
         // Antes da conexão os quadros são velhos demais para guardar.
         if let Some(frame) = frame.filter(|_| session.connected) {
+            if now >= session.last_sent + TRACK_EXPIRES {
+                return Err("a track expirou por falta de vídeo".into());
+            }
             self.push_frame(&frame, transport, session, now);
         }
 
@@ -256,6 +270,7 @@ impl Publisher {
             wrote = true;
         }
         if wrote {
+            session.last_sent = now;
             transport.advance(now)?;
         }
 
@@ -305,6 +320,7 @@ impl Publisher {
         match event {
             Event::Connected => {
                 session.connected = true;
+                session.last_sent = now;
                 self.stats.send_modify(|s| s.connected = true);
                 let _ = self.events.send(PublisherEvent::Connected);
                 let target = self.controller.current();
@@ -333,10 +349,22 @@ impl Publisher {
             .map(|b| u32::try_from(b.as_u64()).unwrap_or(u32::MAX));
         let loss = stats.egress_loss_fraction.or(session.reported_loss);
         let (kbps, fps) = session.meter.report(now, stats.bytes_tx);
-        if let Some(target) = self.controller.observe(now, estimate, loss) {
-            tracing::info!(target, ?estimate, ?loss, "bitrate da tela ajustado");
-            self.apply_bitrate(transport, session);
-            let _ = self.events.send(PublisherEvent::TargetBitrate(target));
+        let sample = Sample {
+            estimate,
+            loss,
+            sent: kbps.saturating_mul(1_000),
+        };
+        match self.controller.observe(now, sample) {
+            Some(Action::Target(target)) => {
+                tracing::info!(target, ?estimate, ?loss, "bitrate da tela ajustado");
+                self.apply_bitrate(transport, session);
+                let _ = self.events.send(PublisherEvent::TargetBitrate(target));
+            }
+            Some(Action::ResetEstimate) => {
+                let current = Bitrate::bps(self.controller.current().into());
+                transport.rtc.bwe().reset(current);
+            }
+            None => {}
         }
         self.stats.send_modify(|s| {
             s.kbps = kbps;
@@ -350,9 +378,8 @@ impl Publisher {
 
     fn apply_bitrate(&self, transport: &mut Transport, session: &mut Session) {
         session.queue.set_bitrate(self.controller.current());
-        // As sondagens do `str0m` vão ao dobro do desejado; assim elas testam só
-        // 25% acima do próximo degrau, em vez de rajadas de 16 Mbps.
-        let desired = u64::from(self.controller.next_step()) * 5 / 8;
+        // As sondagens do `str0m` vão ao dobro do desejado.
+        let desired = u64::from(self.controller.wanted()) / 2;
         transport
             .rtc
             .bwe()
@@ -386,7 +413,7 @@ fn write_packet(
 }
 
 /// RTT do ICE quando houver: o do TWCC inclui a espera pelo relatório.
-pub(super) fn round_trip(stats: &PeerStats) -> Option<std::time::Duration> {
+pub(super) fn round_trip(stats: &PeerStats) -> Option<Duration> {
     stats
         .selected_candidate_pair
         .as_ref()
@@ -459,8 +486,6 @@ impl RtpClock {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
 
     #[test]
