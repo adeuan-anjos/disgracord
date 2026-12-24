@@ -105,9 +105,9 @@ cat <caminho-do-arquivo> | npx wrangler secret put ALLOWED_EMAILS
 
 Se o `cat` não encontrar o arquivo, a lista é trocada por uma vazia: corrija o caminho e rode de novo. No prompt interativo do Wrangler, separe os e-mails por vírgula; um por linha só funciona pelo arquivo.
 
-A mudança pode levar cerca de 5 minutos para valer, inclusive para quem está em uma chamada (padrão da [Cloudflare](https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/)). Para cortar na hora, um admin usa **Revogar** no painel e depois tira o e-mail da lista; para voltar, a pessoa precisa de **Restaurar** e de estar na lista.
+A mudança costuma valer em até 5 minutos, inclusive para quem está em uma chamada; no pior caso, leva cerca de 10. Parte da espera vem de como a Cloudflare [atualiza Durable Objects em uso](https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/). Para cortar na hora, um admin usa **Revogar** no painel e depois tira o e-mail da lista; para voltar, a pessoa precisa de **Restaurar** e de estar na lista.
 
-Quem sai da lista perde o acesso mesmo com sessão aberta e recupera a mesma sessão se voltar, a menos que tenha saído da conta. O painel de admin não mostra quem está fora da lista: a pessoa continua aparecendo como ativa.
+Quem sai da lista perde o acesso mesmo com sessão aberta e recupera a mesma sessão se voltar, a menos que tenha saído da conta ou sido revogado. O painel de admin não mostra quem está fora da lista: a pessoa continua aparecendo como ativa.
 
 ### Conta Google recriada ou e-mail trocado
 

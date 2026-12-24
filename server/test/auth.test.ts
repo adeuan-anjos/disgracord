@@ -64,7 +64,6 @@ test("sair da lista de e-mails corta o acesso", async () => {
   const evaOld = await connect(eva.token);
   const setEmail = (email: string) =>
     storage.exec(`UPDATE members SET email = '${email}' WHERE display_name = 'bia'`);
-  await setEmail("fora@example.com");
   await storage.exec(
     `INSERT INTO voice_sessions (user_id, auth_session_id, sfu_session_id, track_name, mid, updated_at)
      VALUES ('${bia.user.user_id}', 'b', 'voz-bia', 't', '1', 0),
@@ -77,11 +76,20 @@ test("sair da lista de e-mails corta o acesso", async () => {
      VALUES ('tela-bia', '${bia.user.user_id}', 'b', 'p', '2', 0),
             ('tela-eva', '${eva.user.user_id}', 'caiu', 'p', '2', 0)`,
   );
-  assert.equal((await api(bia.token, "GET", "/api/messages")).status, 401);
+  const wake = async () => {
+    await worker.evictDurableObject("ROOM_DO", { name: "squad-v1", webSockets: "hibernate" });
+    assert.equal((await api(eva.token, "GET", "/api/messages")).status, 200);
+  };
+  const droppedAt = () =>
+    storage.exec("SELECT disconnected_at FROM screen_views WHERE sfu_session_id = 'tela-eva'");
+  await wake();
+  const firstDrop = await droppedAt();
 
+  await setEmail("fora@example.com");
+  assert.equal((await api(bia.token, "GET", "/api/messages")).status, 401);
   // Mudar o secret recria o DO, que então fecha o WebSocket, a voz e a tela de quem saiu.
-  await worker.evictDurableObject("ROOM_DO", { name: "squad-v1", webSockets: "hibernate" });
-  assert.equal((await api(eva.token, "GET", "/api/messages")).status, 200);
+  await wake();
+  assert.deepEqual(await droppedAt(), firstDrop, "a carência não recomeça quando o DO acorda");
   await old.next((m) => m.code === "revoked");
   assert.equal(old.ws.readyState, WebSocket.CLOSING);
   for (let i = 0; i < 100 && closed.length < 2; i++) {
