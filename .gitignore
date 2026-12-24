@@ -12,6 +12,7 @@
 /server/dist/
 /server/.dev.vars
 /server/.dev.vars.*
+!/server/.dev.vars.example
 /server/secrets*.json
 /server/secrets*.env
 

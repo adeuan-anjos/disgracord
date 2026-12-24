@@ -1,0 +1,16 @@
+# Copie para `.dev.vars` e preencha. Nunca coloque valores neste arquivo: ele é público.
+
+# Valor aleatório longo. O comando para gerar está no README.
+BETTER_AUTH_SECRET=
+
+# Google Cloud: Google Auth Platform > Clients
+GOOGLE_CLIENT_ID=
+GOOGLE_CLIENT_SECRET=
+
+# E-mails separados por vírgula: quem é admin e quem mais pode entrar
+ADMIN_EMAILS=
+ALLOWED_EMAILS=
+
+# Painel da Cloudflare: Realtime > SFU
+SFU_APP_ID=
+SFU_APP_SECRET=

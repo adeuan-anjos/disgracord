@@ -205,7 +205,7 @@ npx wrangler r2 object get disgracord-media/backups/messages-latest.json.gz --re
 
 ## Desenvolvimento
 
-Crie `.dev.vars` (não versionado) com os secrets da tabela acima, um `NOME=valor` por linha, e as tabelas do D1 local:
+Copie `.dev.vars.example` para `.dev.vars` (não versionado), preencha com os secrets da tabela acima e crie as tabelas do D1 local:
 
 ```bash
 npx wrangler d1 migrations apply AUTH_DB --local

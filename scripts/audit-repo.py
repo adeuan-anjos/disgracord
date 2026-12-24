@@ -33,7 +33,7 @@ PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("Bearer secret literal", re.compile(r"Authorization[\"']?\s*[:=]\s*[\"']Bearer\s+[A-Za-z0-9._-]{20,}")),
     ("Cloudflare account_id literal", re.compile(r"account_id\s*[:=]\s*[\"'][0-9a-f]{32}[\"']", re.I)),
     ("Cloudflare API token env literal", re.compile(r"CLOUDFLARE_API_TOKEN\s*=\s*[\"']?[A-Za-z0-9_-]{30,}")),
-    ("SFU secret literal", re.compile(r"SFU_APP_SECRET\s*[:=]\s*[\"'][A-Za-z0-9_-]{16,}[\"']")),
+    ("SFU secret literal", re.compile(r"SFU_APP_SECRET\s*[:=]\s*[\"']?[A-Za-z0-9_-]{16,}")),
     ("Auth secret literal", re.compile(r"(?:GOOGLE_CLIENT_SECRET|BETTER_AUTH_SECRET)[\"']?\s*[:=]\s*[\"']?[A-Za-z0-9_+/=-]{12,}")),
     ("Google OAuth client secret", re.compile(r"\bGOCSPX-[A-Za-z0-9_-]{20,}")),
     ("Cloudflare D1 database_id literal", re.compile(r"database_id[\"']?\s*[:=]\s*[\"'][0-9a-f]{8}-[0-9a-f-]{27}[\"']", re.I)),
