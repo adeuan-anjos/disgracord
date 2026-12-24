@@ -1,5 +1,6 @@
 const MAX_DISPLAY_NAME = 32;
 const MAX_BIO = 190;
+const MAX_EMAIL = 254;
 const FALLBACK_NAME = "Usuário";
 
 /** Controles e marcas de direção de texto permitiriam forjar ou esconder nomes na interface. */
@@ -37,6 +38,13 @@ export function initialDisplayName(googleName: string): string {
   return VISIBLE_CHAR.test(cut) ? cut : FALLBACK_NAME;
 }
 
+/** E-mail em minúsculas e sem espaços nas pontas, ou `null` se for vazio ou grande demais. */
+export function parseEmail(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const email = value.trim().toLowerCase();
+  return email !== "" && email.length <= MAX_EMAIL ? email : null;
+}
+
 /** Listas de e-mails, separados por vírgula ou quebra de linha. */
 export interface AccessLists {
   /** Têm papel de admin e sempre podem entrar. */
@@ -55,7 +63,7 @@ export function isAdminEmail(lists: AccessLists, email: string, verified: boolea
   return verified && inList(lists.ADMIN_EMAILS, email);
 }
 
-/** Quem pode entrar no servidor. Sem `ALLOWED_EMAILS`, só os admins. */
+/** Quem as listas deixam entrar. Quem foi aprovado pelo app fica no Durable Object. */
 export function isAllowedEmail(lists: AccessLists, email: string, verified: boolean): boolean {
   return isAdminEmail(lists, email, verified) || (verified && inList(lists.ALLOWED_EMAILS, email));
 }

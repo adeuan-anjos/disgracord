@@ -9,7 +9,7 @@ import {
 } from "./desktop.ts";
 import { json, readJson } from "./http.ts";
 import { downloadImage, uploadAvatar, uploadMedia } from "./media.ts";
-import { parseBio, parseDisplayName } from "./profile.ts";
+import { parseBio, parseDisplayName, parseEmail } from "./profile.ts";
 import {
   PROTOCOL_VERSION,
   RoomDurableObject,
@@ -85,10 +85,10 @@ async function handleLogin(request: Request, url: URL, env: Env): Promise<Respon
     return Response.redirect(url.href, 302);
   }
   if (await loginRateLimited(request, url, env)) return json({ error: "rate_limited" }, 429);
-  const auth = createAuth(env, url.origin);
+  const room = env.ROOM_DO.getByName(ROOM_NAME);
+  const auth = createAuth(env, url.origin, room);
   if (!auth) return json({ error: "auth_not_configured" }, 503);
 
-  const room = env.ROOM_DO.getByName(ROOM_NAME);
   try {
     switch (route) {
       case "GET /desktop/login":
@@ -126,7 +126,7 @@ export default {
       if (login) return withLoginHeaders(login);
 
       // Todas as rotas abaixo exigem uma sessão válida e, menos o logout, um membro com acesso
-      const auth = createAuth(env, url.origin);
+      const auth = createAuth(env, url.origin, stub);
       if (!auth) return json({ error: "auth_not_configured" }, 503);
       const session = await bearerSession(auth, request);
       if (!session) return json({ error: "unauthorized" }, 401);
@@ -258,6 +258,27 @@ export default {
         // Antes de liberar: nenhuma sessão de antes da revogação pode voltar a valer.
         await endUserSessions(auth, body.user_id);
         const result = await stub.restoreUser(body.user_id);
+        return json(result, "error" in result ? 404 : 200);
+      }
+
+      // Admin: pedidos de entrada
+      if (request.method === "GET" && url.pathname === "/api/admin/requests") {
+        if (!isAdmin) return json({ error: "forbidden" }, 403);
+        return json({ requests: await stub.listAccessRequests() });
+      }
+
+      // Admin: aprovar ou recusar um pedido de entrada
+      if (
+        request.method === "POST" &&
+        (url.pathname === "/api/admin/approve" || url.pathname === "/api/admin/refuse")
+      ) {
+        if (!isAdmin) return json({ error: "forbidden" }, 403);
+        const body = await readJson<{ email?: unknown }>(request);
+        const email = parseEmail(body?.email);
+        if (email === null) return json({ error: "missing_email" }, 400);
+        const result = url.pathname.endsWith("/approve")
+          ? await stub.approveAccess(email)
+          : await stub.refuseAccess(email);
         return json(result, "error" in result ? 404 : 200);
       }
 

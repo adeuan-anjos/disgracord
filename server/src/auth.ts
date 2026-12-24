@@ -1,7 +1,6 @@
 import { betterAuth, type BetterAuthOptions } from "better-auth";
 import { bearer } from "better-auth/plugins/bearer";
-import { isAllowedEmail, type AccessLists } from "./profile.ts";
-import type { Env } from "./room_do.ts";
+import type { AccessCheck, AccessError, Env, RoomDurableObject } from "./room_do.ts";
 
 /** Sessão do aplicativo: deslizante, renovada no máximo uma vez por dia. */
 const SESSION_TTL_SECONDS = 90 * 86_400;
@@ -19,7 +18,7 @@ interface AuthSecrets {
 export function authOptions(
   origin: string,
   secrets: AuthSecrets,
-  lists: AccessLists,
+  checkAccess: (login: AccessCheck) => Promise<AccessError | null>,
   database: BetterAuthOptions["database"],
 ) {
   return {
@@ -48,9 +47,13 @@ export function authOptions(
       // Roda antes de qualquer gravação de usuário, conta ou sessão, com os dados que acabaram
       // de vir do Google. A recusa volta ao aplicativo como erro.
       validateUserInfo: async ({ user, source }, { context }) => {
-        if (!isAllowedEmail(lists, user.email ?? "", user.emailVerified === true)) {
-          return { error: "not_allowed" };
-        }
+        const error = await checkAccess({
+          userId: user.id ?? null,
+          name: user.name ?? "",
+          email: user.email ?? "",
+          emailVerified: user.emailVerified === true,
+        });
+        if (error) return { error };
         // O e-mail é único no banco. Se o do Google mudou para o de outro usuário, atualizá-lo
         // daria erro 500.
         if (source.action !== "sign-in" || !user.email) return;
@@ -109,7 +112,7 @@ export function authOptions(
  * Uma instância por requisição: promessas guardadas entre requisições travam no Workers
  * quando a que as iniciou é cancelada. `null` se faltar algum secret.
  */
-export function createAuth(env: Env, origin: string) {
+export function createAuth(env: Env, origin: string, room: DurableObjectStub<RoomDurableObject>) {
   if (!env.BETTER_AUTH_SECRET || !env.GOOGLE_CLIENT_ID || !env.GOOGLE_CLIENT_SECRET) return null;
   return betterAuth(
     authOptions(
@@ -119,7 +122,7 @@ export function createAuth(env: Env, origin: string) {
         googleClientId: env.GOOGLE_CLIENT_ID,
         googleClientSecret: env.GOOGLE_CLIENT_SECRET,
       },
-      env,
+      (login) => room.checkAccess(login),
       env.AUTH_DB,
     ),
   );

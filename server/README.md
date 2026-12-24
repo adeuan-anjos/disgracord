@@ -57,9 +57,11 @@ Para desenvolvimento local, adicione também `http://localhost:8787/api/auth/cal
 
 ### Quem consegue entrar
 
-Só entra quem tem o e-mail verificado pelo Google e listado em `ALLOWED_EMAILS` ou `ADMIN_EMAILS` (passo 5). Sem `ALLOWED_EMAILS`, só os admins entram.
+Só entra quem tem o e-mail verificado pelo Google e foi aprovado por um admin no app. Quem está em `ADMIN_EMAILS` ou na lista opcional `ALLOWED_EMAILS` (passo 5) entra sem aprovação.
 
-O modo "Testing" do Google não substitui essa lista: a [documentação](https://support.google.com/cloud/answer/15549945) abre uma exceção para apps que pedem apenas nome, e-mail e perfil, que é o caso deste servidor. Com a lista configurada, o app pode ficar em produção (**Audience → Publish app**).
+O primeiro login de um desconhecido só cria um pedido de entrada, com nome e e-mail, no Durable Object; nada é gravado no banco de contas. São no máximo 50 pedidos pendentes, e os parados há mais de 30 dias são apagados quando chega um novo.
+
+O modo "Testing" do Google não substitui esse controle: a [documentação](https://support.google.com/cloud/answer/15549945) abre uma exceção para apps que pedem apenas nome, e-mail e perfil, que é o caso deste servidor. Como o servidor decide quem entra, o app pode ficar em produção (**Audience → Publish app**).
 
 ## 5. Configurar os secrets
 
@@ -69,7 +71,7 @@ O modo "Testing" do Google não substitui essa lista: a [documentação](https:/
 | `GOOGLE_CLIENT_ID` | Client ID do passo anterior |
 | `GOOGLE_CLIENT_SECRET` | Client Secret do passo anterior |
 | `ADMIN_EMAILS` | E-mails Google dos admins, separados por vírgula ou quebra de linha |
-| `ALLOWED_EMAILS` | E-mails Google de quem mais pode entrar, no mesmo formato |
+| `ALLOWED_EMAILS` | Opcional: e-mails Google de quem entra sem aprovação, no mesmo formato |
 | `SFU_APP_ID` | App ID do Realtime SFU |
 | `SFU_APP_SECRET` | App Secret do Realtime SFU |
 
@@ -86,7 +88,6 @@ npx wrangler secret put BETTER_AUTH_SECRET
 npx wrangler secret put GOOGLE_CLIENT_ID
 npx wrangler secret put GOOGLE_CLIENT_SECRET
 npx wrangler secret put ADMIN_EMAILS
-npx wrangler secret put ALLOWED_EMAILS
 npx wrangler secret put SFU_APP_ID
 npx wrangler secret put SFU_APP_SECRET
 ```
@@ -97,7 +98,15 @@ O papel é calculado a cada requisição: quem está em `ADMIN_EMAILS`, com o e-
 
 ### Liberar ou retirar alguém
 
-O `secret put` **substitui a lista inteira**, e o valor antigo não pode ser lido de volta. Guarde a lista em um arquivo fora do repositório, que é público, com um e-mail por linha, exatamente como aparece na conta Google da pessoa. Para liberar ou retirar alguém, edite o arquivo e envie-o de novo:
+1. A pessoa tenta entrar com o Google e o app avisa que o pedido foi enviado.
+2. Um admin abre o painel de administração e, em **Pedidos de entrada**, escolhe **Aprovar** ou **Recusar**.
+3. Aprovada, a pessoa entra de novo, sempre como `user`. Recusada, o pedido some; uma nova tentativa cria outro.
+
+A aprovação é do e-mail e vale enquanto o Google o disser verificado. Antes do primeiro acesso, ela pode ser desfeita com **Recusar**; depois, use **Revogar**, que corta o acesso na hora. **Restaurar** libera a pessoa de novo.
+
+#### Lista `ALLOWED_EMAILS` (opcional)
+
+Serve para liberar pessoas sem passar por pedidos. O `secret put` **substitui a lista inteira**, e o valor antigo não pode ser lido de volta. Guarde a lista em um arquivo fora do repositório, que é público, com um e-mail por linha, exatamente como aparece na conta Google da pessoa. Para mudar, edite o arquivo e envie-o de novo:
 
 ```bash
 cat <caminho-do-arquivo> | npx wrangler secret put ALLOWED_EMAILS
@@ -105,23 +114,23 @@ cat <caminho-do-arquivo> | npx wrangler secret put ALLOWED_EMAILS
 
 Se o `cat` não encontrar o arquivo, a lista é trocada por uma vazia: corrija o caminho e rode de novo. No prompt interativo do Wrangler, separe os e-mails por vírgula; um por linha só funciona pelo arquivo.
 
-A mudança costuma valer em até 5 minutos, inclusive para quem está em uma chamada; no pior caso, leva cerca de 10. Parte da espera vem de como a Cloudflare [atualiza Durable Objects em uso](https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/). Para cortar na hora, um admin usa **Revogar** no painel e depois tira o e-mail da lista; para voltar, a pessoa precisa de **Restaurar** e de estar na lista.
+A mudança costuma valer em até 5 minutos, inclusive para quem está em uma chamada; no pior caso, leva cerca de 10. Parte da espera vem de como a Cloudflare [atualiza Durable Objects em uso](https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/).
 
-Quem sai da lista perde o acesso mesmo com sessão aberta e recupera a mesma sessão se voltar, a menos que tenha saído da conta ou sido revogado. O painel de admin não mostra quem está fora da lista: a pessoa continua aparecendo como ativa.
+Quem sai da lista e não foi aprovado pelo app perde o acesso mesmo com sessão aberta e recupera a mesma sessão se voltar ou for aprovado, a menos que tenha saído da conta ou sido revogado. Se tentar entrar, vira um pedido. O painel continua mostrando a pessoa como ativa.
 
 ### Conta Google recriada ou e-mail trocado
 
-A identidade é a conta Google, não o e-mail. Se a pessoa apagou a conta e criou outra com o mesmo e-mail, ou trocou o e-mail da conta por um da lista que já era de outro usuário, o login termina com `login_failed`. Confirme com ela e apague a conta antiga, o que também remove as sessões dela:
+A identidade é a conta Google, não o e-mail. Se a pessoa apagou a conta e criou outra com o mesmo e-mail, ou trocou o e-mail da conta por um liberado que já era de outro usuário, o login termina com `login_failed`. Confirme com ela e apague a conta antiga, o que também remove as sessões dela:
 
 ```bash
 npx wrangler d1 execute disgracord-auth --remote --command "DELETE FROM user WHERE email = 'pessoa@example.com'"
 ```
 
-No próximo login ela entra como um usuário novo, com perfil em branco; o antigo continua na lista de usuários. Atenção: uma revogação vale para o usuário antigo e não passa para o novo; para barrar a pessoa, tire também o e-mail da lista.
+No próximo login ela entra como um usuário novo, com perfil em branco; o antigo continua na lista de usuários. Atenção: uma revogação vale para o usuário antigo e não passa para o novo; enquanto o antigo estiver revogado, a conta nova com o mesmo e-mail só entra se ele estiver na lista. Para manter a pessoa barrada, tire o e-mail da lista.
 
 ### Atualizando de uma versão sem `ALLOWED_EMAILS`
 
-Envie o secret antes do deploy. Sem ele, todos os que não são admins perdem o acesso até a lista existir.
+Depois do deploy, quem não é admin perde o acesso até ser aprovado no app. Para evitar a interrupção, envie a lista `ALLOWED_EMAILS` antes.
 
 ### Atualizando da versão com convites
 
@@ -146,6 +155,9 @@ Exceto onde indicado, as rotas exigem `Authorization: Bearer <token>`. Erros vê
 | `GET /api/admin/users` | Lista usuários em `{ users }`, com e-mail (admin) |
 | `POST /api/admin/revoke` | Revoga `{ user_id }`, encerra as sessões e fecha as tracks (admin) |
 | `POST /api/admin/restore` | Libera de novo um `{ user_id }` revogado, que precisa refazer o login (admin) |
+| `GET /api/admin/requests` | Pedidos pendentes e aprovados que ainda não entraram: `{ requests: [{ email, name, requested_at, approved_at }] }`, dos mais antigos para os mais novos (admin) |
+| `POST /api/admin/approve` | Aprova o pedido de `{ email }`; 404 `request_not_found` se não houver (admin) |
+| `POST /api/admin/refuse` | Apaga o pedido de `{ email }`, ou a aprovação de quem ainda não entrou; 404 `request_not_found` nos demais casos (admin) |
 | `GET /api/ws` | WebSocket de presença, sinalização e chat |
 | `GET /api/messages` | Histórico do chat |
 | `POST /api/messages` | Envia uma mensagem |
@@ -160,9 +172,15 @@ Exceto onde indicado, as rotas exigem `Authorization: Bearer <token>`. Erros vê
 
 ### Login do aplicativo
 
-Segue a RFC 8252, com PKCE. O aplicativo abre um listener em `127.0.0.1:<port>` e o navegador em `/desktop/login`, com `state` e `challenge` (S256) de 43 caracteres. Depois do Google, o navegador volta para `http://127.0.0.1:<port>/callback` com `code` e `state`, ou com `error` (`access_denied`, `not_allowed`, `revoked` ou `login_failed`) e `state`.
+Segue a RFC 8252, com PKCE. O aplicativo abre um listener em `127.0.0.1:<port>` e o navegador em `/desktop/login`, com `state` e `challenge` (S256) de 43 caracteres. Depois do Google, o navegador volta para `http://127.0.0.1:<port>/callback` com `code` e `state`, ou com `error` (`access_denied`, `approval_pending`, `not_allowed`, `revoked` ou `login_failed`) e `state`.
+
+`approval_pending` indica que o pedido de entrada foi registrado. `not_allowed` é para e-mail não verificado, pessoa revogada sem liberação ou limite de pedidos atingido.
 
 O código vale 60 segundos e uma única tentativa: um `verifier` errado também o gasta. Revogar o usuário apaga os códigos pendentes dele. `/desktop/token` responde 400 `invalid_code` em todos esses casos. A sessão dura 90 dias e é renovada com o uso. As rotas de login aceitam cerca de 20 requisições por minuto por IP em cada rota (429 `rate_limited`).
+
+### Pedidos de entrada
+
+Só os admins recebem pelo WebSocket `{ "type": "access_requests", "count" }`, com o número de pendentes: logo depois do `welcome` e sempre que ele muda.
 
 ### Chat
 

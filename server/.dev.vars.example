@@ -7,7 +7,7 @@ BETTER_AUTH_SECRET=
 GOOGLE_CLIENT_ID=
 GOOGLE_CLIENT_SECRET=
 
-# E-mails separados por vírgula: quem é admin e quem mais pode entrar
+# E-mails separados por vírgula: quem é admin e, opcional, quem entra sem aprovação
 ADMIN_EMAILS=
 ALLOWED_EMAILS=
 

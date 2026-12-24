@@ -118,7 +118,7 @@ test("sair da lista de e-mails corta o acesso", async () => {
   await storage.exec("DELETE FROM screen_views");
 });
 
-test("só entra quem está na lista, com e-mail verificado", async () => {
+test("quem não foi liberado não grava nada no banco de contas", async () => {
   const { AUTH_DB } = await worker.getEnv();
   const storage = await worker.getDurableObjectStorage("ROOM_DO", { name: "squad-v1" });
   const rows = async () => [
@@ -130,22 +130,26 @@ test("só entra quem está na lista, com e-mail verificado", async () => {
   ];
 
   const before = await rows();
-  for (const refused of [
-    person("estranho"),
-    person("ana", { email_verified: false }),
-    person("admin", { email_verified: false }),
+  for (const [refused, error] of [
+    [person("estranho"), "approval_pending"],
+    [person("estranho", { email_verified: false }), "not_allowed"],
+    [person("ana", { email_verified: false }), "not_allowed"],
+    [person("admin", { email_verified: false }), "not_allowed"],
     // Já tem conta, mas o e-mail dela no Google mudou para um fora da lista.
-    person("bia", { email: "fora@example.com" }),
-  ]) {
-    assert.equal((await browserLogin(refused)).error, "not_allowed");
+    [person("bia", { email: "fora@example.com" }), "approval_pending"],
+  ] as const) {
+    assert.equal((await browserLogin(refused)).error, error);
   }
-  // A lista também vale no DO, caso mude entre o callback do Google e o fim do login.
+  const requests = await storage.exec("SELECT email FROM access_requests ORDER BY email");
+  assert.deepEqual(requests, [{ email: "estranho@example.com" }, { email: "fora@example.com" }]);
+  // A regra também vale no DO, caso algo mude entre o callback do Google e o fim do login.
   const direct = await (await room()).beginSession(
     { userId: "y", name: "y", email: "fora@example.com", emailVerified: true },
     { codeHash: "h", challenge: "c", expiresAt: Date.now() + 60_000 },
   );
   assert.equal(direct.error, "not_allowed");
   assert.deepEqual(await rows(), before, "nada é gravado");
+  await storage.exec("DELETE FROM access_requests");
 
   // Sem a lista, só os admins.
   for (const ALLOWED_EMAILS of [undefined, "", " ,\n"]) {
@@ -200,6 +204,147 @@ test("papel, revogação e restauração", async () => {
     "SELECT count(*) AS n FROM account WHERE accessToken IS NOT NULL OR idToken IS NOT NULL",
   ).first();
   assert.equal(stored.n, 0);
+});
+
+test("pedido de entrada: aprovar, recusar e revogar", async () => {
+  const admin = await login(person("admin"));
+  const ana = await login(person("ana"));
+  const adminWs = await connect(admin.token);
+  const anaWs = await connect(ana.token);
+  for (const { ws, next } of [adminWs, anaWs]) {
+    ws.send(JSON.stringify({ type: "hello", protocol_version: 2, client_version: "test" }));
+    await next((m) => m.type === "welcome");
+  }
+  const counts = () =>
+    adminWs.received.filter((m) => m.type === "access_requests").map((m) => m.count);
+  const act = async (action: string, email: unknown, token = admin.token) => {
+    const response = await api(token, "POST", `/api/admin/${action}`, { email });
+    return [response.status, await response.json()];
+  };
+  const list = async () =>
+    ((await (await api(admin.token, "GET", "/api/admin/requests")).json()) as any).requests;
+  const ok = [200, { ok: true }];
+  const notFound = [404, { error: "request_not_found" }];
+
+  const zeca = person("zeca", { email: "Zeca@Example.com", name: "Ze\u202Eca" });
+  const email = "zeca@example.com";
+  assert.equal((await browserLogin(zeca)).error, "approval_pending");
+  assert.equal((await browserLogin(zeca)).error, "approval_pending");
+  const [request, ...others] = await list();
+  assert.deepEqual(others, [], "repetir o login não cria outro pedido");
+  assert.deepEqual({ ...request, requested_at: 0 }, { email, name: "Zeca", requested_at: 0, approved_at: null });
+
+  assert.equal((await api(ana.token, "GET", "/api/admin/requests")).status, 403);
+  for (const action of ["approve", "refuse"]) {
+    assert.deepEqual(await act(action, email, ana.token), [403, { error: "forbidden" }]);
+    for (const bad of [undefined, 1, "  ", "a".repeat(255)]) {
+      assert.deepEqual(await act(action, bad), [400, { error: "missing_email" }]);
+    }
+    assert.deepEqual(await act(action, "ninguem@example.com"), notFound);
+  }
+
+  // Recusar apaga o pedido e também uma aprovação ainda não usada.
+  assert.deepEqual(await act("refuse", email), ok);
+  assert.deepEqual(await list(), []);
+  assert.equal((await browserLogin(zeca)).error, "approval_pending");
+  assert.deepEqual(await act("approve", ` ${email.toUpperCase()} `), ok);
+  assert.deepEqual(await act("approve", email), ok);
+  assert.equal(typeof (await list())[0].approved_at, "number");
+  assert.equal((await browserLogin({ ...zeca, email_verified: false })).error, "not_allowed");
+  assert.deepEqual(await act("refuse", email), ok);
+  assert.equal((await browserLogin(zeca)).error, "approval_pending");
+  assert.deepEqual(await act("approve", email), ok);
+
+  const member = await login(zeca);
+  assert.equal(member.user.role, "user");
+  assert.equal((await api(member.token, "GET", "/api/admin/requests")).status, 403);
+  assert.deepEqual(await list(), [], "quem já entrou sai da lista");
+  assert.deepEqual(await act("refuse", email), notFound);
+  assert.equal((await api(member.token, "GET", "/api/me")).status, 200);
+
+  // Revogado não entra nem vira pedido, mesmo trocando o e-mail da conta Google.
+  const target = { user_id: member.user.user_id };
+  assert.equal((await api(admin.token, "POST", "/api/admin/revoke", target)).status, 200);
+  assert.equal((await browserLogin(zeca)).error, "revoked");
+  assert.equal((await browserLogin({ ...zeca, email: "outro@example.com" })).error, "not_allowed");
+  const storage = await worker.getDurableObjectStorage("ROOM_DO", { name: "squad-v1" });
+  await storage.exec(`DELETE FROM access_requests WHERE email = '${email}'`);
+  assert.equal((await browserLogin(zeca)).error, "not_allowed");
+  assert.deepEqual(await list(), []);
+
+  // Só os admins são avisados: um número por mudança, começando pelo do `welcome`.
+  await adminWs.next(() => counts().length >= 7);
+  assert.deepEqual(counts(), [0, 1, 0, 1, 0, 1, 0]);
+  assert.equal(anaWs.received.some((m) => m.type === "access_requests"), false);
+  adminWs.ws.close();
+  anaWs.ws.close();
+});
+
+test("a aprovação de um revogado não serve a outra conta Google", async () => {
+  const admin = await login(person("admin"));
+  const act = async (action: string, body: unknown) =>
+    assert.equal((await api(admin.token, "POST", `/api/admin/${action}`, body)).status, 200);
+  const enter = async (user: ReturnType<typeof person>) => {
+    assert.equal((await browserLogin(user)).error, "approval_pending");
+    await act("approve", { email: user.email });
+    return login(user);
+  };
+
+  // Troca completa: a aprovação do e-mail antigo sai junto.
+  const xis = person("xis");
+  const { user } = await enter(xis);
+  await enter({ ...xis, email: "xis2@example.com" });
+  await act("revoke", { user_id: user.user_id });
+  assert.equal((await browserLogin(person("n1", { email: xis.email }))).error, "approval_pending");
+
+  // Troca abandonada antes de `/desktop/complete`: o D1 já tem o e-mail novo, o DO não.
+  const ygor = person("ygor");
+  const other = await enter(ygor);
+  const { AUTH_DB } = await worker.getEnv();
+  await AUTH_DB.prepare("UPDATE user SET email = 'ygor2@example.com' WHERE id = ?")
+    .bind(other.user.user_id)
+    .run();
+  await act("revoke", { user_id: other.user.user_id });
+  assert.equal((await browserLogin(person("n2", { email: ygor.email }))).error, "not_allowed");
+  // O mesmo vale se a revogação acontecer entre o callback e o fim do login.
+  const late = await (await room()).beginSession(
+    { userId: "n2", name: "n2", email: ygor.email, emailVerified: true },
+    { codeHash: "n2", challenge: "c", expiresAt: Date.now() + 60_000 },
+  );
+  assert.equal(late.error, "not_allowed");
+
+  // Revogar também apaga o pedido pendente de quem tinha perdido a liberação, e avisa.
+  const storage = await worker.getDurableObjectStorage("ROOM_DO", { name: "squad-v1" });
+  await storage.exec("DELETE FROM access_requests");
+  const zoe = person("zoe");
+  const member = await enter(zoe);
+  await storage.exec("DELETE FROM access_requests");
+  assert.equal((await browserLogin(zoe)).error, "approval_pending");
+  const { ws, next } = await connect(admin.token);
+  ws.send(JSON.stringify({ type: "hello", protocol_version: 2, client_version: "test" }));
+  await next((m) => m.type === "access_requests" && m.count === 1);
+  await act("revoke", { user_id: member.user.user_id });
+  await next((m) => m.type === "access_requests" && m.count === 0);
+  ws.close();
+});
+
+test("limite de pedidos pendentes", async () => {
+  const storage = await worker.getDurableObjectStorage("ROOM_DO", { name: "squad-v1" });
+  const count = async () => (await storage.exec("SELECT count(*) AS n FROM access_requests"))[0]!.n;
+  await storage.exec(
+    `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 50)
+     INSERT INTO access_requests (email, name, requested_at)
+     SELECT 'p' || i || '@example.com', 'p', ${Date.now()} FROM n`,
+  );
+  assert.equal((await browserLogin(person("novo"))).error, "not_allowed");
+  assert.equal((await browserLogin(person("p1"))).error, "approval_pending", "quem já pediu continua");
+  assert.equal(await count(), 50);
+
+  // Os vencidos dão lugar aos novos.
+  await storage.exec("UPDATE access_requests SET requested_at = 0 WHERE email <> 'p1@example.com'");
+  assert.equal((await browserLogin(person("novo"))).error, "approval_pending");
+  assert.equal(await count(), 2);
+  await storage.exec("DELETE FROM access_requests");
 });
 
 test("código de uso único", async () => {
