@@ -14,7 +14,6 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use disgracord_net::sfu_client::SfuClient;
-use disgracord_protocol::ParticipantState;
 use disgracord_protocol::helper::{
     self, EndReason, HelperCommand, HelperEvent, ShareSetup, SourceList, WatchSetup,
 };
@@ -22,6 +21,7 @@ use disgracord_protocol::ipc::{
     LocalScreenState, LocalVoiceState, MAX_IPC_FRAME, ScreenShareStatus, ScreenSource,
     WatchedScreen,
 };
+use disgracord_protocol::{ParticipantState, ScreenShare};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
@@ -45,6 +45,12 @@ const STOP_TIMEOUT: Duration = Duration::from_millis(if cfg!(test) { 400 } else 
 /// Quanto a presença tem para refletir o fim de um compartilhamento.
 const GHOST_DELAY: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 1_500 });
 const MAX_GHOST_WAIT: Duration = Duration::from_secs(60);
+/// Ao vivo aqui e ausente da sala por este tempo: o servidor expirou a tela.
+const ABSENT_LIMIT: Duration = Duration::from_millis(if cfg!(test) { 150 } else { 5_000 });
+/// Reinícios seguidos por ausência antes de desistir.
+const MAX_REVIVALS: u32 = 2;
+/// De volta à sala por este tempo, um reinício anterior não conta mais.
+const REVIVED_AFTER: Duration = Duration::from_secs(60);
 /// Da saída fechada até o processo sumir.
 const EXIT_TIMEOUT: Duration = Duration::from_secs(1);
 const LIST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -173,6 +179,16 @@ struct Helper {
     commands: mpsc::UnboundedSender<HelperCommand>,
 }
 
+struct Share {
+    helper: Helper,
+    /// Para reiniciar com a mesma fonte.
+    setup: ShareSetup,
+    /// Desde quando está ao vivo aqui sem aparecer na sala.
+    absent_since: Option<Instant>,
+    revivals: u32,
+    launched_at: Instant,
+}
+
 struct Watch {
     helper: Helper,
     setup: WatchSetup,
@@ -233,7 +249,7 @@ pub struct Screens {
     own_voice: OwnVoice,
     ghost: Option<Ghost>,
     next_id: u64,
-    share: Option<Helper>,
+    share: Option<Share>,
     status: ScreenShareStatus,
     /// Por usuário.
     watches: BTreeMap<String, Watch>,
@@ -294,9 +310,20 @@ impl Screens {
             token: access.token,
             source_id,
         };
-        self.share = Some(self.launch(Lane::Share, "share", &setup));
-        self.status = ScreenShareStatus::Starting { problem: None };
+        self.launch_share(setup, 0);
         Ok(())
+    }
+
+    fn launch_share(&mut self, setup: ShareSetup, revivals: u32) {
+        let helper = self.launch(Lane::Share, "share", &setup);
+        self.share = Some(Share {
+            helper,
+            setup,
+            absent_since: None,
+            revivals,
+            launched_at: Instant::now(),
+        });
+        self.status = ScreenShareStatus::Starting { problem: None };
     }
 
     pub fn stop_share(&mut self) {
@@ -349,10 +376,12 @@ impl Screens {
     }
 
     /// Ajusta tudo à chamada e à presença atuais. Fora da chamada nada roda, o
-    /// que cobre também sair da conta e perder o acesso.
+    /// que cobre também sair da conta e perder o acesso. `online`: a presença
+    /// está sendo atualizada.
     pub fn sync(
         &mut self,
         voice: LocalVoiceState,
+        online: bool,
         participants: &[ParticipantState],
         own_id: Option<&str>,
     ) {
@@ -367,7 +396,12 @@ impl Screens {
         let own = participants
             .iter()
             .find(|p| Some(p.user_id.as_str()) == own_id);
-        self.look_for_ghost(voice.connected, own);
+        let voice_session = own.and_then(|p| p.sfu_session_id.as_ref());
+        self.own_voice.update(voice.connected, voice_session);
+        let ours = voice_session.is_some() && voice_session == self.own_voice.session_id.as_ref();
+        let screen = own.and_then(|p| p.screen.as_ref());
+        self.look_for_ghost(screen.filter(|_| ours));
+        self.revive_share(online && ours, screen.is_some());
         self.watches.retain(|user_id, watch| {
             let person = participants.iter().find(|p| p.user_id == *user_id);
             let Some(screen) = person.and_then(|p| p.screen.as_ref()) else {
@@ -383,12 +417,50 @@ impl Screens {
         });
     }
 
-    fn look_for_ghost(&mut self, connected: bool, own: Option<&ParticipantState>) {
-        let voice_session = own.and_then(|p| p.sfu_session_id.as_ref());
-        self.own_voice.update(connected, voice_session);
-        let ours = voice_session.is_some() && voice_session == self.own_voice.session_id.as_ref();
-        let screen = own.and_then(|p| p.screen.as_ref());
-        let Some(screen) = screen.filter(|_| ours && self.share.is_none()) else {
+    /// O caso inverso do fantasma: sem o Worker por um tempo, o servidor expira a
+    /// tela, mas o vídeo continua conectado ao SFU e o processo não percebe.
+    /// `known`: a presença é atual e a voz nela é a deste computador.
+    ///
+    /// Não precisa de timer: ao vivo, há métricas a cada segundo.
+    fn revive_share(&mut self, known: bool, visible: bool) {
+        let live = matches!(self.status, ScreenShareStatus::Live { .. });
+        let Some(share) = &mut self.share else {
+            return;
+        };
+        if visible && share.launched_at.elapsed() >= REVIVED_AFTER {
+            share.revivals = 0;
+        }
+        if !live || !known || visible {
+            share.absent_since = None;
+            return;
+        }
+        let since = *share.absent_since.get_or_insert_with(Instant::now);
+        if since.elapsed() < ABSENT_LIMIT {
+            return;
+        }
+        let Some(share) = self.share.take() else {
+            return;
+        };
+        if share.revivals >= MAX_REVIVALS {
+            tracing::error!("a sala não recebe a tela, mesmo depois de reiniciar");
+            self.status = ScreenShareStatus::Failed {
+                message: "a sala não estava recebendo a sua tela; compartilhe de novo".into(),
+            };
+            return;
+        }
+        tracing::warn!("a tela sumiu da sala; reiniciando o compartilhamento");
+        let Share {
+            helper,
+            setup,
+            revivals,
+            ..
+        } = share;
+        drop(helper); // o novo espera este terminar
+        self.launch_share(setup, revivals + 1);
+    }
+
+    fn look_for_ghost(&mut self, screen: Option<&ScreenShare>) {
+        let Some(screen) = screen.filter(|_| self.share.is_none()) else {
             self.ghost = None;
             return;
         };
@@ -434,7 +506,11 @@ impl Screens {
             }
             Report::Helper { id, event } => (id, event),
         };
-        if self.share.as_ref().is_some_and(|share| share.id == id) {
+        if self
+            .share
+            .as_ref()
+            .is_some_and(|share| share.helper.id == id)
+        {
             return self.on_share(event);
         }
         // De um processo que já foi dispensado, não há o que fazer.
@@ -541,7 +617,7 @@ impl Screens {
 
     /// Encerra tudo e espera os processos saírem, no máximo o prazo de um.
     pub async fn shut_down(mut self) {
-        self.sync(LocalVoiceState::default(), &[], None);
+        self.sync(LocalVoiceState::default(), false, &[], None);
         if let Some(listing) = self.listing.take() {
             listing.abort();
         }
@@ -694,8 +770,8 @@ mod tests {
     use std::io::{BufRead, Write};
     use std::os::windows::fs::OpenOptionsExt;
 
+    use disgracord_protocol::Role;
     use disgracord_protocol::ipc::{IpcEvent, ScreenSourceKind, encode_frame};
-    use disgracord_protocol::{Role, ScreenShare};
 
     use super::*;
 
@@ -723,7 +799,7 @@ mod tests {
             log: dir.join("screen.log"),
         };
         let mut screens = Screens::new(launcher, reports);
-        screens.sync(IN_CALL, &[], None);
+        screens.sync(IN_CALL, true, &[], None);
         (screens, receiver)
     }
 
@@ -874,7 +950,7 @@ mod tests {
         until(&mut screens, &mut reports, live).await;
 
         // Sair da chamada para tudo na hora, sem esperar o processo.
-        screens.sync(LocalVoiceState::default(), &[], None);
+        screens.sync(LocalVoiceState::default(), false, &[], None);
         assert_eq!(screens.state(), LocalScreenState::default());
         assert!(screens.start_share(access(dir.path()), "x".into()).is_err());
         timeout(WAIT, screens.shut_down()).await.unwrap();
@@ -897,7 +973,7 @@ mod tests {
 
         // O publicador trocou de sessão: volta sozinho, mesmo se o processo
         // tiver desistido no meio.
-        screens.sync(IN_CALL, &[person("bia", Some("s2"))], None);
+        screens.sync(IN_CALL, true, &[person("bia", Some("s2"))], None);
         assert!(!watching(&screens.state()));
         let before = screens.next_id;
         let outcomes = until(&mut screens, &mut reports, watching).await;
@@ -905,7 +981,7 @@ mod tests {
         assert_eq!(screens.next_id, before + 1);
 
         // Parou de compartilhar: a janela fecha.
-        screens.sync(IN_CALL, &[person("bia", None)], None);
+        screens.sync(IN_CALL, true, &[person("bia", None)], None);
         assert_eq!(screens.state(), LocalScreenState::default());
         timeout(WAIT, screens.shut_down()).await.unwrap();
     }
@@ -965,7 +1041,7 @@ mod tests {
         let (mut screens, mut reports) = screens(dir.path());
         let (client, mut stopped) = stop_server().await;
         let sync = |screens: &mut Screens, voice, screen| {
-            screens.sync(IN_CALL, &own(voice, screen), Some("ana"));
+            screens.sync(IN_CALL, true, &own(voice, screen), Some("ana"));
         };
         sync(&mut screens, "v1", None);
         screens
@@ -1006,9 +1082,53 @@ mod tests {
             connected: false,
             ..IN_CALL
         };
-        screens.sync(connecting, &own("v1", Some("t1")), Some("ana"));
+        screens.sync(connecting, true, &own("v1", Some("t1")), Some("ana"));
         sync(&mut screens, "v2", Some("t1"));
         assert!(screens.ghost_due().is_some());
+        timeout(WAIT, screens.shut_down()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_share_the_room_lost_is_restarted_a_few_times() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut screens, mut reports) = screens(dir.path());
+        let sync = |screens: &mut Screens, online, voice, screen| {
+            screens.sync(IN_CALL, online, &own(voice, screen), Some("ana"));
+        };
+        let absent = async |screens: &mut Screens, online, voice| {
+            sync(screens, online, voice, None);
+            tokio::time::sleep(ABSENT_LIMIT).await;
+            sync(screens, online, voice, None);
+        };
+        sync(&mut screens, true, "v1", None);
+        screens
+            .start_share(access(dir.path()), "tela".into())
+            .unwrap();
+        // Ainda iniciando: é cedo para aparecer na sala.
+        absent(&mut screens, true, "v1").await;
+        until(&mut screens, &mut reports, live).await;
+
+        // Presença parada, voz de outro computador ou uma falta breve não contam.
+        absent(&mut screens, false, "v1").await;
+        absent(&mut screens, true, "outro").await;
+        sync(&mut screens, true, "v1", None);
+        sync(&mut screens, true, "v1", Some("t1"));
+        sync(&mut screens, true, "v1", None);
+        assert!(live(&screens.state()));
+
+        for _ in 0..MAX_REVIVALS {
+            let before = screens.next_id;
+            absent(&mut screens, true, "v1").await;
+            assert_eq!(screens.next_id, before + 1);
+            let share = screens.share.as_ref().unwrap();
+            assert_eq!(share.setup.source_id, "tela");
+            until(&mut screens, &mut reports, live).await;
+        }
+        absent(&mut screens, true, "v1").await;
+        assert!(matches!(
+            screens.state().share,
+            ScreenShareStatus::Failed { .. }
+        ));
         timeout(WAIT, screens.shut_down()).await.unwrap();
     }
 

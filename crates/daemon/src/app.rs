@@ -1167,7 +1167,9 @@ impl App {
     /// presença chega aos processos de tela sem que alguém precise lembrar.
     fn update_screens(&mut self) {
         let own_id = self.account.as_ref().map(|a| a.profile.user_id.as_str());
-        self.screens.sync(self.voice, &self.participants, own_id);
+        let online = self.connection == ConnectionState::Connected;
+        self.screens
+            .sync(self.voice, online, &self.participants, own_id);
         let screen = self.screens.state();
         if screen != self.screen {
             self.screen = screen.clone();
