@@ -6,12 +6,16 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+# Só o executável usa a rede; o motor (a biblioteca) não a conhece.
+disgracord-net = { path = "../net" }
+disgracord-protocol = { path = "../protocol" }
 anyhow.workspace = true
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 jpeg-encoder = "0.6"
 serde.workspace = true
 serde_json.workspace = true
+tokio = { version = "1", features = ["rt", "time", "sync", "macros"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 # `#[implement]` gera código que referencia `windows_core` diretamente.
@@ -34,6 +38,7 @@ features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_Media",
     "Win32_Media_MediaFoundation",
     "Win32_Security",
     "Win32_Storage_FileSystem",

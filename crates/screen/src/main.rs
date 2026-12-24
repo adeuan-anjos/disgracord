@@ -1,10 +1,18 @@
-//! Linha de comando do motor de tela: listar fontes, medir e testar.
+//! `disgracord-screen.exe`: compartilhar e assistir, a pedido do daemon, e
+//! ferramentas para listar fontes, medir e testar.
+
+mod session;
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 use disgracord_screen::bench::{self, BenchConfig, Synthetic};
 use disgracord_screen::{DEFAULT_BITRATE, ShareConfig, SourceId};
 use serde_json::json;
+use tracing::Level;
+use tracing_subscriber::EnvFilter;
+use tracing_subscriber::filter::filter_fn;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 
 #[derive(Parser)]
 #[command(about = "Compartilhamento de tela do Disgraçord")]
@@ -17,6 +25,11 @@ struct Cli {
 enum Command {
     /// Lista monitores, janelas e placas de vídeo em JSON.
     List,
+    /// Compartilha uma tela ou janela. Configuração e comandos vêm do daemon pela
+    /// entrada padrão.
+    Share,
+    /// Mostra a tela de uma pessoa em uma janela, do mesmo jeito.
+    Watch,
     /// Mede captura, codificação e decodificação, sem mostrar nada.
     Bench(TestArgs),
     /// O mesmo que `bench`, exibindo o resultado na janela de quem assiste.
@@ -69,12 +82,12 @@ struct TestArgs {
 }
 
 fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .with_writer(std::io::stderr)
-        .init();
+    let command = Cli::parse().command;
+    init_logging(matches!(command, Command::Share | Command::Watch));
     disgracord_screen::enable_dpi_awareness();
-    match Cli::parse().command {
+    match command {
+        Command::Share => session::share(),
+        Command::Watch => session::watch(),
         Command::List => {
             let output = json!({
                 "sources": disgracord_screen::list_sources()?,
@@ -91,6 +104,46 @@ fn main() -> Result<()> {
             load,
             source_fps,
         } => disgracord_screen::run_synthetic(adapter, load, source_fps),
+    }
+}
+
+/// Pela saída de erro, que o daemon guarda em `screen.log`.
+///
+/// Os mesmos limites do daemon: o `str0m` cita endereços e linhas do SDP nos
+/// avisos, e a mensagem de um panic pode conter dados.
+fn init_logging(helper: bool) {
+    let requested = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        EnvFilter::new(if helper {
+            "warn,disgracord_net=info,disgracord_screen=info"
+        } else {
+            "error"
+        })
+    });
+    let redact = filter_fn(|meta| {
+        let target = meta.target();
+        let limit = if target.starts_with("disgracord") {
+            Level::TRACE
+        } else if target.starts_with("str0m") {
+            Level::ERROR
+        } else {
+            Level::INFO
+        };
+        *meta.level() <= limit
+    });
+    tracing_subscriber::registry()
+        .with(requested)
+        .with(redact)
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(!helper)
+                .with_writer(std::io::stderr),
+        )
+        .init();
+    if helper {
+        std::panic::set_hook(Box::new(|info| {
+            let location = info.location().map(ToString::to_string);
+            tracing::error!(location, "panic");
+        }));
     }
 }
 

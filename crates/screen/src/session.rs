@@ -37,6 +37,7 @@ pub fn watch() -> Result<()> {
 
 /// Lê a configuração, roda a sessão e informa o motivo do fim.
 fn run<S: DeserializeOwned>(session: impl AsyncFnOnce(S, Commands) -> EndReason) -> Result<()> {
+    disgracord_screen::disable_power_throttling();
     let mut line = String::new();
     std::io::stdin().lock().read_line(&mut line)?;
     // Sem o erro original, que citaria trechos da configuração.
@@ -45,7 +46,6 @@ fn run<S: DeserializeOwned>(session: impl AsyncFnOnce(S, Commands) -> EndReason)
         .context("configuração inválida na entrada padrão")?;
     drop(line);
 
-    disgracord_screen::disable_power_throttling();
     let _resolution = TimerResolution::enter();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
