@@ -67,7 +67,7 @@ pub enum SessionError {
 /// (`generation` antes de `ufrag`) e ignora em silêncio a linha que foge dela. O
 /// SFU da Cloudflare envia `ufrag ... generation 0`, o que deixava o ICE sem
 /// nenhum candidato remoto. O `ufrag` pode sair: vale o `a=ice-ufrag` do SDP.
-fn normalize_candidates(sdp: &str) -> String {
+pub(crate) fn normalize_candidates(sdp: &str) -> String {
     /// foundation, component, transporte, prioridade, IP, porta, `typ` e tipo.
     const FIXED_FIELDS: usize = 8;
 
