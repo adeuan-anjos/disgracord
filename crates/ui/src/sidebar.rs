@@ -17,7 +17,6 @@ use disgracord_protocol::ipc::{ConnectionState, IpcCommand};
 use crate::app::Root;
 use crate::icons::{Glyph, glyph};
 use crate::model::capitalize;
-use crate::screen::WEAK_CONNECTION;
 use crate::theme::AVATAR_BACKGROUND;
 use crate::widgets::{caption, column, heading, on_value, row};
 
@@ -256,7 +255,13 @@ impl Root {
             // O painel já mostra o aviso da tela que está nele.
             .when(
                 self.model.is_overloaded(&person.user_id) && !inside,
-                |this| this.child(caption(WEAK_CONNECTION, cx).px(px(8.)).pb(px(8.))),
+                |this| {
+                    this.child(
+                        caption("Sua conexão não está comportando o vídeo", cx)
+                            .px(px(8.))
+                            .pb(px(8.)),
+                    )
+                },
             )
             .into_any_element()
     }

@@ -27,7 +27,8 @@ use crate::decoder::DecodedFrame;
 use crate::gpu::{self, Gpu, VideoProcessor};
 use crate::letterbox;
 
-/// Acesso só para o dono, sem herança.
+/// Acesso só para o dono, sem herança e fora do alcance de processos de integridade
+/// menor, como os isolados de um navegador.
 struct OwnerOnly(PSECURITY_DESCRIPTOR);
 
 impl OwnerOnly {
@@ -36,7 +37,7 @@ impl OwnerOnly {
         // SAFETY: texto estático e saída válida; a memória é liberada no `Drop`.
         unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                w!("D:P(A;;GA;;;OW)"),
+                w!("D:P(A;;GA;;;OW)S:(ML;;NWNRNX;;;ME)"),
                 SDDL_REVISION_1,
                 &mut descriptor,
                 None,
@@ -197,11 +198,11 @@ impl Surface {
             let fitted = letterbox::fit(frame.visible, area);
             let content = (fitted.width, fitted.height);
             let drawn = buffer.draw(gpu, processor, frame, content);
+            header.set_content(index, content);
             // SAFETY: mutex adquirido acima. Soltar envia os comandos à placa.
             let released = unsafe { buffer.mutex.ReleaseSync(0) };
             drawn?;
             released?;
-            header.set_content(index, content);
             self.last = index;
             self.sequence = self.sequence.wrapping_add(1);
             header.publish(Published {
@@ -420,6 +421,15 @@ pub(crate) mod tests {
                 check();
                 // SAFETY: mutex adquirido acima.
                 unsafe { mutex.ReleaseSync(0)? };
+                assert!(signaled(&channel));
+                // Com todas livres, a última publicada também não é reescrita: a
+                // interface pode estar indo buscá-la.
+                for _ in 0..2 * BUFFERS {
+                    let before = channel.header().latest().context("nada publicado")?;
+                    surface.present(writer, &channel, frame)?;
+                    let next = channel.header().latest().context("nada publicado")?;
+                    assert_ne!(next.buffer, before.buffer);
+                }
                 assert!(signaled(&channel));
             }
             drop(surface);

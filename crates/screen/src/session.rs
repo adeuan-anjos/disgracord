@@ -4,7 +4,7 @@
 //! registra a configuração recebida nem nomes de janelas.
 
 use std::io::{BufRead, Write};
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -114,6 +114,26 @@ impl Drop for TimerResolution {
 
 async fn stopped(commands: &mut Commands) {
     while !matches!(commands.recv().await, Some(HelperCommand::Stop) | None) {}
+}
+
+/// Espera `stopping` sem perder comandos: `Ok` diz se foi pedida a troca para uma
+/// janela, e `Err`, que é para parar.
+async fn wait_unless_stopped(
+    mut stopping: Pin<&mut impl Future<Output = ()>>,
+    commands: &mut Commands,
+) -> Result<bool, EndReason> {
+    let mut to_window = false;
+    loop {
+        tokio::select! {
+            () = &mut stopping => return Ok(to_window),
+            command = commands.recv() => match command {
+                Some(HelperCommand::Stop) | None => return Err(EndReason::Stopped),
+                Some(HelperCommand::OpenWindow) => to_window = true,
+                // Outra troca de sessão: a conexão seguinte já é com a mais nova.
+                Some(_) => {}
+            },
+        }
+    }
 }
 
 fn failed(message: impl Into<String>) -> EndReason {
@@ -483,14 +503,13 @@ async fn watch_until_stopped(setup: WatchSetup, mut commands: Commands) -> EndRe
                     emit(&HelperEvent::Reconnecting { reason: None });
                     // Primeiro a antiga: a nova poderia ser trocada por ela no servidor.
                     let mut stopping = pin!(network.stop());
-                    let stop = tokio::select! {
-                        () = &mut stopping => false,
-                        () = stopped(&mut commands) => true,
-                    };
-                    if stop {
-                        // Um segundo aviso não caberia no prazo do daemon.
-                        close(viewer, stopping).await;
-                        return EndReason::Stopped;
+                    match wait_unless_stopped(stopping.as_mut(), &mut commands).await {
+                        Ok(asked) => to_window = asked && viewer.surface().is_some(),
+                        Err(reason) => {
+                            // Um segundo aviso não caberia no prazo do daemon.
+                            close(viewer, stopping).await;
+                            return reason;
+                        }
                     }
                     network = ScreenViewer::start(client.clone(), user_id.clone());
                 }
@@ -586,6 +605,28 @@ mod tests {
             .filter(|&s| pace.allow(start + Duration::from_secs(s)))
             .collect();
         assert_eq!(asked, [200, 201]);
+    }
+
+    #[tokio::test]
+    async fn a_window_asked_for_while_the_session_changes_is_not_lost() {
+        let (sender, mut commands) = mpsc::unbounded_channel();
+        for (sent, expected) in [
+            (vec![], Ok(false)),
+            (
+                vec![HelperCommand::OpenWindow, HelperCommand::Refresh],
+                Ok(true),
+            ),
+            (
+                vec![HelperCommand::OpenWindow, HelperCommand::Stop],
+                Err(EndReason::Stopped),
+            ),
+        ] {
+            for command in sent {
+                sender.send(command).unwrap();
+            }
+            let stopping = pin!(tokio::time::sleep(Duration::from_millis(30)));
+            assert_eq!(wait_unless_stopped(stopping, &mut commands).await, expected);
+        }
     }
 
     #[test]

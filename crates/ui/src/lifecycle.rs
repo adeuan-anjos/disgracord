@@ -2,7 +2,10 @@
 
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
+use coss_gpui::kit::Window;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use windows::Win32::Foundation::{HANDLE, HWND, WAIT_ABANDONED, WAIT_OBJECT_0};
+use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
 use windows::Win32::System::Threading::{
     CreateMutexW, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     QueryFullProcessImageNameW, WaitForSingleObject,
@@ -45,6 +48,22 @@ pub fn fullscreen_app_running() -> bool {
     unsafe { SHQueryUserNotificationState() }
         .is_ok_and(|state| state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_BUSY)
         && !watching_in_front()
+}
+
+pub fn hwnd(window: &Window) -> Option<HWND> {
+    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(HWND(handle.hwnd.get() as *mut _)),
+        _ => None,
+    }
+}
+
+/// O programa em primeiro plano está em outro monitor.
+pub fn foreground_on_another_monitor(window: &Window) -> bool {
+    // SAFETY: consultas que toleram janelas já fechadas.
+    hwnd(window).is_some_and(|window| unsafe {
+        MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST)
+            != MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTONEAREST)
+    })
 }
 
 /// A tela de alguém em tela cheia não é um jogo: a interface continua aberta.

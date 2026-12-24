@@ -18,8 +18,7 @@ use coss_gpui::kit::{
     Pixels, Render, Size, Styled as _, WeakEntity, Window, canvas, div, point, px, size,
 };
 use disgracord_protocol::surface::{self, BUFFERS, Header, Published, SIZE};
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use windows::Win32::Foundation::{HANDLE, HWND, S_OK, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::Win32::Foundation::{HANDLE, S_OK, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::{DXGI_SHARED_RESOURCE_READ, IDXGIDevice, IDXGIKeyedMutex};
@@ -35,6 +34,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
 };
 use windows::core::{HRESULT, HSTRING, Interface as _};
+
+use crate::lifecycle::hwnd;
 
 /// Texturas daqui: a que está na tela e a próxima.
 const FRAMES: usize = 2;
@@ -57,17 +58,14 @@ pub fn adapter(window: &Window) -> Option<i64> {
 
 /// Tira a janela das capturas de tela, ou a devolve.
 pub fn hide_from_capture(window: &Window, hidden: bool) {
-    let Ok(handle) = HasWindowHandle::window_handle(window) else {
-        return;
-    };
-    if let RawWindowHandle::Win32(handle) = handle.as_raw() {
+    if let Some(window) = hwnd(window) {
         let affinity = if hidden {
             WDA_EXCLUDEFROMCAPTURE
         } else {
             WDA_NONE
         };
         // SAFETY: a janela existe e é deste processo.
-        let _ = unsafe { SetWindowDisplayAffinity(HWND(handle.hwnd.get() as *mut _), affinity) };
+        let _ = unsafe { SetWindowDisplayAffinity(window, affinity) };
     }
 }
 
@@ -85,7 +83,8 @@ pub fn waiting(cx: &App) -> Div {
 /// Não há como mostrar a imagem aqui.
 pub struct Broken;
 
-/// O vídeo. Um quadro novo redesenha só esta view e quem a contém.
+/// O vídeo. Um quadro novo refaz também a raiz da janela, que contém esta view, mas
+/// não o histórico, que fica desmontado enquanto o painel o cobre.
 pub struct Stage {
     link: Arc<Link>,
     textures: Option<Textures>,

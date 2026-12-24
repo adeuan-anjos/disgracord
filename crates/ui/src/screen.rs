@@ -42,8 +42,6 @@ const PREVIEW_HEIGHT: f32 = PREVIEW_WIDTH * 9. / 16.;
 /// O daemon envia até 320x180.
 const MAX_THUMBNAIL_SIDE: u32 = 1024;
 
-pub const WEAK_CONNECTION: &str = "Sua conexão não está comportando o vídeo";
-
 /// A tela mostrada dentro da janela.
 pub struct Embedded {
     user_id: String,
@@ -276,8 +274,14 @@ impl Root {
     /// Acompanha o daemon: abre, troca ou fecha a tela mostrada na janela.
     pub fn screens_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let hidden = self.model.mirrors_itself();
-        if std::mem::replace(&mut self.hidden_from_capture, hidden) != hidden {
-            stage::hide_from_capture(window, hidden);
+        if hidden && !std::mem::replace(&mut self.hidden_from_capture, true) {
+            stage::hide_from_capture(window, true);
+        } else if !hidden && self.hidden_from_capture {
+            // O próximo quadro ainda vai ser desenhado, já sem a prévia; só no
+            // seguinte ele está na tela.
+            cx.on_next_frame(window, |_, window, cx| {
+                cx.on_next_frame(window, |this, window, _| this.show_in_capture(window));
+            });
         }
         let wanted = self.model.embedded();
         let current = self.embedded.as_ref();
@@ -299,6 +303,14 @@ impl Root {
                 }
             }),
         });
+    }
+
+    fn show_in_capture(&mut self, window: &Window) {
+        // A prévia pode ter sido reaberta nesse meio-tempo.
+        if self.hidden_from_capture && !self.model.mirrors_itself() {
+            self.hidden_from_capture = false;
+            stage::hide_from_capture(window, false);
+        }
     }
 
     /// Também a saída quando não dá para mostrar a imagem aqui.
@@ -344,7 +356,7 @@ impl Root {
         };
         let weak = self.model.is_overloaded(&embedded.user_id);
         let status = weak
-            .then(|| WEAK_CONNECTION.to_owned())
+            .then(|| "Conexão fraca".to_owned())
             .into_iter()
             .chain(unread_label(self.unread_count()))
             .collect::<Vec<_>>()
@@ -380,13 +392,16 @@ impl Root {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(title.clone()),
             )
-            .child(caption(status, cx).flex_1().min_w_0().truncate())
+            // Em pouco espaço, quem encolhe é o título.
+            .child(caption(status, cx).flex_shrink_0())
             .child(
-                Group::new("screen-actions")
-                    .accessibility_label("Ações da tela")
-                    .custom(open)
-                    .separator()
-                    .custom(close),
+                div().ml_auto().flex_shrink_0().child(
+                    Group::new("screen-actions")
+                        .accessibility_label("Ações da tela")
+                        .custom(open)
+                        .separator()
+                        .custom(close),
+                ),
             );
         let image = match &embedded.stage {
             Some(stage) => stage.clone().into_any_element(),
@@ -616,4 +631,72 @@ fn decode(text: &str) -> Option<Arc<RenderImage>> {
         pixel.0.swap(0, 2);
     }
     Some(Arc::new(RenderImage::new([image::Frame::new(pixels)])))
+}
+
+#[cfg(test)]
+mod tests {
+    use disgracord_protocol::ipc::{
+        AccountInfo, DaemonSnapshot, IPC_PROTOCOL_VERSION, IpcEvent, IpcWelcome, LocalScreenState,
+        ScreenView, WatchedScreen,
+    };
+    use gpui::TestAppContext;
+
+    use super::*;
+    use crate::ipc::{Daemon, Link};
+    use crate::store::tests::message;
+
+    #[gpui::test]
+    fn messages_under_the_panel_stay_unread(cx: &mut TestAppContext) {
+        cx.update(coss_gpui::init);
+        let (daemon, mut sent) = Daemon::recorded();
+        let (links, receiver) = async_channel::unbounded();
+        let (_, cx) = cx.add_window_view(|window, cx| Root::new(daemon, receiver, window, cx));
+        cx.update(|window, _| window.activate_window());
+        let watching = |view: Option<ScreenView>| LocalScreenState {
+            watching: view
+                .into_iter()
+                .map(|view| WatchedScreen {
+                    user_id: "bia".into(),
+                    live: true,
+                    overloaded: false,
+                    view,
+                })
+                .collect(),
+            ..LocalScreenState::default()
+        };
+        let snapshot = DaemonSnapshot {
+            account: Some(AccountInfo {
+                server_url: String::new(),
+                user_id: "ana".into(),
+                display_name: "Ana".into(),
+                bio: String::new(),
+                avatar_id: None,
+                role: disgracord_protocol::Role::User,
+            }),
+            screen: watching(Some(ScreenView::Embedded { surface: None })),
+            messages: vec![message(1)],
+            ..DaemonSnapshot::default()
+        };
+        let mut read = |link: Link| {
+            links.try_send(link).unwrap();
+            cx.run_until_parked();
+            sent()
+                .into_iter()
+                .rfind(|c| matches!(c, IpcCommand::MarkChatRead { .. }))
+        };
+        let welcome = IpcWelcome {
+            ipc_version: IPC_PROTOCOL_VERSION,
+            daemon_version: String::new(),
+            snapshot,
+        };
+        assert!(read(Link::Connected(Box::new(welcome))).is_none());
+        let received = IpcEvent::MessageReceived(message(2));
+        assert!(read(Link::Event(Box::new(received))).is_none());
+        // Fechado o painel, as mensagens estão à vista.
+        let closed = IpcEvent::ScreenStateChanged(watching(None));
+        assert!(matches!(
+            read(Link::Event(Box::new(closed))),
+            Some(IpcCommand::MarkChatRead { last_seq: 2 })
+        ));
+    }
 }

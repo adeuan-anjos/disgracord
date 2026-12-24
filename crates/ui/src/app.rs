@@ -29,7 +29,7 @@ use crate::brand::brand;
 use crate::chat::{Attachment, History, PendingSend, Viewer};
 use crate::icons::{Glyph, glyph};
 use crate::ipc::{Daemon, Link};
-use crate::lifecycle::{Grace, fullscreen_app_running};
+use crate::lifecycle::{Grace, foreground_on_another_monitor, fullscreen_app_running};
 use crate::model::{Media, MediaMap, Model, capitalize};
 use crate::onboarding::Onboarding;
 use crate::photos::{Photo, Photos};
@@ -264,7 +264,9 @@ impl Root {
             .auto_close_on_fullscreen_game
             && !window.is_window_active()
             // A pessoa pode estar jogando em um monitor e assistindo em outro.
-            && !(self.embedded.is_some() && window.visibility().is_visible())
+            && !(self.embedded.is_some()
+                && window.visibility().is_visible()
+                && foreground_on_another_monitor(window))
             && fullscreen_app_running()
         {
             self.close(window, cx);
@@ -704,8 +706,9 @@ impl Render for Root {
             .bg(theme.background)
             .text_color(theme.foreground)
             // Só chega aqui o Esc que o campo, um menu ou um diálogo não usou.
+            // Segurar a tecla não desfaz duas coisas.
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" && this.viewer.is_none() {
+                if event.keystroke.key == "escape" && !event.is_held && this.viewer.is_none() {
                     this.escape(window, cx);
                 }
             }))

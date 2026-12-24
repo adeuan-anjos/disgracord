@@ -105,6 +105,21 @@ impl Daemon {
         let _ = self.0.send(Request::Command(Box::new(command)));
     }
 
+    /// Sem daemon: os comandos enviados ficam para o teste conferir.
+    #[cfg(test)]
+    pub fn recorded() -> (Self, impl FnMut() -> Vec<IpcCommand>) {
+        let (sender, mut requests) = mpsc::unbounded_channel();
+        let sent = move || {
+            std::iter::from_fn(|| requests.try_recv().ok())
+                .filter_map(|request| match request {
+                    Request::Command(command) => Some(*command),
+                    _ => None,
+                })
+                .collect()
+        };
+        (Self(sender), sent)
+    }
+
     pub fn start_daemon(&self) {
         let _ = self.0.send(Request::StartDaemon);
     }
