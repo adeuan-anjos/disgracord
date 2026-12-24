@@ -6,14 +6,13 @@
 //! trafegam [`IpcCommand`] em um sentido e [`IpcEvent`] no outro.
 
 use std::collections::BTreeMap;
-use std::fmt;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::{AdminUser, ChatMessage, ParticipantState};
+use crate::{AdminUser, ChatMessage, ParticipantState, Role};
 
-pub const IPC_PROTOCOL_VERSION: u32 = 2;
+pub const IPC_PROTOCOL_VERSION: u32 = 3;
 /// Tamanho máximo do JSON de um frame.
 pub const MAX_IPC_FRAME: usize = 4 * 1024 * 1024;
 /// Maior PNG que cabe em `SendMessage::image_rgba_png` (vai em base64). Acima
@@ -55,23 +54,6 @@ pub fn decode_frame<T: DeserializeOwned>(payload: &[u8]) -> Result<T, FrameError
     Ok(serde_json::from_slice(payload)?)
 }
 
-/// Texto sensível: igual a uma string no JSON, censurado em `Debug`.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct Sensitive(pub String);
-
-impl fmt::Debug for Sensitive {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("***")
-    }
-}
-
-impl From<String> for Sensitive {
-    fn from(value: String) -> Self {
-        Self(value)
-    }
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct IpcHello {
     pub ipc_version: u32,
@@ -95,17 +77,25 @@ pub struct IpcVersionMismatch {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum IpcCommand {
-    Bootstrap {
+    /// Abre o navegador para entrar com o Google. Substitui um login em andamento.
+    LoginWithGoogle {
         server_url: String,
-        bootstrap_secret: Sensitive,
-        display_name: String,
     },
-    RedeemInvite {
-        invite_token: Sensitive,
-        display_name: String,
-    },
-    /// Apaga a credencial local e desconecta.
+    CancelLogin,
+    /// Encerra a sessão no servidor, apaga a credencial local e desconecta.
     Logout,
+    UpdateProfile {
+        display_name: String,
+        bio: String,
+    },
+    SetAvatar {
+        image_path: String,
+    },
+    RemoveAvatar,
+    /// A resposta é um `MediaReady` ou `MediaError` com o mesmo id.
+    FetchAvatar {
+        avatar_id: String,
+    },
     JoinVoice,
     LeaveVoice,
     SetMuted(bool),
@@ -157,11 +147,11 @@ pub enum IpcCommand {
     MarkChatRead {
         last_seq: i64,
     },
-    AdminCreateInvite {
-        ttl_seconds: u64,
-    },
     AdminListUsers,
     AdminRevokeUser {
+        user_id: String,
+    },
+    AdminRestoreUser {
         user_id: String,
     },
     CheckForUpdate,
@@ -191,6 +181,7 @@ pub enum IpcEvent {
     MessageDeleted {
         id: String,
     },
+    /// Imagem do chat ou avatar disponível em disco.
     MediaReady {
         media_id: String,
         local_path: String,
@@ -202,11 +193,6 @@ pub enum IpcEvent {
         message: String,
     },
     DevicesUpdated(AudioDeviceList),
-    AdminInviteCreated {
-        invite_token: Sensitive,
-        /// Epoch em milissegundos.
-        expires_at: u64,
-    },
     AdminUsersLoaded(Vec<AdminUser>),
     UpdateStatus(UpdateInfo),
     Toast {
@@ -225,6 +211,8 @@ pub enum IpcEvent {
 pub struct DaemonSnapshot {
     /// `None`: mostrar a tela de entrada.
     pub account: Option<AccountInfo>,
+    /// Esperando a pessoa concluir o login no navegador.
+    pub login_in_progress: bool,
     pub connection: ConnectionState,
     pub participants: Vec<ParticipantState>,
     pub voice: LocalVoiceState,
@@ -245,7 +233,9 @@ pub struct AccountInfo {
     pub server_url: String,
     pub user_id: String,
     pub display_name: String,
-    pub is_admin: bool,
+    pub bio: String,
+    pub avatar_id: Option<String>,
+    pub role: Role,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -330,6 +320,8 @@ pub const DEFAULT_UPDATE_REPO: &str = "adeuan-anjos/disgracord";
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UserSettings {
+    /// Último servidor usado, para preencher a tela de entrada.
+    pub last_server: Option<String>,
     pub input_device: Option<String>,
     pub output_device: Option<String>,
     pub noise_suppression: bool,
@@ -351,6 +343,7 @@ pub struct UserSettings {
 impl Default for UserSettings {
     fn default() -> Self {
         Self {
+            last_server: None,
             input_device: None,
             output_device: None,
             noise_suppression: true,
@@ -484,21 +477,6 @@ mod tests {
             panic!("variante errada")
         };
         assert_eq!(image_rgba_png.unwrap(), vec![0xAB; MAX_INLINE_PNG]);
-    }
-
-    #[test]
-    fn debug_hides_secrets() {
-        let command = IpcCommand::Bootstrap {
-            server_url: "https://voz.example".into(),
-            bootstrap_secret: "valor-sensivel".to_owned().into(),
-            display_name: "Ana".into(),
-        };
-        assert!(!format!("{command:?}").contains("valor-sensivel"));
-        assert!(
-            serde_json::to_string(&command)
-                .unwrap()
-                .contains(r#""bootstrap_secret":"valor-sensivel""#)
-        );
     }
 
     #[test]

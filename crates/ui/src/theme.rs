@@ -3,13 +3,11 @@
 use std::borrow::Cow;
 
 use coss_gpui::Theme;
-use coss_gpui::kit::{App, Hsla, rgb, white};
+use coss_gpui::kit::{App, rgb, white};
 use coss_gpui::theme::with_alpha;
 
-/// Cores dos avatares, todas legíveis com texto branco.
-const AVATARS: [u32; 8] = [
-    0xa8641b, 0x7d4bb0, 0x2b719c, 0xb3283d, 0x4b7d3a, 0xa34f35, 0x2e7d6f, 0x8a4b76,
-];
+/// Fundo das iniciais de quem não tem foto.
+pub const AVATAR_BACKGROUND: u32 = 0x383838;
 
 /// A Merriweather, fonte de toda a interface. O DirectWrite põe o tamanho óptico
 /// no nome da família; só com "Merriweather", ele cairia na Segoe UI sem avisar.
@@ -43,19 +41,6 @@ pub fn theme() -> Theme {
     }
 }
 
-/// A cor do avatar de alguém, sempre a mesma em qualquer computador.
-pub fn avatar_color(user_id: &str) -> Hsla {
-    rgb(AVATARS[avatar_index(user_id)]).into()
-}
-
-/// FNV-1a: o hash da biblioteca padrão pode mudar entre versões do Rust.
-fn avatar_index(user_id: &str) -> usize {
-    let hash = user_id.bytes().fold(0x811c_9dc5_u32, |hash, byte| {
-        (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
-    });
-    hash as usize % AVATARS.len()
-}
-
 #[cfg(test)]
 mod tests {
     use coss_gpui::kit::{FontWeight, font};
@@ -86,14 +71,5 @@ mod tests {
         ]
         .map(width);
         assert!(widths.is_sorted_by(|a, b| a < b), "{widths:?}");
-    }
-
-    #[test]
-    fn avatar_colors_are_stable_and_varied() {
-        // Valores fixos: mudar o hash trocaria a cor de todo mundo.
-        assert_eq!(["", "a", "foobar"].map(avatar_index), [5, 4, 0]);
-        let used: std::collections::HashSet<_> =
-            (0..100).map(|i| avatar_index(&format!("u_{i}"))).collect();
-        assert_eq!(used.len(), AVATARS.len());
     }
 }

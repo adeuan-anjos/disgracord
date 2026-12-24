@@ -1,11 +1,12 @@
 //! Inicia o executável real com dados isolados e conversa pelo Named Pipe.
 
+use std::io::{BufRead as _, BufReader};
 use std::path::Path;
-use std::process::{Child, Command, ExitStatus};
+use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
 use std::time::Duration;
 
 use disgracord_daemon::ipc::{IpcClient, connect_ipc_pipe, pipe_name};
-use disgracord_protocol::ipc::{IpcCommand, IpcEvent, IpcWelcome};
+use disgracord_protocol::ipc::{ConnectionState, DaemonSnapshot, IpcCommand, IpcEvent, IpcWelcome};
 use tokio::time::{Instant, sleep, timeout};
 
 const WAIT: Duration = Duration::from_secs(15);
@@ -13,6 +14,7 @@ const WAIT: Duration = Duration::from_secs(15);
 pub struct Daemon {
     pub child: Child,
     pub pipe: String,
+    stdout: Option<BufReader<ChildStdout>>,
 }
 
 impl Daemon {
@@ -23,15 +25,20 @@ impl Daemon {
                 .unwrap_or_else(|| env!("CARGO_BIN_EXE_disgracord-daemon").into()),
         );
         command
-            .args(["--no-tray", "--profile", profile])
+            .args(["--no-tray", "--print-login-url", "--profile", profile])
             .env("LOCALAPPDATA", home);
         command
     }
 
     pub fn start(home: &Path, tag: &str) -> Self {
         let profile = format!("it-{tag}-{}", std::process::id());
+        let mut child = Self::command(home, &profile)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
         Self {
-            child: Self::command(home, &profile).spawn().unwrap(),
+            stdout: child.stdout.take().map(BufReader::new),
+            child,
             pipe: pipe_name(Some(&profile)).unwrap(),
         }
     }
@@ -45,6 +52,33 @@ impl Daemon {
                 Err(_) => sleep(Duration::from_millis(50)).await,
             }
         }
+    }
+
+    /// O endereço que o daemon abriria no navegador.
+    pub async fn login_url(&mut self) -> String {
+        let mut stdout = self.stdout.take().unwrap();
+        let (stdout, line) = tokio::task::spawn_blocking(move || {
+            let mut line = String::new();
+            stdout.read_line(&mut line).unwrap();
+            (stdout, line)
+        })
+        .await
+        .unwrap();
+        self.stdout = Some(stdout);
+        line.trim().to_owned()
+    }
+
+    /// Entra pelo caminho inteiro, com o teste no papel do navegador.
+    pub async fn sign_in(&mut self, client: &mut IpcClient, server: &str) -> DaemonSnapshot {
+        let server_url = server.to_owned();
+        send(client, IpcCommand::LoginWithGoogle { server_url }).await;
+        let page = reqwest::get(self.login_url().await).await.unwrap();
+        assert!(page.text().await.unwrap().contains("Login concluído"));
+        until(client, "conectar", |event| match event {
+            IpcEvent::Snapshot(s) if s.connection == ConnectionState::Connected => Some(*s),
+            _ => None,
+        })
+        .await
     }
 
     pub async fn exit(&mut self) -> ExitStatus {

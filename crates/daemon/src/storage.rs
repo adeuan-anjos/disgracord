@@ -3,6 +3,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use disgracord_protocol::SelfProfile;
 use disgracord_protocol::ipc::{UiState, UserSettings};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -36,10 +37,20 @@ pub struct Storage {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredCredentials {
     pub server_url: String,
-    pub user_id: String,
-    pub display_name: String,
-    pub is_admin: bool,
     pub token: String,
+    /// O último recebido, para a primeira tela não esperar a rede.
+    pub profile: SelfProfile,
+}
+
+/// O que há em `credentials.dpapi`.
+#[derive(PartialEq, Eq)]
+pub enum SavedAccount {
+    None,
+    Current(StoredCredentials),
+    /// De quando se entrava com convite. O token não vale mais; o endereço, sim.
+    Outdated {
+        server_url: String,
+    },
 }
 
 /// Leitura e rascunho, atualizados com mais frequência que as preferências.
@@ -87,16 +98,24 @@ impl Storage {
         self.root.join("credentials.dpapi")
     }
 
-    /// `None` se não há conta salva.
-    pub fn load_credentials(&self) -> Result<Option<StoredCredentials>, StorageError> {
+    pub fn load_credentials(&self) -> Result<SavedAccount, StorageError> {
+        #[derive(Deserialize)]
+        struct Outdated {
+            server_url: String,
+        }
         let encrypted = match std::fs::read(self.credentials_path()) {
             Ok(data) => data,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(SavedAccount::None);
+            }
             Err(error) => return Err(error.into()),
         };
         let json = unprotect(&encrypted).map_err(|_| StorageError::Undecryptable)?;
+        if let Ok(account) = serde_json::from_slice(&json) {
+            return Ok(SavedAccount::Current(account));
+        }
         serde_json::from_slice(&json)
-            .map(Some)
+            .map(|Outdated { server_url }| SavedAccount::Outdated { server_url })
             .map_err(|_| StorageError::Undecryptable)
     }
 
@@ -245,6 +264,7 @@ unsafe fn take_blob(blob: CRYPT_INTEGER_BLOB) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use disgracord_protocol::Role;
 
     fn storage() -> (tempfile::TempDir, Storage) {
         let dir = tempfile::tempdir().unwrap();
@@ -255,16 +275,20 @@ mod tests {
     #[test]
     fn credentials_roundtrip_through_real_dpapi() {
         let (_dir, storage) = storage();
-        assert!(storage.load_credentials().unwrap().is_none());
+        assert!(storage.load_credentials().unwrap() == SavedAccount::None);
         let credentials = StoredCredentials {
             server_url: "https://voz.example".into(),
-            user_id: "u_1".into(),
-            display_name: "Ana Ação".into(),
-            is_admin: true,
             token: "valor-sensivel".into(),
+            profile: SelfProfile {
+                user_id: "u_1".into(),
+                display_name: "Ana Ação".into(),
+                bio: String::new(),
+                avatar_id: None,
+                role: Role::Admin,
+            },
         };
         storage.save_credentials(&credentials).unwrap();
-        assert!(storage.load_credentials().unwrap() == Some(credentials));
+        assert!(storage.load_credentials().unwrap() == SavedAccount::Current(credentials));
 
         // Nada legível em nenhum arquivo da pasta.
         for entry in std::fs::read_dir(storage.root()).unwrap() {
@@ -284,7 +308,17 @@ mod tests {
         ));
         storage.delete_credentials().unwrap();
         storage.delete_credentials().unwrap();
-        assert!(storage.load_credentials().unwrap().is_none());
+        assert!(storage.load_credentials().unwrap() == SavedAccount::None);
+    }
+
+    #[test]
+    fn invite_era_credentials_only_give_the_server() {
+        let (_dir, storage) = storage();
+        let json = br#"{"server_url":"https://voz.example","user_id":"u_1","display_name":"Ana",
+            "is_admin":true,"token":"antigo"}"#;
+        std::fs::write(storage.credentials_path(), protect(json).unwrap()).unwrap();
+        let server_url = "https://voz.example".to_owned();
+        assert!(storage.load_credentials().unwrap() == SavedAccount::Outdated { server_url });
     }
 
     #[test]

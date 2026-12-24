@@ -6,6 +6,7 @@
 
 pub mod app;
 pub mod ipc;
+pub mod login;
 pub mod media;
 pub mod notify;
 pub mod security;

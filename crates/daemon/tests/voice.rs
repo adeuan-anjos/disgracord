@@ -15,7 +15,7 @@ use disgracord_audio::codec::{DEFAULT_BITRATE, MAX_PACKET_BYTES, VoiceEncoder};
 use disgracord_net::EncodedAudioFrame;
 use disgracord_net::sfu_client::{Secret, SfuClient};
 use disgracord_net::voice_client::{self, AudioPorts, ClientOptions, VoiceCommand, VoiceStatus};
-use disgracord_protocol::ipc::{ConnectionState, DaemonDiagnostics, IpcCommand, IpcEvent};
+use disgracord_protocol::ipc::{DaemonDiagnostics, IpcCommand, IpcEvent};
 use harness::{Daemon, send, until};
 use support::Mock;
 use tokio::sync::{mpsc, watch};
@@ -87,20 +87,7 @@ async fn call_with_two_friends() {
     let mut daemon = Daemon::start(home.path(), "voice");
     let (mut client, _) = daemon.connect().await;
 
-    send(
-        &mut client,
-        IpcCommand::Bootstrap {
-            server_url: url,
-            bootstrap_secret: "x".to_owned().into(),
-            display_name: "Ana".into(),
-        },
-    )
-    .await;
-    until(&mut client, "conectar", |event| match event {
-        IpcEvent::Snapshot(s) if s.connection == ConnectionState::Connected => Some(()),
-        _ => None,
-    })
-    .await;
+    daemon.sign_in(&mut client, &url).await;
     // Online, mas fora da voz até alguém pedir.
     assert!(!mock.state.lock().unwrap().voices.contains_key("ana"));
 

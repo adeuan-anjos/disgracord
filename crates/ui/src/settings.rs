@@ -1,4 +1,4 @@
-//! Configurações: áudio, atalhos, janela e diagnóstico.
+//! Configurações: perfil, áudio, atalhos, janela e diagnóstico.
 
 use std::time::Duration;
 
@@ -17,6 +17,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 
 use crate::app::Root;
 use crate::model::{capitalize, device_label, hotkey_from_keys};
+use crate::profile::{ProfileForm, profile_tab};
 use crate::widgets::{
     caption, column, error_line, heading, level_bar, on_click, on_value, row, switch_row,
 };
@@ -37,6 +38,7 @@ pub enum HotkeySlot {
 
 pub struct SettingsView {
     dialog: DialogHandle,
+    pub profile: ProfileForm,
     tab: SharedString,
     pub capture: Option<HotkeySlot>,
     /// Impede as teclas de chegarem à janela durante a captura.
@@ -44,10 +46,11 @@ pub struct SettingsView {
 }
 
 impl SettingsView {
-    pub fn new(cx: &mut Context<Root>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Root>) -> Self {
         Self {
             dialog: DialogHandle::create(cx),
-            tab: "audio".into(),
+            profile: ProfileForm::new(window, cx),
+            tab: "profile".into(),
             capture: None,
             keystrokes: None,
         }
@@ -61,6 +64,7 @@ impl SettingsView {
 impl Root {
     pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dialog_error = None;
+        self.fill_profile_form(window, cx);
         self.send(IpcCommand::RefreshDevices);
         let dialog = self.settings.dialog.clone();
         window.defer(cx, move |window, cx| dialog.open(window, cx));
@@ -143,11 +147,11 @@ impl Root {
         self.send(IpcCommand::SetMinimizeBehavior(behavior));
     }
 
-    fn ask_logout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn ask_logout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.dialog.clone().close(window, cx);
         self.ask(
             "Sair da conta?",
-            "Este computador perde o acesso ao servidor. Para voltar, você vai precisar de um novo convite.",
+            "Este computador perde o acesso ao servidor até você entrar de novo com o Google.",
             "Sair da conta",
             |root, _| root.send(IpcCommand::Logout),
             window,
@@ -167,10 +171,11 @@ impl Root {
             .popup(move |_, _, cx| {
                 let tab = root.read(cx).settings.tab.clone();
                 let body = match tab.as_ref() {
+                    "audio" => audio_tab(&root, cx).into_any_element(),
                     "hotkeys" => hotkeys_tab(&root, cx).into_any_element(),
                     "window" => window_tab(&root, cx).into_any_element(),
                     DIAGNOSTICS => diagnostics_tab(&root, cx).into_any_element(),
-                    _ => audio_tab(&root, cx).into_any_element(),
+                    _ => profile_tab(&root, cx).into_any_element(),
                 };
                 let error = root.read(cx).dialog_error.clone();
                 let error = error.map(|error| error_line(error, cx).pb(px(16.)));
@@ -192,6 +197,7 @@ impl Root {
                                 })
                                 .list(
                                     TabsList::new()
+                                        .tab(TabsTab::new("profile").label("Perfil"))
                                         .tab(TabsTab::new("audio").label("Áudio"))
                                         .tab(TabsTab::new("hotkeys").label("Atalhos"))
                                         .tab(TabsTab::new("window").label("Janela e jogo"))
@@ -539,16 +545,6 @@ fn window_tab(root: &Entity<Root>, cx: &App) -> Div {
             }),
             cx,
         ))
-        .child(Separator::horizontal())
-        .child(
-            div().flex().child(
-                Button::new("logout")
-                    .variant(ButtonVariant::DestructiveOutline)
-                    .icon(IconName::LogOut)
-                    .label("Sair da conta")
-                    .on_click(on_click(root, Root::ask_logout)),
-            ),
-        )
 }
 
 /// Uma casa decimal, com vírgula.

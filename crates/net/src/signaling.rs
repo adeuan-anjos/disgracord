@@ -159,8 +159,10 @@ async fn connect(url: &str, token: &Secret) -> Result<Socket, Ended> {
         Ok(Ok((socket, _))) => socket,
         Ok(Err(WsError::Http(response))) => {
             let status = response.status().as_u16();
-            if matches!(status, 401 | 403) {
-                return Err(Ended::Fatal(format!("acesso recusado (HTTP {status})")));
+            match status {
+                401 => return Err(Ended::Fatal("sua sessão terminou; entre de novo".into())),
+                403 => return Err(Ended::Fatal("seu acesso foi revogado".into())),
+                _ => {}
             }
             tracing::warn!(status, "upgrade WebSocket recusado");
             return Err(Ended::Lost);
@@ -268,7 +270,7 @@ fn handle_incoming(message: Message) -> Result<Option<ServerWsMessage>, Ended> {
             }
         },
         Message::Close(frame) => match frame.map(|f| u16::from(f.code)) {
-            Some(4003) => Err(Ended::Fatal("acesso revogado".into())),
+            Some(4003) => Err(Ended::Fatal("seu acesso foi revogado".into())),
             Some(4000) => Err(Ended::Fatal("versão de protocolo não aceita".into())),
             _ => Err(Ended::Lost),
         },

@@ -1,9 +1,11 @@
 //! Peças pequenas usadas em mais de uma tela.
 
+use std::sync::Arc;
+
 use coss_gpui::kit::prelude::FluentBuilder as _;
 use coss_gpui::kit::{
     AnyElement, App, ClickEvent, Context, Div, Entity, FontWeight, IntoElement, ParentElement as _,
-    SharedString, Styled as _, Window, div, px,
+    RenderImage, SharedString, Styled as _, Window, div, px, rgb,
 };
 use coss_gpui::{
     ActiveTheme as _, Avatar, Button, ButtonSize, ButtonVariant, Icon, IconName, Label, Side,
@@ -11,7 +13,7 @@ use coss_gpui::{
 };
 
 use crate::app::Root;
-use crate::theme::avatar_color;
+use crate::theme::AVATAR_BACKGROUND;
 
 /// Tratador de clique que altera a raiz, para conteúdo de popups (que só têm
 /// o `App`).
@@ -79,13 +81,19 @@ pub fn error_line(text: impl Into<SharedString>, cx: &App) -> Div {
         .child(div().flex_1().min_w_0().child(text.into()))
 }
 
-/// Avatar na cor da pessoa.
-pub fn person_avatar(user_id: &str, name: &str, size: f32, text_size: f32) -> Avatar {
+/// Avatar da pessoa: a foto ou, sem ela, as iniciais.
+pub fn person_avatar(
+    name: &str,
+    photo: Option<Arc<RenderImage>>,
+    size: f32,
+    text_size: f32,
+) -> Avatar {
     Avatar::new()
         .size(size)
         .fallback(Avatar::initials(name))
-        .fallback_background(avatar_color(user_id))
+        .fallback_background(rgb(AVATAR_BACKGROUND).into())
         .text_size(text_size)
+        .when_some(photo, |this, photo| this.image(photo))
 }
 
 /// Botão da barra de título: só o ícone, com o mesmo texto na dica e para

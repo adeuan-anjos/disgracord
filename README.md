@@ -26,9 +26,13 @@ Para remover, use **Aplicativos instalados** do Windows. Sua conta e suas prefer
 
 Quem usava o `.zip` da v0.1.0 precisa executar o instalador uma vez: aquela versão não sabe se atualizar para este formato.
 
-### Entrar com um convite
+### Entrar com o Google
 
-Peça um código `DG1-...` a quem administra o servidor e cole-o na tela inicial. Antes de entrar, confira o domínio do servidor que aparece na tela. Cada código funciona uma vez e vale por 24 horas. Trate-o como uma senha até usá-lo.
+Peça o endereço do servidor (`https://...`) a quem o administra, cole-o na tela inicial e clique em **Continuar com o Google**. O login acontece no seu navegador; ao terminar, volte ao programa. Se desistir, clique em **Cancelar**: a espera também acaba sozinha em 5 minutos.
+
+Confira o endereço antes de entrar: quem administra o servidor vê seu nome e seu e-mail do Google. Nome, foto e bio podem ser mudados em **Configurações → Perfil**.
+
+Quem usava um convite de uma versão anterior precisa entrar de novo. O endereço do servidor já aparece preenchido.
 
 ### Atualizações automáticas
 
@@ -40,28 +44,29 @@ Para usar outro repositório, mude `update_repo` em `%LOCALAPPDATA%\Disgracord\c
 
 ## Hospedar o servidor
 
-O backend fica em [`server/`](server/) e roda na sua conta da Cloudflare. O passo a passo de deploy, secrets, primeiro administrador e convites está em [`server/README.md`](server/README.md).
+O backend fica em [`server/`](server/) e roda na sua conta da Cloudflare. O passo a passo de deploy, secrets, login com o Google e administradores está em [`server/README.md`](server/README.md).
 
 ## Arquitetura
 
 | Parte | Papel |
 | --- | --- |
-| `disgracord-daemon.exe` (`crates/daemon`) | Voz, rede, uploads, bandeja, atalhos globais e atualizações. Não usa GPU. |
+| `disgracord-daemon.exe` (`crates/daemon`) | Login, voz, rede, uploads, bandeja, atalhos globais e atualizações. Não usa GPU. |
 | `disgracord.exe` (`crates/ui`) | Interface em GPUI. Só mostra o estado recebido do daemon e encerra depois de um tempo minimizada. |
 | `crates/audio` | WASAPI, supressão de ruído, Opus 48 kbps com FEC e DTX, jitter buffer e mixer |
 | `crates/net` | WebRTC (`str0m`) com o Cloudflare Realtime SFU e sinalização |
 | `crates/protocol` | Mensagens entre daemon, interface e servidor |
-| `server/` | Worker e Durable Object: presença, convites, chat e proxy do SFU |
+| `server/` | Worker e Durable Object: login (Better Auth), presença, perfis, chat e proxy do SFU |
 | `installer/` | Instalador por usuário (Inno Setup) |
 | `tools/release-signer` | Assinatura offline das versões |
 
 ## Segurança
 
-- **Token da conta:** cifrado no disco com o Windows DPAPI, vinculado ao seu usuário do Windows.
+- **Login:** feito no navegador do sistema (RFC 8252) com PKCE. O programa nunca vê sua senha do Google. A resposta chega por uma porta temporária, aberta só em `127.0.0.1` e só durante o login.
+- **Token da sessão:** cifrado no disco com o Windows DPAPI, vinculado ao seu usuário do Windows. Sair da conta encerra a sessão também no servidor.
 - **Named Pipe:** a ACL só dá acesso ao usuário que iniciou o daemon.
 - **Atualizações:** manifesto assinado com Ed25519 e instalador conferido por SHA-256. Versões iguais ou mais antigas são recusadas.
 - **Imagens:** o bucket R2 é privado, e o Worker só entrega arquivos a usuários autenticados.
-- **Segredos do servidor:** existem apenas como secrets do Worker. O banco guarda somente o hash dos tokens.
+- **Segredos do servidor:** existem apenas como secrets do Worker. O código que conclui o login vale 60 segundos, serve uma vez e só o hash dele é gravado.
 
 O áudio é cifrado em trânsito, mas não de ponta a ponta: ele passa pelo SFU da Cloudflare.
 
@@ -78,7 +83,9 @@ cargo test --manifest-path tools/release-signer/Cargo.toml
 
 Pontos de partida para a leitura:
 
-- [`security.rs`](crates/daemon/src/security.rs): DPAPI e ACL
+- [`login.rs`](crates/daemon/src/login.rs): login pelo navegador
+- [`storage.rs`](crates/daemon/src/storage.rs): DPAPI
+- [`security.rs`](crates/daemon/src/security.rs): ACL
 - [`ipc.rs`](crates/daemon/src/ipc.rs): Named Pipe
 - [`updater.rs`](crates/daemon/src/updater.rs): assinatura, download e execução do instalador
 - [`media.ts`](server/src/media.ts): acesso às imagens
