@@ -122,6 +122,7 @@ fn refused(last: &str) -> EndReason {
 
 fn emit_stats(stats: ScreenStats) {
     if stats.connected {
+        tracing::debug!(?stats, "estatísticas da rede");
         emit(&HelperEvent::Stats {
             fps: stats.fps.round() as u32,
             kbps: stats.kbps,
