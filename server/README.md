@@ -103,11 +103,15 @@ O `secret put` **substitui a lista inteira**, e o valor antigo não pode ser lid
 cat <caminho-do-arquivo> | npx wrangler secret put ALLOWED_EMAILS
 ```
 
-A mudança pode levar até 5 minutos para valer com o servidor em uso (padrão da [Cloudflare](https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/)). Quem sai da lista perde o acesso mesmo com sessão aberta e recupera a mesma sessão se voltar. O painel de admin não mostra quem está fora da lista: a pessoa continua aparecendo como ativa.
+Se o `cat` não encontrar o arquivo, a lista é trocada por uma vazia: corrija o caminho e rode de novo. No prompt interativo do Wrangler, separe os e-mails por vírgula; um por linha só funciona pelo arquivo.
+
+A mudança pode levar cerca de 5 minutos para valer, inclusive para quem está em uma chamada (padrão da [Cloudflare](https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/)). Para cortar na hora, um admin usa **Revogar** no painel e depois tira o e-mail da lista; para voltar, a pessoa precisa de **Restaurar** e de estar na lista.
+
+Quem sai da lista perde o acesso mesmo com sessão aberta e recupera a mesma sessão se voltar, a menos que tenha saído da conta. O painel de admin não mostra quem está fora da lista: a pessoa continua aparecendo como ativa.
 
 ### Conta Google recriada ou e-mail trocado
 
-A identidade é a conta Google, não o e-mail. Se a pessoa apagou a conta e criou outra com o mesmo e-mail, ou passou a usar um e-mail que já era de outro usuário, e o e-mail está na lista, o login termina com `login_failed`. Confirme com ela e apague a conta antiga, o que também remove as sessões dela:
+A identidade é a conta Google, não o e-mail. Se a pessoa apagou a conta e criou outra com o mesmo e-mail, ou trocou o e-mail da conta por um da lista que já era de outro usuário, o login termina com `login_failed`. Confirme com ela e apague a conta antiga, o que também remove as sessões dela:
 
 ```bash
 npx wrangler d1 execute disgracord-auth --remote --command "DELETE FROM user WHERE email = 'pessoa@example.com'"

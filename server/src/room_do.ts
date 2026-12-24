@@ -8,6 +8,8 @@ export const MIN_PROTOCOL_VERSION = 2;
 
 /** Tempo de graça antes de expirar sessão de voz se o WebSocket cair (ex: deploy). */
 const VOICE_GHOST_GRACE_MS = 45_000;
+/** Com mídia ativa, o DO acorda ao menos nesse intervalo. */
+const MEDIA_CHECK_MS = 5 * 60_000;
 
 /** Por quanto tempo lembrar um logout: basta cobrir as requisições que já estavam em andamento. */
 const ENDED_LOGIN_TTL_MS = 10 * 60_000;
@@ -344,21 +346,28 @@ export class RoomDurableObject extends DurableObject<Env> {
         "revoked",
         "Acesso revogado.",
       );
-      const inMedia = this.ctx.storage.sql
-        .exec<{ user_id: string }>(
-          "SELECT user_id FROM voice_sessions UNION SELECT user_id FROM screen_views",
+      const media = this.ctx.storage.sql
+        .exec<{ user_id: string; auth_session_id: string | null }>(
+          `SELECT user_id, auth_session_id FROM voice_sessions
+           UNION SELECT user_id, auth_session_id FROM screen_views`,
         )
-        .toArray()
-        .filter((row) => !this.activeMember(row.user_id));
-      for (const { user_id } of inMedia) {
+        .toArray();
+      for (const { user_id, auth_session_id } of media) {
+        const expired = this.activeMember(user_id) ? null : 0;
+        // Um reset forçado derruba o socket sem `webSocketClose`: a carência começa aqui.
+        const droppedAt = this.initialDisconnectedAt(auth_session_id);
         for (const table of ["voice_sessions", "screen_views"]) {
           this.ctx.storage.sql.exec(
-            `UPDATE ${table} SET disconnected_at = 0 WHERE user_id = ?`,
+            `UPDATE ${table} SET disconnected_at = COALESCE(?, disconnected_at, ?)
+             WHERE user_id = ? AND auth_session_id IS ?`,
+            expired,
+            droppedAt,
             user_id,
+            auth_session_id,
           );
         }
       }
-      if (inMedia.length > 0) await this.syncAlarm();
+      if (media.length > 0) await this.syncAlarm();
     });
   }
 
@@ -465,7 +474,7 @@ export class RoomDurableObject extends DurableObject<Env> {
     return ended.length === 0 ? this.activeMember(userId) : null;
   }
 
-  private loginSockets(authSessionId: string): WebSocket[] {
+  private loginSockets(authSessionId: string | null): WebSocket[] {
     return this.ctx.getWebSockets().filter((ws) => {
       const att = ws.deserializeAttachment() as WsAttachment | null;
       return att?.sessionId === authSessionId;
@@ -473,7 +482,7 @@ export class RoomDurableObject extends DurableObject<Env> {
   }
 
   /** Sem WebSocket aberto, a sessão já começa a contar para expirar. */
-  private initialDisconnectedAt(authSessionId: string): number | null {
+  private initialDisconnectedAt(authSessionId: string | null): number | null {
     return this.loginSockets(authSessionId).length > 0 ? null : Date.now();
   }
 
@@ -1467,18 +1476,21 @@ export class RoomDurableObject extends DurableObject<Env> {
 
   /** Aponta o alarm único para o vencimento mais próximo entre todas as tarefas pendentes. */
   private async syncAlarm(): Promise<void> {
-    const nextGhost = this.ctx.storage.sql
-      .exec<{ next_ts: number | null }>(
-        `SELECT MIN(disconnected_at) AS next_ts FROM (
+    const media = this.ctx.storage.sql
+      .exec<{ next_ghost: number | null; total: number }>(
+        `SELECT MIN(disconnected_at) AS next_ghost, COUNT(*) AS total FROM (
            SELECT disconnected_at FROM voice_sessions
            UNION ALL
            SELECT disconnected_at FROM screen_views
          )`,
       )
-      .one().next_ts;
+      .one();
 
     const candidates = [
-      nextGhost === null ? null : nextGhost + VOICE_GHOST_GRACE_MS,
+      media.next_ghost === null ? null : media.next_ghost + VOICE_GHOST_GRACE_MS,
+      // Em hibernação, o DO só assume uma `ALLOWED_EMAILS` nova quando acorda, e a mídia no
+      // SFU não o acorda: sem isto, uma chamada parada nunca seria cortada.
+      media.total === 0 ? null : Date.now() + MEDIA_CHECK_MS,
       this.nextBackupAt(),
     ].filter((ts) => ts !== null);
     if (candidates.length === 0) return;

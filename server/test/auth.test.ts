@@ -11,6 +11,7 @@ import {
   exchange,
   get,
   login,
+  mockSfu,
   person,
   random,
   room,
@@ -44,30 +45,69 @@ test("migração do banco antigo", async () => {
 });
 
 test("sair da lista de e-mails corta o acesso", async () => {
-  const bia = await login(person("bia"));
+  const closed: string[] = [];
+  mockSfu((_method, path, body) => {
+    for (const { mid } of body.tracks) closed.push(`${path} ${mid}`);
+    return Response.json({ tracks: body.tracks });
+  });
+  const [bia, biaOther, eva] = [
+    await login(person("bia")),
+    await login(person("bia")),
+    await login(person("eva")),
+  ];
   const storage = await worker.getDurableObjectStorage("ROOM_DO", { name: "squad-v1" });
+  const { AUTH_DB } = await worker.getEnv();
+  const { id: evaLogin } = await AUTH_DB.prepare(
+    "SELECT id FROM session WHERE userId = ? ORDER BY createdAt DESC LIMIT 1",
+  ).bind(eva.user.user_id).first();
   const old = await connect(bia.token);
-  await storage.exec("UPDATE members SET email = 'fora@example.com' WHERE display_name = 'bia'");
+  const evaOld = await connect(eva.token);
+  const setEmail = (email: string) =>
+    storage.exec(`UPDATE members SET email = '${email}' WHERE display_name = 'bia'`);
+  await setEmail("fora@example.com");
   await storage.exec(
-    `INSERT INTO voice_sessions (user_id, sfu_session_id, track_name, updated_at)
-     VALUES ('${bia.user.user_id}', 's', 't', 0)`,
+    `INSERT INTO voice_sessions (user_id, auth_session_id, sfu_session_id, track_name, mid, updated_at)
+     VALUES ('${bia.user.user_id}', 'b', 'voz-bia', 't', '1', 0),
+            ('${eva.user.user_id}', '${evaLogin}', 'voz-eva', 't', '1', 0)`,
+  );
+  // A tela da eva é de um login que caiu sem `webSocketClose`.
+  await storage.exec(
+    `INSERT INTO screen_views
+       (sfu_session_id, user_id, auth_session_id, publisher_session_id, mid, created_at)
+     VALUES ('tela-bia', '${bia.user.user_id}', 'b', 'p', '2', 0),
+            ('tela-eva', '${eva.user.user_id}', 'caiu', 'p', '2', 0)`,
   );
   assert.equal((await api(bia.token, "GET", "/api/messages")).status, 401);
 
-  // Mudar o secret recria o DO, que então fecha o WebSocket e a voz de quem saiu da lista.
+  // Mudar o secret recria o DO, que então fecha o WebSocket, a voz e a tela de quem saiu.
   await worker.evictDurableObject("ROOM_DO", { name: "squad-v1", webSockets: "hibernate" });
-  const { token } = await login(person("eva"));
+  assert.equal((await api(eva.token, "GET", "/api/messages")).status, 200);
   await old.next((m) => m.code === "revoked");
   assert.equal(old.ws.readyState, WebSocket.CLOSING);
-  const { ws, next } = await connect(token);
+  for (let i = 0; i < 100 && closed.length < 2; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.deepEqual(closed.sort(), ["/sessions/tela-bia/tracks/close 2", "/sessions/voz-bia/tracks/close 1"]);
+
+  // Quem ficou não perde nada: só o login sem socket entra na carência.
+  const left = await storage.exec(
+    `SELECT sfu_session_id AS id, disconnected_at > 0 AS dropped FROM voice_sessions
+     UNION ALL SELECT sfu_session_id, disconnected_at > 0 FROM screen_views`,
+  );
+  assert.deepEqual(left, [{ id: "voz-eva", dropped: null }, { id: "tela-eva", dropped: 1 }]);
+  const { ws, next } = await connect(eva.token);
   const { participants } = await next((m) => m.type === "presence_snapshot");
   assert.deepEqual(participants.map((p: any) => p.display_name), ["eva"]);
   ws.close();
-  for (let i = 0; i < 40; i++) {
-    if ((await storage.exec("SELECT 1 FROM voice_sessions")).length === 0) return;
-    await new Promise((resolve) => setTimeout(resolve, 50));
-  }
-  assert.fail("a voz de quem saiu da lista não foi encerrada");
+  evaOld.ws.close();
+
+  // O logout vale mesmo fora da lista: a sessão não volta se a pessoa for liberada de novo.
+  assert.equal((await api(bia.token, "POST", "/api/logout")).status, 200);
+  await setEmail("bia@example.com");
+  assert.equal((await api(biaOther.token, "GET", "/api/me")).status, 200);
+  assert.equal((await api(bia.token, "GET", "/api/me")).status, 401);
+  assert.equal((await api(eva.token, "POST", "/api/logout")).status, 200);
+  await storage.exec("DELETE FROM screen_views");
 });
 
 test("só entra quem está na lista, com e-mail verificado", async () => {
@@ -91,6 +131,12 @@ test("só entra quem está na lista, com e-mail verificado", async () => {
   ]) {
     assert.equal((await browserLogin(refused)).error, "not_allowed");
   }
+  // A lista também vale no DO, caso mude entre o callback do Google e o fim do login.
+  const direct = await (await room()).beginSession(
+    { userId: "y", name: "y", email: "fora@example.com", emailVerified: true },
+    { codeHash: "h", challenge: "c", expiresAt: Date.now() + 60_000 },
+  );
+  assert.equal(direct.error, "not_allowed");
   assert.deepEqual(await rows(), before, "nada é gravado");
 
   // Sem a lista, só os admins.
