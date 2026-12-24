@@ -36,7 +36,7 @@ use crate::ipc::{Frame, IpcInput, IpcServer};
 use crate::login::{self, Browser, LoginError};
 use crate::media::{self, CachedMedia, InFlight, MediaCache};
 use crate::notify::{Notice, Notifier};
-use crate::storage::{ChatState, SavedAccount, Storage, StoredCredentials, sanitize};
+use crate::storage::{ChatState, SavedAccount, Storage, StorageError, StoredCredentials, sanitize};
 use crate::tray::{Tray, TrayCommand, TrayState};
 use crate::updater::{self, UpdateError};
 use crate::voice_bridge::{AudioBackend, AudioEngine, Hotkeys, Peer, VoiceEvent, device_list};
@@ -164,6 +164,8 @@ enum TaskResult {
         server_url: String,
         result: Result<DesktopSession, LoginError>,
     },
+    /// Depois de sair: se o servidor encerrou a sessão.
+    SessionEnded(bool),
     /// Perfil lido ao conectar.
     Profile(Result<SelfProfile, ApiError>),
     /// Perfil depois de uma edição, com o aviso de sucesso.
@@ -522,6 +524,7 @@ impl App {
             IpcCommand::CancelLogin => {
                 self.stop_login();
                 self.broadcast_snapshot();
+                self.auto_apply_update();
             }
             IpcCommand::Logout => self.log_out(),
             IpcCommand::UpdateProfile { display_name, bio } => {
@@ -718,10 +721,15 @@ impl App {
                 if let Err(error) = self.storage.delete_credentials() {
                     tracing::error!(%error, "credencial antiga não apagada");
                 }
+                self.reset_chat_state();
             }
             Ok(SavedAccount::None) => {}
             Err(error) => {
                 tracing::error!(%error, "credencial não carregada");
+                // Um erro de leitura pode ser passageiro; este, não.
+                if matches!(error, StorageError::Undecryptable) {
+                    self.reset_chat_state();
+                }
                 self.connection = ConnectionState::Rejected {
                     reason: error.to_string(),
                 };
@@ -757,12 +765,19 @@ impl App {
         if self.account.is_some() {
             return self.error("saia da conta atual antes de entrar em outra");
         }
+        if matches!(
+            self.update.phase,
+            UpdatePhase::Downloading | UpdatePhase::Restarting
+        ) {
+            return self.error("o programa está sendo atualizado; entre quando ele reabrir");
+        }
         self.stop_login();
         let server_url = server_url.trim().to_owned();
         let client = match SfuClient::new(&server_url, None) {
             Ok(client) => client,
             Err(error) => {
                 self.broadcast_snapshot();
+                self.auto_apply_update();
                 return self.error(friendly(error));
             }
         };
@@ -798,11 +813,13 @@ impl App {
         if self.login.as_ref().map(|(current, _)| *current) != Some(attempt) {
             // Cancelado quando já tinha terminado: a sessão não fica aberta.
             if let Ok(session) = result {
-                end_session(&server_url, session.token);
+                tokio::spawn(end_session(server_url, session.token));
             }
             return;
         }
         self.login = None;
+        // A pessoa está no navegador: traz a janela, menos se ela desistiu.
+        let open_ui = !matches!(result, Err(LoginError::TimedOut | LoginError::Cancelled));
         match result {
             Ok(session) => self.finish_login(StoredCredentials {
                 server_url,
@@ -810,15 +827,20 @@ impl App {
                 profile: session.user,
             }),
             Err(error) => {
+                // No estado, e não num aviso: a janela pode estar fechada.
+                self.connection = ConnectionState::Rejected {
+                    reason: match error {
+                        LoginError::Api(error) => friendly(error),
+                        error => error.to_string(),
+                    },
+                };
                 self.broadcast_snapshot();
-                self.error(match error {
-                    LoginError::Api(error) => friendly(error),
-                    error => error.to_string(),
-                });
             }
         }
-        // A pessoa está no navegador, com sucesso ou não.
-        self.open_ui();
+        if open_ui {
+            self.open_ui();
+        }
+        self.auto_apply_update();
     }
 
     fn finish_login(&mut self, account: StoredCredentials) {
@@ -866,7 +888,9 @@ impl App {
 
     fn log_out(&mut self) {
         if let Some(account) = &self.account {
-            end_session(&account.server_url, Secret::new(account.token.clone()));
+            let token = Secret::new(account.token.clone());
+            let ended = end_session(account.server_url.clone(), token);
+            self.spawn(async move { TaskResult::SessionEnded(ended.await) });
         }
         if let Err(error) = self.storage.delete_credentials() {
             self.error(format!("a credencial não pôde ser apagada: {error}"));
@@ -884,9 +908,7 @@ impl App {
         self.has_more = false;
         self.next_before_seq = None;
         self.in_flight.clear();
-        // Rascunho e leitura pertencem à conta.
-        self.chat = ChatState::default();
-        self.save_chat_state();
+        self.reset_chat_state();
         self.clear_notices();
         self.sync_peers();
         self.refresh_voice_state();
@@ -948,6 +970,13 @@ impl App {
                 self.receive_message(message);
             }
             ServerWsMessage::ChatMessageDeleted { id } => self.message_deleted(id),
+            // A saída em si chega pelo estado da voz, como em qualquer outra.
+            ServerWsMessage::Error { code, .. } if code == voice_client::VOICE_REPLACED => {
+                self.toast(
+                    ToastLevel::Warning,
+                    "Você entrou na chamada em outro computador.",
+                );
+            }
             // Presença e voz já chegam por `PresenceSnapshot`; os demais erros
             // dizem respeito à sessão de voz, que se recupera sozinha.
             ServerWsMessage::TrackPublished { .. }
@@ -1226,6 +1255,12 @@ impl App {
 
     // ----- Chat -----
 
+    /// Rascunho e leitura pertencem à conta.
+    fn reset_chat_state(&mut self) {
+        self.chat = ChatState::default();
+        self.save_chat_state();
+    }
+
     fn save_chat_state(&mut self) {
         if let Err(error) = self.storage.save_chat_state(&self.chat) {
             tracing::error!(%error, "estado do chat não gravado");
@@ -1405,6 +1440,9 @@ impl App {
         if self.update_busy() {
             return;
         }
+        if self.login.is_some() {
+            return self.error("conclua ou cancele o login antes de atualizar");
+        }
         self.set_update_phase(UpdatePhase::Downloading);
         let (repo, version) = (self.settings.update_repo.clone(), self.version.clone());
         self.spawn(async move {
@@ -1433,18 +1471,24 @@ impl App {
             Ok(Some(version)) => {
                 self.update.available_version = Some(version.to_string());
                 self.set_update_phase(UpdatePhase::Available);
-                // Sozinho, só com a janela aberta (o instalador a reabre) e sem
-                // derrubar uma chamada. Se esta versão já foi tentada e não
-                // vingou, insistir entraria em laço: fica o botão.
-                if self.auto_update
-                    && !self.clients.is_empty()
-                    && !self.voice.in_voice
-                    && self.storage.update_attempt() != self.update.available_version
-                {
-                    self.apply_update();
-                }
+                self.auto_apply_update();
             }
             Err(error) => self.update_failed(&error),
+        }
+    }
+
+    /// Sozinho, só com a janela aberta (o instalador a reabre) e sem derrubar
+    /// uma chamada nem um login. Se esta versão já foi tentada e não vingou,
+    /// insistir entraria em laço: fica o botão.
+    fn auto_apply_update(&mut self) {
+        if self.auto_update
+            && self.update.phase == UpdatePhase::Available
+            && !self.clients.is_empty()
+            && !self.voice.in_voice
+            && self.login.is_none()
+            && self.storage.update_attempt() != self.update.available_version
+        {
+            self.apply_update();
         }
     }
 
@@ -1508,6 +1552,7 @@ impl App {
         let global = matches!(
             result,
             TaskResult::Login { .. }
+                | TaskResult::SessionEnded(_)
                 | TaskResult::Devices(_)
                 | TaskResult::UpdateChecked(_)
                 | TaskResult::UpdateDownloaded(_)
@@ -1521,6 +1566,11 @@ impl App {
                 server_url,
                 result,
             } => self.on_login(attempt, server_url, result),
+            TaskResult::SessionEnded(true) => {}
+            TaskResult::SessionEnded(false) => self.toast(
+                ToastLevel::Warning,
+                "Você saiu neste computador, mas a sessão não pôde ser encerrada no servidor",
+            ),
             TaskResult::Profile(Ok(profile)) => {
                 if self.set_profile(profile) {
                     self.broadcast_snapshot();
@@ -1626,15 +1676,18 @@ async fn upload_avatar(client: &SfuClient, path: String) -> Result<SelfProfile, 
         .map_err(friendly)
 }
 
-/// Encerra a sessão no servidor sem fazer ninguém esperar. Se falhar, ela
-/// vence sozinha.
-fn end_session(server_url: &str, token: Secret) {
-    if let Ok(client) = SfuClient::new(server_url, Some(token)) {
-        tokio::spawn(async move {
-            if let Err(error) = client.logout().await {
-                tracing::warn!(%error, "sessão não encerrada no servidor");
-            }
-        });
+/// Encerra a sessão no servidor. Devolve se ela não vale mais.
+async fn end_session(server_url: String, token: Secret) -> bool {
+    let Ok(client) = SfuClient::new(&server_url, Some(token)) else {
+        return false;
+    };
+    match client.logout().await {
+        Ok(()) => true,
+        Err(error) if error.is_unauthorized() => true, // já tinha terminado
+        Err(error) => {
+            tracing::warn!(%error, "sessão não encerrada no servidor");
+            false
+        }
     }
 }
 
@@ -1670,8 +1723,9 @@ fn friendly(error: ApiError) -> String {
         "unauthorized" => "acesso recusado pelo servidor",
         "forbidden" => "você não tem permissão para isso",
         "revoked" => "seu acesso a este servidor foi revogado",
-        "invalid_display_name" => "o nome deve ter de 1 a 32 caracteres",
-        "invalid_bio" => "a bio deve ter até 190 caracteres",
+        // O tamanho já foi conferido antes do envio.
+        "invalid_display_name" => "o nome tem caracteres não permitidos",
+        "invalid_bio" => "a bio tem caracteres não permitidos",
         "cannot_revoke_admin" => "não é possível revogar um administrador",
         "message_not_found" => "a mensagem não existe mais",
         "message_too_long" => "a mensagem é longa demais",

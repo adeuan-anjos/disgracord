@@ -213,7 +213,7 @@ fn blob(data: &[u8]) -> CRYPT_INTEGER_BLOB {
 }
 
 /// Cifra com a chave do usuário do Windows.
-fn protect(data: &[u8]) -> windows::core::Result<Vec<u8>> {
+pub fn protect(data: &[u8]) -> windows::core::Result<Vec<u8>> {
     let mut output = CRYPT_INTEGER_BLOB::default();
     // SAFETY: a entrada só é lida; `take_blob` assume a posse da saída.
     unsafe {

@@ -43,6 +43,13 @@ pub struct State {
     sockets: HashMap<u64, (String, mpsc::UnboundedSender<String>)>,
     /// A primeira inscrição de todas recebe erro por track com HTTP 200.
     injected_error: bool,
+    /// usuário → token do login que está na voz
+    owners: HashMap<String, String>,
+    /// Publicações e saídas da voz, por token.
+    pub publishes: Vec<String>,
+    pub leaves: Vec<String>,
+    /// Simula um `voice_replaced` que se perdeu.
+    pub lose_replaced: bool,
     pub overlaps: u32,
 }
 
@@ -78,7 +85,27 @@ impl State {
         }
     }
 
-    fn register(&mut self, user: &str, session: &str, track: &str, muted: bool) {
+    fn owns_voice(&self, login: &str) -> bool {
+        self.owners.get(user_of(login)).is_none_or(|o| o == login)
+    }
+
+    fn send_error(&self, login: &str, code: &str) {
+        let error = ServerWsMessage::Error {
+            code: code.into(),
+            message: String::new(),
+        };
+        let text = serde_json::to_string(&error).unwrap();
+        for (_, tx) in self.sockets.values().filter(|(l, _)| l == login) {
+            let _ = tx.send(text.clone());
+        }
+    }
+
+    fn register(&mut self, login: &str, session: &str, track: &str, muted: bool) {
+        let user = user_of(login);
+        let previous = self.owners.insert(user.to_owned(), login.to_owned());
+        if let Some(previous) = previous.filter(|p| p != login && !self.lose_replaced) {
+            self.send_error(&previous, "voice_replaced");
+        }
         let new = (session.to_owned(), track.to_owned(), muted);
         if let Some((old, track_name, _)) = self.voices.insert(user.to_owned(), new)
             && old != session
@@ -103,6 +130,11 @@ impl State {
             participants: self.participants(),
         });
     }
+}
+
+/// O token é o nome do usuário; `ana+2` é outro login da mesma conta.
+fn user_of(login: &str) -> &str {
+    login.split('+').next().unwrap()
 }
 
 #[derive(Clone)]
@@ -191,7 +223,7 @@ impl Mock {
                 (302, json!({ "location": to }))
             }
             "/desktop/token" => (200, json!({"token": "ana", "user": profile("ana")})),
-            "/api/me" => (200, profile(user)),
+            "/api/me" => (200, profile(user_of(user))),
             "/health" => (
                 200,
                 json!({"ok": true, "protocol_version": PROTOCOL_VERSION}),
@@ -209,6 +241,7 @@ impl Mock {
                         commands,
                     },
                 );
+                state.publishes.push(user.clone());
                 state.register(&user, &id, &req.track_name, req.muted);
                 let answer = json!({"type": "answer", "sdp": answer});
                 (
@@ -312,15 +345,17 @@ impl Mock {
                     let welcome = ServerWsMessage::Welcome {
                         protocol_version: PROTOCOL_VERSION,
                         min_protocol_version: PROTOCOL_VERSION,
-                        self_user_id: user.clone(),
-                        self_display_name: user.clone(),
+                        self_user_id: user_of(&user).to_owned(),
+                        self_display_name: user_of(&user).to_owned(),
                         participants: state.participants(),
                     };
                     let text = serde_json::to_string(&welcome).unwrap();
                     let _ = state.sockets[&id].1.send(text);
                 }
                 Ok(ClientWsMessage::VoiceState { muted, .. }) => {
-                    if let Some(voice) = state.voices.get_mut(&user) {
+                    if state.owns_voice(&user)
+                        && let Some(voice) = state.voices.get_mut(user_of(&user))
+                    {
                         voice.2 = muted;
                     }
                 }
@@ -329,11 +364,22 @@ impl Mock {
                     track_name,
                     muted,
                     ..
-                }) => state.register(&user, &sfu_session_id, &track_name, muted),
+                }) => {
+                    if state.owns_voice(&user) {
+                        state.register(&user, &sfu_session_id, &track_name, muted);
+                    } else {
+                        state.send_error(&user, "session_not_owned");
+                    }
+                }
                 Ok(ClientWsMessage::VoiceLeave) => {
-                    if let Some((session_id, track_name, _)) = state.voices.remove(&user) {
+                    state.leaves.push(user.clone());
+                    if state.owns_voice(&user)
+                        && let Some((session_id, track_name, _)) =
+                            state.voices.remove(user_of(&user))
+                    {
+                        state.owners.remove(user_of(&user));
                         state.broadcast(&ServerWsMessage::TrackRemoved {
-                            user_id: user.clone(),
+                            user_id: user_of(&user).to_owned(),
                             session_id,
                             track_name,
                         });
