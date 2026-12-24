@@ -423,7 +423,7 @@ impl Screens {
         ghost.wait = (2 * ghost.wait).min(MAX_GHOST_WAIT);
         tracing::info!("encerrando no servidor um compartilhamento que já acabou");
         let session_id = ghost.session_id.clone();
-        tokio::spawn(async move { client.screen_stop(session_id).await });
+        tokio::spawn(async move { client.screen_stop(&session_id).await });
     }
 
     pub fn on_report(&mut self, report: Report) -> Option<Outcome> {

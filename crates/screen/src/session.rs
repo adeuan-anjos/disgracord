@@ -5,12 +5,12 @@
 
 use std::io::{BufRead, Write};
 use std::pin::pin;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use disgracord_net::screen::{
-    self as net, BitrateConfig, PublisherEvent, ScreenPublisher, ScreenStats, ScreenViewer,
-    ViewerEvent,
+    self as net, BitrateConfig, BitrateController, PublisherEvent, ScreenPublisher, ScreenStats,
+    ScreenViewer, ViewerEvent,
 };
 use disgracord_net::sfu_client::{Secret, SfuClient};
 use disgracord_protocol::helper::{EndReason, HelperCommand, HelperEvent, ShareSetup, WatchSetup};
@@ -25,6 +25,11 @@ use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 const STATS_INTERVAL: Duration = Duration::from_secs(1);
 /// Um driver travado não pode impedir o processo de sair.
 const ENGINE_STOP_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Vídeo contínuo que desfaz o aviso de conexão fraca.
+const RECOVERED_AFTER: Duration = Duration::from_secs(5);
+/// Um silêncio maior que isto interrompe a sequência.
+const MAX_FRAME_GAP: Duration = Duration::from_millis(500);
 
 type Commands = mpsc::UnboundedReceiver<HelperCommand>;
 
@@ -120,8 +125,10 @@ fn gave_up(last: &str) -> EndReason {
 }
 
 /// Erro da rede em palavras para a pessoa.
-fn describe(error: &str) -> &'static str {
-    if error.contains("not_in_voice") {
+fn describe(error: &str) -> &str {
+    if error.contains("servidor de vídeo") {
+        error // UDP bloqueado ou H.264 recusado: já vem explicado
+    } else if error.contains("not_in_voice") {
         "o servidor não encontrou você na chamada; saia da voz e entre de novo"
     } else if error.contains("servidor recusou") {
         "o servidor recusou a conexão de vídeo"
@@ -152,7 +159,8 @@ async fn share_until_stopped(setup: ShareSetup, mut commands: Commands) -> EndRe
     };
     let bitrate = BitrateConfig::default();
     let mut config = ShareConfig::new(source);
-    config.bitrate = bitrate.target;
+    // A rede começa abaixo do alvo e confirma este valor ao conectar.
+    config.bitrate = BitrateController::new(bitrate).current();
     // Antes da rede: sem captura e encoder não há o que anunciar à sala.
     let starting = spawn_blocking(move || ScreenShare::start(config));
     let (share, frames) = tokio::select! {
@@ -214,6 +222,42 @@ async fn share_until_stopped(setup: ShareSetup, mut commands: Commands) -> EndRe
     })
 }
 
+/// O aviso de que a conexão não comporta o vídeo. A rede só conta quando começa.
+#[derive(Default)]
+struct Struggle {
+    active: bool,
+    /// Início e último quadro da sequência sem perdas em andamento.
+    steady: Option<(Instant, Instant)>,
+}
+
+impl Struggle {
+    fn begin(&mut self) {
+        self.steady = None;
+        if !std::mem::replace(&mut self.active, true) {
+            emit(&HelperEvent::Overloaded { active: true });
+        }
+    }
+
+    fn frame(&mut self, now: Instant, contiguous: bool) {
+        let since = self
+            .steady
+            .filter(|(_, last)| contiguous && now.duration_since(*last) <= MAX_FRAME_GAP)
+            .map_or(now, |(since, _)| since);
+        self.steady = Some((since, now));
+    }
+
+    /// Chamado periodicamente. `showing`: a janela está recebendo imagens novas.
+    fn check(&mut self, now: Instant, showing: bool) {
+        let recovered = self.steady.is_some_and(|(since, last)| {
+            now.duration_since(last) <= MAX_FRAME_GAP && last - since >= RECOVERED_AFTER
+        });
+        if self.active && showing && recovered {
+            self.active = false;
+            emit(&HelperEvent::Overloaded { active: false });
+        }
+    }
+}
+
 async fn watch_until_stopped(setup: WatchSetup, mut commands: Commands) -> EndReason {
     let WatchSetup {
         server_url,
@@ -247,10 +291,13 @@ async fn watch_until_stopped(setup: WatchSetup, mut commands: Commands) -> EndRe
     let mut stats = interval(STATS_INTERVAL);
     stats.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut last_error = String::new();
+    let mut struggle = Struggle::default();
     let reason = loop {
         tokio::select! {
             command = commands.recv() => match command {
                 Some(HelperCommand::Refresh) => {
+                    // Também apaga o aviso no daemon.
+                    struggle = Struggle::default();
                     emit(&HelperEvent::Reconnecting { reason: None });
                     // Primeiro a antiga: a nova poderia ser trocada por ela no servidor.
                     let mut stopping = pin!(network.stop());
@@ -274,16 +321,24 @@ async fn watch_until_stopped(setup: WatchSetup, mut commands: Commands) -> EndRe
             },
             event = network.next_event() => match event {
                 Some(ViewerEvent::Connected) => emit(&HelperEvent::Connected),
+                Some(ViewerEvent::Struggling) => struggle.begin(),
                 Some(ViewerEvent::Frame(frame)) => {
+                    struggle.frame(Instant::now(), frame.contiguous);
                     viewer.push(frame.data, frame.keyframe, frame.contiguous);
                 }
                 Some(ViewerEvent::Disconnected(error)) => {
                     last_error = error;
+                    struggle = Struggle::default();
                     emit(&HelperEvent::Reconnecting { reason: None });
                 }
                 None => break gave_up(&last_error),
             },
-            _ = stats.tick() => emit_stats(network.stats()),
+            _ = stats.tick() => {
+                emit_stats(network.stats());
+                if struggle.active {
+                    struggle.check(Instant::now(), viewer.stats().fps > 0.0);
+                }
+            }
         }
     };
     close(viewer, network.stop()).await;
@@ -294,4 +349,28 @@ async fn watch_until_stopped(setup: WatchSetup, mut commands: Commands) -> EndRe
 async fn close(viewer: Viewer, network: impl Future<Output = ()>) {
     let closing = timeout(ENGINE_STOP_TIMEOUT, spawn_blocking(move || drop(viewer)));
     let _ = tokio::join!(closing, network);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_weak_connection_warning_clears_only_after_steady_video() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut struggle = Struggle::default();
+        struggle.begin();
+        // Uma perda aos 4 s recomeça a contagem.
+        for ms in (0..9_000).step_by(100) {
+            struggle.frame(at(ms), ms != 4_000);
+            struggle.check(at(ms), true);
+            assert!(struggle.active, "{ms}");
+        }
+        struggle.frame(at(9_000), true);
+        struggle.check(at(9_000), false);
+        assert!(struggle.active, "sem imagem na janela");
+        struggle.check(at(9_000), true);
+        assert!(!struggle.active);
+    }
 }

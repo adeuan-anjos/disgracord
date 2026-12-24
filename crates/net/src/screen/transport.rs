@@ -15,7 +15,7 @@ use tokio::time::sleep_until;
 use super::{H264Profile, ScreenError};
 use crate::discover_local_ip;
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// ICE pode voltar sozinho de uma oscilação curta.
 const DISCONNECT_GRACE: Duration = Duration::from_secs(5);
 /// O padrão do Windows (64 KiB) transborda com a rajada de um quadro-chave.
@@ -36,7 +36,6 @@ pub enum Wake {
 pub struct Transport {
     pub rtc: Rtc,
     pub mid: Mid,
-    pub session_id: String,
     /// Eventos do `str0m` ainda não tratados pelo dono da sessão.
     pub events: Vec<Event>,
     socket: UdpSocket,
@@ -96,12 +95,11 @@ pub fn negotiated_h264(rtc: &Rtc, mid: Mid) -> Vec<PayloadParams> {
 }
 
 impl Transport {
-    pub fn new(rtc: Rtc, socket: UdpSocket, mid: Mid, session_id: String) -> io::Result<Self> {
+    pub fn new(rtc: Rtc, socket: UdpSocket, mid: Mid) -> io::Result<Self> {
         let now = Instant::now();
         Ok(Self {
             rtc,
             mid,
-            session_id,
             events: Vec::new(),
             local_addr: socket.local_addr()?,
             socket,
@@ -112,6 +110,11 @@ impl Transport {
             connect_deadline: now + CONNECT_TIMEOUT,
             ice_down_since: None,
         })
+    }
+
+    /// ICE e DTLS chegaram a completar.
+    pub fn was_connected(&self) -> bool {
+        self.connected
     }
 
     /// Espera um datagrama ou o próximo prazo. Cancel-safe.
