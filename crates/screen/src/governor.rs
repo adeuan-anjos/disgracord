@@ -23,6 +23,8 @@ pub(crate) struct Governor {
     bytes: usize,
     /// A primeira janela traz o quadro-chave inicial e não vale como medida.
     warm: bool,
+    /// Janelas seguidas com excesso.
+    streak: u32,
 }
 
 impl Governor {
@@ -32,11 +34,29 @@ impl Governor {
             start: now,
             bytes: 0,
             warm: false,
+            streak: 0,
         }
     }
 
     pub fn add(&mut self, bytes: usize) {
         self.bytes += bytes;
+    }
+
+    /// O alvo mudou: recomeça a medida, que misturaria as duas taxas, e leva o piso junto.
+    /// Devolve o novo QP mínimo quando ele muda.
+    pub fn retarget(&mut self, now: Instant, from: u32, to: u32) -> Option<u32> {
+        self.start = now;
+        self.bytes = 0;
+        let before = self.floor;
+        if before > 0 {
+            let shift = (6.0 * (f64::from(to) / f64::from(from)).log2()).round() as i32;
+            self.floor = if shift >= 0 {
+                lower(before, shift as u32)
+            } else {
+                (before + shift.unsigned_abs()).min(MAX_FLOOR)
+            };
+        }
+        (self.floor != before).then_some(self.floor)
     }
 
     /// Fecha a janela, se já passou, e devolve o novo QP mínimo (0 = livre) quando ele muda.
@@ -59,13 +79,27 @@ impl Governor {
         };
         if ratio > limit {
             // Cada 6 pontos de QP dividem a taxa por dois, aproximadamente.
-            let step = (6.0 * ratio.log2()).ceil() as u32;
+            // Se persiste, o piso ainda está abaixo do QP em uso: sobe cada vez mais rápido.
+            self.streak += 1;
+            let step = (6.0 * ratio.log2()).ceil() as u32 * self.streak;
             self.floor = (before.max(FIRST_FLOOR) + step).min(MAX_FLOOR);
-        } else if ratio < SLACK && before > 0 {
-            self.floor = if before > FIRST_FLOOR { before - 1 } else { 0 };
+            return (self.floor != before).then_some(self.floor);
+        }
+        self.streak = 0;
+        if ratio < SLACK && before > 0 {
+            // Um ponto por vez perto do alvo; de uma vez quando a cena parou, para a
+            // imagem parada não ficar borrada por um piso que já não serve.
+            let step = (-3.0 * ratio.max(0.01).log2()).floor().max(1.0) as u32;
+            self.floor = lower(before, step);
         }
         (self.floor != before).then_some(self.floor)
     }
+}
+
+/// Desce o piso; abaixo de `FIRST_FLOOR` ele deixa de existir.
+fn lower(floor: u32, step: u32) -> u32 {
+    let floor = floor.saturating_sub(step);
+    if floor < FIRST_FLOOR { 0 } else { floor }
 }
 
 #[cfg(test)]
@@ -97,5 +131,28 @@ mod tests {
         let runaway = |floor: u32| 2.0 * 2f64.powf(-(floor.max(30) as f64 - 30.0) / 6.0);
         let (floor, ratio) = run(8, runaway);
         assert!((0.85..1.1).contains(&ratio), "piso {floor}, taxa {ratio}");
+    }
+
+    #[test]
+    fn target_changes_do_not_leak_into_the_next_measure() {
+        let start = Instant::now();
+        let at = |windows: u32| start + WINDOW * windows;
+        let mut governor = Governor::new(start);
+        governor.update(at(1), BITRATE);
+        // Meia janela à taxa antiga não pode parecer excesso na nova.
+        governor.add(BITRATE as usize / 8 / 4);
+        assert_eq!(
+            governor.retarget(at(1) + WINDOW / 2, BITRATE, BITRATE / 2),
+            None
+        );
+        governor.add(BITRATE as usize / 8 / 4);
+        assert_eq!(governor.update(at(2) + WINDOW / 2, BITRATE / 2), None);
+
+        // Com piso ativo, metade da taxa pede ~6 pontos a mais, e a volta os devolve.
+        governor.floor = 36;
+        assert_eq!(governor.retarget(at(3), BITRATE, BITRATE / 2), Some(42));
+        assert_eq!(governor.retarget(at(3), BITRATE / 2, BITRATE), Some(36));
+        // Tela parada: o piso some na primeira janela.
+        assert_eq!(governor.update(at(4), BITRATE), Some(0));
     }
 }

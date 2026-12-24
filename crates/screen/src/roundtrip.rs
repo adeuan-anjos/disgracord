@@ -83,7 +83,7 @@ fn check(adapter: &gpu::Adapter) -> Result<()> {
         );
     }
     let size = (SIDE as u32, SIDE as u32);
-    let mut converter = Converter::new(&gpu, size, None)?;
+    let mut converter = Converter::new(&gpu, None)?;
 
     const FRAMES: u64 = 40;
     const REQUESTED_KEYFRAME: u64 = 25;
@@ -107,7 +107,7 @@ fn check(adapter: &gpu::Adapter) -> Result<()> {
             if sent == REQUESTED_KEYFRAME {
                 encoder.request_keyframe()?;
             }
-            let (slot, nv12) = converter.current().context("sem textura")?;
+            let (slot, nv12) = converter.current();
             if !encoder.submit(nv12, slot, sent, Instant::now())? {
                 break;
             }

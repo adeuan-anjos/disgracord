@@ -23,7 +23,7 @@ use crate::{HEIGHT, WIDTH};
 /// uma faixa de ruído que muda a cada quadro, o pior caso para o encoder.
 const STRIPS: u32 = 20;
 const HLSL: &str = r"
-cbuffer C : register(b0) { float time; float load; float2 pad; };
+cbuffer C : register(b0) { float time; float load; float scene; float calm; };
 Texture2D<float4> text : register(t0);
 float4 vs(uint id : SV_VertexID) : SV_Position {
     float2 uv = float2((id << 1) & 2, id & 2);
@@ -36,24 +36,63 @@ float hash(float3 p) {
 }
 float4 ps(float4 pos : SV_Position) : SV_Target {
     int2 p = int2(pos.xy);
+    bool other = frac(scene / 2) > 0.25;
+    if (other) p = int2(1919 - p.x, p.y);
     float3 c;
     if (p.x < 960) {
         c = text.Load(int3(p.x, (p.y + int(time * 240)) % 1080, 0)).rgb;
-    } else if (p.y > 810) {
+    } else if (p.y > 810 && calm == 0) {
         c = hash(float3(p / 2, floor(time * 60)));
     } else {
         float stripe = step(0.5, frac((pos.x + pos.y * 0.5) / 120 - time * 2));
         c = lerp(float3(pos.x / 1920, pos.y / 1080, 0.5 + 0.5 * sin(time)), 0.15, stripe * 0.7);
     }
+    if (other) c = 1 - c;
     float waste = 0;
     [loop] for (int i = 0; i < int(load); i++) waste = sin(waste + i * 0.001 + pos.x);
     return float4(c + waste * 1e-6, 1);
 }
 ";
 
+#[derive(Debug, Clone, Default, clap::Args)]
+pub struct SyntheticOptions {
+    /// Fonte de teste: iterações por pixel para ocupar a GPU.
+    #[arg(long, default_value_t = 0)]
+    pub load: u32,
+    /// Fonte de teste: quadros por segundo do conteúdo, como um jogo lento (0 = máximo).
+    #[arg(long, default_value_t = 0)]
+    pub source_fps: u32,
+    /// Fonte de teste: segundos entre trocas de cena (0 = nenhuma).
+    #[arg(long, default_value_t = 0)]
+    pub cut_every: u32,
+    /// Fonte de teste: sem a faixa de ruído, que sozinha gasta uns 5 Mbps.
+    #[arg(long)]
+    pub calm: bool,
+    /// Fonte de teste: imagem parada.
+    #[arg(long)]
+    pub still: bool,
+}
+
+impl SyntheticOptions {
+    pub(crate) fn to_args(&self) -> Vec<String> {
+        let mut args = Vec::new();
+        for (name, value) in [
+            ("--load", self.load),
+            ("--source-fps", self.source_fps),
+            ("--cut-every", self.cut_every),
+        ] {
+            args.extend([name.to_owned(), value.to_string()]);
+        }
+        for (name, on) in [("--calm", self.calm), ("--still", self.still)] {
+            args.extend(on.then(|| name.to_owned()));
+        }
+        args
+    }
+}
+
 /// Abre a janela e anima até a entrada padrão fechar. Escreve o identificador da fonte na
-/// primeira linha da saída. ps limita a taxa do conteúdo (0 = a do monitor).
-pub fn run(adapter: Option<u32>, load: u32, fps: u32) -> Result<()> {
+/// primeira linha da saída.
+pub fn run(adapter: Option<u32>, options: &SyntheticOptions) -> Result<()> {
     // Morre junto com o processo que a abriu.
     std::thread::spawn(|| {
         let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
@@ -125,10 +164,20 @@ pub fn run(adapter: Option<u32>, load: u32, fps: u32) -> Result<()> {
                 DispatchMessageW(&msg);
             }
             let mut time = start.elapsed().as_secs_f32();
-            if fps > 0 {
-                time = (time * fps as f32).floor() / fps as f32;
+            let fps = options.source_fps as f32;
+            if fps > 0.0 {
+                time = (time * fps).floor() / fps;
             }
-            let data = [time, load as f32, 0.0, 0.0];
+            let scene = match options.cut_every {
+                0 => 0.0,
+                every => (time / every as f32).floor(),
+            };
+            let data = [
+                time,
+                options.load as f32,
+                scene,
+                f32::from(u8::from(options.calm)),
+            ];
             c.UpdateSubresource(&params, 0, None, data.as_ptr().cast(), 0, 0);
             c.OMSetRenderTargets(Some(std::slice::from_ref(&target)), None);
 
@@ -152,8 +201,15 @@ pub fn run(adapter: Option<u32>, load: u32, fps: u32) -> Result<()> {
             }
             // Com carga não há vsync: a GPU fica ocupada o tempo todo, como num jogo sem limite.
             swapchain
-                .Present(u32::from(load == 0), DXGI_PRESENT(0))
+                .Present(u32::from(options.load == 0), DXGI_PRESENT(0))
                 .ok()?;
+            if options.still {
+                // Nada mais é desenhado: só mensagens (mover, redimensionar, minimizar).
+                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                    DispatchMessageW(&msg);
+                }
+                return Ok(());
+            }
         }
     }
 }

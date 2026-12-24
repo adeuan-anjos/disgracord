@@ -14,7 +14,7 @@ use crate::platform::{MediaRuntime, process_cpu_time};
 use crate::share::{ScreenShare, ShareConfig, ShareEnd};
 use crate::sources::SourceId;
 use crate::stats::{one_percent_low_fps, percentile};
-use crate::{VideoFrame, Viewer, ViewerConfig, ViewerNotice, ViewerStats};
+use crate::{SyntheticOptions, VideoFrame, Viewer, ViewerConfig, ViewerNotice, ViewerStats};
 
 /// O começo fica fora da conta: primeiro quadro-chave e aquecimento da GPU.
 const WARM_UP: Duration = Duration::from_secs(2);
@@ -26,10 +26,9 @@ pub struct Synthetic {
 }
 
 impl Synthetic {
-    pub fn spawn(adapter: Option<u32>, load: u32, fps: u32) -> Result<Self> {
+    pub fn spawn(adapter: Option<u32>, options: &SyntheticOptions) -> Result<Self> {
         let mut command = Command::new(std::env::current_exe()?);
-        command.args(["synthetic", "--load", &load.to_string()]);
-        command.args(["--source-fps", &fps.to_string()]);
+        command.arg("synthetic").args(options.to_args());
         if let Some(adapter) = adapter {
             command.args(["--adapter", &adapter.to_string()]);
         }
@@ -63,8 +62,8 @@ pub struct BenchConfig {
     pub seconds: u32,
     /// Pede um quadro-chave a cada tantos segundos (0 = nunca).
     pub keyframe_every: u32,
-    /// Muda para esta taxa na metade do tempo.
-    pub bitrate_step: Option<u32>,
+    /// Taxas seguintes: o tempo é dividido por igual entre a inicial e estas.
+    pub bitrate_steps: Vec<u32>,
     /// Com show, perde um quadro a cada tantos, como uma rede ruim (0 = nunca).
     pub lose_every: u32,
     /// Mostra na janela de exibição em vez de só decodificar.
@@ -141,9 +140,8 @@ pub fn run(config: &BenchConfig) -> Result<BenchReport> {
 
     let begin = Instant::now() + WARM_UP;
     let end = begin + Duration::from_secs(config.seconds.into());
-    let mut step = config
-        .bitrate_step
-        .map(|bitrate| (begin + (end - begin) / 2, bitrate));
+    let span = (end - begin) / (config.bitrate_steps.len() as u32 + 1);
+    let mut steps = (1u32..).zip(&config.bitrate_steps).peekable();
     let mut next_keyframe = begin;
     let mut measured = None;
     let (mut arrivals, mut totals, mut decode_ms) = (vec![], vec![], vec![]);
@@ -167,11 +165,8 @@ pub fn run(config: &BenchConfig) -> Result<BenchReport> {
                 next_keyframe = now + Duration::from_secs(config.keyframe_every.into());
             }
         }
-        if let Some((at, bitrate)) = step
-            && now >= at
-        {
+        if let Some((_, &bitrate)) = steps.next_if(|&(n, _)| now >= begin + span * n) {
             share.set_bitrate(bitrate);
-            step = None;
         }
         if let Sink::Window { notices, .. } = &sink {
             match notices.try_recv() {

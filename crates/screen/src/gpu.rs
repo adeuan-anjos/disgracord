@@ -22,6 +22,7 @@ use windows::core::Interface;
 use crate::letterbox::{self, Rect};
 
 pub(crate) const VENDOR_AMD: u32 = 0x1002;
+pub(crate) const VENDOR_NVIDIA: u32 = 0x10de;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Adapter {
@@ -188,6 +189,20 @@ impl Gpu {
                 .CreateTexture2D(&desc, None, Some(&mut texture))?
         };
         texture.context("textura nula")
+    }
+
+    /// Pinta a textura (com `BIND_RENDER_TARGET`) de preto.
+    pub fn clear(&self, texture: &ID3D11Texture2D) -> Result<()> {
+        let mut target = None;
+        // SAFETY: textura deste dispositivo e saída válida durante a chamada.
+        unsafe {
+            self.device
+                .CreateRenderTargetView(texture, None, Some(&mut target))?;
+            let target: ID3D11RenderTargetView = target.context("alvo nulo")?;
+            self.context
+                .ClearRenderTargetView(&target, &[0.0, 0.0, 0.0, 1.0]);
+        }
+        Ok(())
     }
 }
 

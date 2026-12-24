@@ -6,7 +6,7 @@ mod session;
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 use disgracord_screen::bench::{self, BenchConfig, Synthetic};
-use disgracord_screen::{DEFAULT_BITRATE, ShareConfig, SourceId};
+use disgracord_screen::{DEFAULT_BITRATE, ShareConfig, SourceId, SyntheticOptions};
 use serde_json::json;
 use tracing::Level;
 use tracing_subscriber::EnvFilter;
@@ -39,10 +39,8 @@ enum Command {
     Synthetic {
         #[arg(long)]
         adapter: Option<u32>,
-        #[arg(long, default_value_t = 0)]
-        load: u32,
-        #[arg(long, default_value_t = 0)]
-        source_fps: u32,
+        #[command(flatten)]
+        options: SyntheticOptions,
     },
 }
 
@@ -54,12 +52,8 @@ struct TestArgs {
     /// Usa uma janela animada própria como fonte.
     #[arg(long, conflicts_with = "source")]
     synthetic: bool,
-    /// Com `--synthetic`: iterações por pixel para ocupar a GPU.
-    #[arg(long, default_value_t = 0)]
-    load: u32,
-    /// Com `--synthetic`: quadros por segundo do conteúdo, como um jogo lento (0 = máximo).
-    #[arg(long, default_value_t = 0)]
-    source_fps: u32,
+    #[command(flatten)]
+    options: SyntheticOptions,
     /// Índice da placa de vídeo; sem isto, a do monitor da fonte.
     #[arg(long)]
     adapter: Option<u32>,
@@ -67,9 +61,9 @@ struct TestArgs {
     seconds: u32,
     #[arg(long, default_value_t = DEFAULT_BITRATE)]
     bitrate: u32,
-    /// Muda para esta taxa na metade do teste.
-    #[arg(long)]
-    bitrate_step: Option<u32>,
+    /// Taxas seguintes, separadas por vírgula, em partes iguais do teste.
+    #[arg(long, value_delimiter = ',')]
+    bitrate_steps: Vec<u32>,
     /// Segundos entre pedidos de quadro-chave (0 = nenhum).
     #[arg(long, default_value_t = 5)]
     keyframe_every: u32,
@@ -99,11 +93,9 @@ fn main() -> Result<()> {
         }
         Command::Bench(args) => test(&args, false),
         Command::Loopback(args) => test(&args, true),
-        Command::Synthetic {
-            adapter,
-            load,
-            source_fps,
-        } => disgracord_screen::run_synthetic(adapter, load, source_fps),
+        Command::Synthetic { adapter, options } => {
+            disgracord_screen::run_synthetic(adapter, &options)
+        }
     }
 }
 
@@ -151,7 +143,7 @@ fn test(args: &TestArgs, show: bool) -> Result<()> {
     disgracord_screen::disable_power_throttling();
     let synthetic = args
         .synthetic
-        .then(|| Synthetic::spawn(args.adapter, args.load, args.source_fps))
+        .then(|| Synthetic::spawn(args.adapter, &args.options))
         .transpose()?;
     let source = synthetic
         .as_ref()
@@ -166,7 +158,7 @@ fn test(args: &TestArgs, show: bool) -> Result<()> {
         share,
         seconds: args.seconds,
         keyframe_every: args.keyframe_every,
-        bitrate_step: args.bitrate_step,
+        bitrate_steps: args.bitrate_steps.clone(),
         lose_every: args.lose_every,
         show,
     })?;
