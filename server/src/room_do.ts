@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { randomBase64Url, timingSafeEqualStrings } from "./crypto.ts";
-import { initialDisplayName, isAdminEmail } from "./profile.ts";
+import { initialDisplayName, isAdminEmail, isAllowedEmail, type AccessLists } from "./profile.ts";
 import { closeSessions, type ClosedSession } from "./sfu.ts";
 
 export const PROTOCOL_VERSION = 2;
@@ -28,7 +28,7 @@ const MAX_MESSAGE_CHARS = 4_000;
 /** Limite de um frame WebSocket recebido, em unidades UTF-16. */
 const MAX_WS_MESSAGE_LENGTH = 64 * 1024;
 
-export interface Env {
+export interface Env extends AccessLists {
   ROOM_DO: DurableObjectNamespace<RoomDurableObject>;
   MEDIA_BUCKET: R2Bucket;
   /** Contas e sessões do Better Auth. */
@@ -37,8 +37,6 @@ export interface Env {
   BETTER_AUTH_SECRET?: string;
   GOOGLE_CLIENT_ID?: string;
   GOOGLE_CLIENT_SECRET?: string;
-  /** E-mails com papel de admin, separados por vírgula. */
-  ADMIN_EMAILS?: string;
   SFU_APP_ID?: string;
   SFU_APP_SECRET?: string;
   /** Opcional: intervalo entre backups, em milissegundos. */
@@ -337,6 +335,30 @@ export class RoomDurableObject extends DurableObject<Env> {
         for (const ws of this.ctx.getWebSockets()) ws.close(4000, "protocol_outdated");
         await this.syncAlarm();
       }
+
+      // Mudar `ALLOWED_EMAILS` recria o DO, mas os WebSockets em hibernação e a mídia no SFU
+      // continuam. Fecha os de quem saiu da lista; voz e telas ficam para o alarm.
+      this.closeSockets(
+        (att) => !this.activeMember(att.userId),
+        4003,
+        "revoked",
+        "Acesso revogado.",
+      );
+      const inMedia = this.ctx.storage.sql
+        .exec<{ user_id: string }>(
+          "SELECT user_id FROM voice_sessions UNION SELECT user_id FROM screen_views",
+        )
+        .toArray()
+        .filter((row) => !this.activeMember(row.user_id));
+      for (const { user_id } of inMedia) {
+        for (const table of ["voice_sessions", "screen_views"]) {
+          this.ctx.storage.sql.exec(
+            `UPDATE ${table} SET disconnected_at = 0 WHERE user_id = ?`,
+            user_id,
+          );
+        }
+      }
+      if (inMedia.length > 0) await this.syncAlarm();
     });
   }
 
@@ -344,7 +366,14 @@ export class RoomDurableObject extends DurableObject<Env> {
    * Fim do login no navegador: cria ou atualiza o membro e guarda o código de uso único.
    * Quem foi revogado continua revogado e não recebe código.
    */
-  async beginSession(identity: LoginIdentity, code: LoginCode): Promise<{ revoked: boolean }> {
+  async beginSession(
+    identity: LoginIdentity,
+    code: LoginCode,
+  ): Promise<{ error: "not_allowed" | "revoked" | null }> {
+    // A lista pode ter mudado desde o callback do Google.
+    if (!isAllowedEmail(this.env, identity.email, identity.emailVerified)) {
+      return { error: "not_allowed" };
+    }
     const sql = this.ctx.storage.sql;
     const now = Date.now();
     sql.exec(
@@ -360,7 +389,7 @@ export class RoomDurableObject extends DurableObject<Env> {
       now,
     );
     sql.exec("DELETE FROM login_codes WHERE expires_at <= ?", now);
-    if (!this.activeMember(identity.userId)) return { revoked: true };
+    if (!this.activeMember(identity.userId)) return { error: "revoked" };
 
     sql.exec(
       "INSERT INTO login_codes (code_hash, user_id, challenge, expires_at) VALUES (?, ?, ?, ?)",
@@ -370,7 +399,7 @@ export class RoomDurableObject extends DurableObject<Env> {
       code.expiresAt,
     );
     this.broadcastPresence();
-    return { revoked: false };
+    return { error: null };
   }
 
   /** Consome o código. Um `verifier` errado também o gasta: não há segunda tentativa. */
@@ -414,10 +443,18 @@ export class RoomDurableObject extends DurableObject<Env> {
     );
   }
 
-  /** Retorna o membro se ele existe e não foi revogado. */
+  /** Não foi revogado e continua na lista de e-mails permitidos. */
+  private hasAccess(member: MemberRow): boolean {
+    return (
+      member.revoked_at === null &&
+      isAllowedEmail(this.env, member.email, member.email_verified === 1)
+    );
+  }
+
+  /** Retorna o membro se ele existe e tem acesso. */
   private activeMember(userId: string): MemberRow | null {
     const member = this.member(userId);
-    return member?.revoked_at === null ? member : null;
+    return member && this.hasAccess(member) ? member : null;
   }
 
   /** Como `activeMember`, e o login também não pode ter sido encerrado. */
@@ -445,14 +482,15 @@ export class RoomDurableObject extends DurableObject<Env> {
     return member && this.toSelfProfile(member);
   }
 
-  /** Recebe valores já validados; campos ausentes não mudam. `null` se foi revogado. */
+  /** Recebe valores já validados; campos ausentes não mudam. `null` se perdeu o acesso. */
   async updateProfile(
     userId: string,
     changes: { displayName?: string; bio?: string },
   ): Promise<SelfProfile | null> {
+    if (!this.activeMember(userId)) return null;
     this.ctx.storage.sql.exec(
       `UPDATE members SET display_name = COALESCE(?, display_name), bio = COALESCE(?, bio)
-       WHERE user_id = ? AND revoked_at IS NULL`,
+       WHERE user_id = ?`,
       changes.displayName ?? null,
       changes.bio ?? null,
       userId,
@@ -631,13 +669,12 @@ export class RoomDurableObject extends DurableObject<Env> {
     return { sfuSessionId: session.sfu_session_id, mid: session.mid, mids: [...mids] };
   }
 
-  /** Verifica se a `sfuSessionId` pertence ao usuário e se ele não foi revogado. */
+  /** Verifica se a `sfuSessionId` pertence ao usuário e se ele tem acesso. */
   async ownsSfuSession(userId: string, sfuSessionId: string): Promise<boolean> {
+    if (!this.activeMember(userId)) return false;
     const rows = this.ctx.storage.sql
       .exec<{ user_id: string }>(
-        `SELECT v.user_id FROM voice_sessions v
-         JOIN members m ON m.user_id = v.user_id
-         WHERE v.user_id = ? AND v.sfu_session_id = ? AND m.revoked_at IS NULL`,
+        "SELECT user_id FROM voice_sessions WHERE user_id = ? AND sfu_session_id = ?",
         userId,
         sfuSessionId,
       )
@@ -1450,7 +1487,7 @@ export class RoomDurableObject extends DurableObject<Env> {
     await this.ctx.storage.setAlarm(Math.max(Math.min(...candidates), Date.now()));
   }
 
-  /** Todos os membros não revogados. `gone` é um socket que está fechando e já não conta. */
+  /** Todos os membros com acesso. `gone` é um socket que está fechando e já não conta. */
   private buildParticipants(gone?: WebSocket): ParticipantState[] {
     const connected = new Set<string>();
     for (const ws of this.ctx.getWebSockets()) {
@@ -1460,8 +1497,9 @@ export class RoomDurableObject extends DurableObject<Env> {
 
     const map = new Map<string, ParticipantState>();
     const members = this.ctx.storage.sql
-      .exec<MemberRow>("SELECT * FROM members WHERE revoked_at IS NULL")
-      .toArray();
+      .exec<MemberRow>("SELECT * FROM members")
+      .toArray()
+      .filter((member) => this.hasAccess(member));
     for (const member of members) {
       map.set(member.user_id, {
         ...this.toSelfProfile(member),
@@ -1483,7 +1521,7 @@ export class RoomDurableObject extends DurableObject<Env> {
 
     for (const v of voices) {
       const participant = map.get(v.user_id);
-      if (!participant) continue; // revogado ou de antes do login Google
+      if (!participant) continue; // sem acesso ou de antes do login Google
       participant.online = true;
       participant.in_voice = true;
       participant.muted = v.muted === 1;

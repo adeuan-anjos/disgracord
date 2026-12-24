@@ -10,6 +10,7 @@ export const auth = betterAuth(
   authOptions(
     "http://localhost:8787",
     { secret: crypto.randomUUID(), googleClientId: "schema", googleClientSecret: "schema" },
+    {},
     new DatabaseSync(":memory:"),
   ),
 );

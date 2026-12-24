@@ -125,7 +125,7 @@ export default {
       const login = await handleLogin(request, url, env);
       if (login) return withLoginHeaders(login);
 
-      // Todas as rotas abaixo exigem uma sessão válida de um membro não revogado
+      // Todas as rotas abaixo exigem uma sessão válida de um membro com acesso
       const auth = createAuth(env, url.origin);
       if (!auth) return json({ error: "auth_not_configured" }, 503);
       const session = await bearerSession(auth, request);

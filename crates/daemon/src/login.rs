@@ -47,6 +47,8 @@ pub enum LoginError {
     Cancelled,
     #[error("seu acesso a este servidor foi revogado")]
     Revoked,
+    #[error("este e-mail não tem acesso a este servidor; peça a um administrador para liberá-lo")]
+    NotAllowed,
     #[error("o login não foi concluído; tente de novo")]
     Failed,
 }
@@ -187,6 +189,7 @@ fn parse_callback(head: &str, state: &str) -> Option<Result<Secret, LoginError>>
         (None, Some(code)) if !code.is_empty() => Ok(Secret::new(code)),
         (Some("access_denied"), _) => Err(LoginError::Cancelled),
         (Some("revoked"), _) => Err(LoginError::Revoked),
+        (Some("not_allowed"), _) => Err(LoginError::NotAllowed),
         _ => Err(LoginError::Failed),
     })
 }
@@ -305,6 +308,7 @@ mod tests {
     fn errors_from_the_browser_are_told_apart() {
         for (code, expected) in [
             ("revoked", "revogado"),
+            ("not_allowed", "este e-mail não tem acesso"),
             ("access_denied", "cancelado"),
             ("outro", "não foi concluído"),
         ] {

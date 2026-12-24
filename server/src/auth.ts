@@ -1,5 +1,6 @@
 import { betterAuth, type BetterAuthOptions } from "better-auth";
 import { bearer } from "better-auth/plugins/bearer";
+import { isAllowedEmail, type AccessLists } from "./profile.ts";
 import type { Env } from "./room_do.ts";
 
 /** Sessão do aplicativo: deslizante, renovada no máximo uma vez por dia. */
@@ -18,6 +19,7 @@ interface AuthSecrets {
 export function authOptions(
   origin: string,
   secrets: AuthSecrets,
+  lists: AccessLists,
   database: BetterAuthOptions["database"],
 ) {
   return {
@@ -43,9 +45,14 @@ export function authOptions(
       bearer({ requireSignature: true }),
     ],
     user: {
-      // O e-mail é único no banco. Se o do Google mudou para o de outro usuário, atualizá-lo
-      // daria erro 500; com a recusa, o Better Auth volta ao aplicativo com um erro.
+      // Roda antes de qualquer gravação de usuário, conta ou sessão, com os dados que acabaram
+      // de vir do Google. A recusa volta ao aplicativo como erro.
       validateUserInfo: async ({ user, source }, { context }) => {
+        if (!isAllowedEmail(lists, user.email ?? "", user.emailVerified === true)) {
+          return { error: "not_allowed" };
+        }
+        // O e-mail é único no banco. Se o do Google mudou para o de outro usuário, atualizá-lo
+        // daria erro 500.
         if (source.action !== "sign-in" || !user.email) return;
         const owner = await context.internalAdapter.findUserByEmail(user.email);
         if (owner && owner.user.id !== user.id) return { error: "email_taken" };
@@ -112,6 +119,7 @@ export function createAuth(env: Env, origin: string) {
         googleClientId: env.GOOGLE_CLIENT_ID,
         googleClientSecret: env.GOOGLE_CLIENT_SECRET,
       },
+      env,
       env.AUTH_DB,
     ),
   );

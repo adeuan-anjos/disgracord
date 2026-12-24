@@ -85,8 +85,8 @@ export async function completeLogin(
   const providerError = url.searchParams.get("error");
   if (providerError !== null) {
     // O valor vem da URL: só repassa o que o aplicativo conhece.
-    const error = providerError === "access_denied" ? "access_denied" : "login_failed";
-    return toApp(flow, { error });
+    const known = ["access_denied", "not_allowed"].includes(providerError);
+    return toApp(flow, { error: known ? providerError : "login_failed" });
   }
 
   const headers = new Headers({ cookie: request.headers.get("cookie") ?? "" });
@@ -97,7 +97,7 @@ export async function completeLogin(
   const signedOut = await auth.api.signOut({ headers, returnHeaders: true });
 
   const code = randomBase64Url(32);
-  const { revoked } = await room.beginSession(
+  const { error } = await room.beginSession(
     {
       userId: session.user.id,
       name: session.user.name,
@@ -107,7 +107,7 @@ export async function completeLogin(
     { codeHash: await sha256Hex(code), challenge: flow.challenge, expiresAt: Date.now() + LOGIN_CODE_TTL_MS },
   );
 
-  const redirect = toApp(flow, revoked ? { error: "revoked" } : { code });
+  const redirect = toApp(flow, error ? { error } : { code });
   for (const cookie of signedOut.headers.getSetCookie()) {
     redirect.headers.append("Set-Cookie", cookie);
   }

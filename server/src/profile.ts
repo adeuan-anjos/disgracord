@@ -1,5 +1,3 @@
-import type { Env } from "./room_do.ts";
-
 const MAX_DISPLAY_NAME = 32;
 const MAX_BIO = 190;
 const FALLBACK_NAME = "Usuário";
@@ -39,9 +37,25 @@ export function initialDisplayName(googleName: string): string {
   return VISIBLE_CHAR.test(cut) ? cut : FALLBACK_NAME;
 }
 
+/** Listas de e-mails, separados por vírgula ou quebra de linha. */
+export interface AccessLists {
+  /** Têm papel de admin e sempre podem entrar. */
+  ADMIN_EMAILS?: string;
+  /** Podem entrar como `user`. */
+  ALLOWED_EMAILS?: string;
+}
+
+function inList(list: string | undefined, email: string): boolean {
+  const entries = (list ?? "").split(/[,\n]/).map((entry) => entry.trim().toLowerCase());
+  return email !== "" && entries.includes(email.toLowerCase());
+}
+
 /** `ADMIN_EMAILS` só vale para e-mail verificado pelo Google. */
-export function isAdminEmail(env: Env, email: string, verified: boolean): boolean {
-  if (!verified) return false;
-  const admins = (env.ADMIN_EMAILS ?? "").split(",").map((entry) => entry.trim().toLowerCase());
-  return email !== "" && admins.includes(email.toLowerCase());
+export function isAdminEmail(lists: AccessLists, email: string, verified: boolean): boolean {
+  return verified && inList(lists.ADMIN_EMAILS, email);
+}
+
+/** Quem pode entrar no servidor. Sem `ALLOWED_EMAILS`, só os admins. */
+export function isAllowedEmail(lists: AccessLists, email: string, verified: boolean): boolean {
+  return isAdminEmail(lists, email, verified) || (verified && inList(lists.ALLOWED_EMAILS, email));
 }
