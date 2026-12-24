@@ -6,8 +6,8 @@ use coss_gpui::kit::{
     SharedString, Styled as _, Window, div, px,
 };
 use coss_gpui::{
-    ActiveTheme as _, Avatar, Button, ButtonSize, ButtonVariant, Icon, IconName, Label, Switch,
-    ToastManager, ToastOptions, ToastType, Tooltip,
+    ActiveTheme as _, Avatar, Button, ButtonSize, ButtonVariant, Icon, IconName, Label, Side,
+    Switch, ToastManager, ToastOptions, ToastType, Tooltip,
 };
 
 use crate::app::Root;
@@ -88,7 +88,8 @@ pub fn person_avatar(user_id: &str, name: &str, size: f32, text_size: f32) -> Av
         .text_size(text_size)
 }
 
-/// Botão só com ícone, com o mesmo texto na dica e para leitores de tela.
+/// Botão da barra de título: só o ícone, com o mesmo texto na dica e para
+/// leitores de tela.
 pub fn icon_button(
     id: &'static str,
     label: impl Into<SharedString>,
@@ -100,11 +101,13 @@ pub fn icon_button(
         (id, 0usize),
         Button::new(id)
             .variant(ButtonVariant::Ghost)
-            .size(ButtonSize::IconLg)
+            .size(ButtonSize::IconSm)
+            .radius(6.)
             .accessibility_label(label.clone())
             .child(icon)
             .on_click(handler),
     )
+    .side(Side::Bottom)
     .content(label)
 }
 

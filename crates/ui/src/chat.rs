@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use coss_gpui::chat_composer::ChatComposer;
+use coss_gpui::chat_composer::MAX_ROWS;
 use coss_gpui::hover_group::HoverGroup;
 use coss_gpui::kit::base::input::Paste;
 use coss_gpui::kit::prelude::FluentBuilder as _;
@@ -16,11 +16,13 @@ use coss_gpui::kit::{
 };
 use coss_gpui::media::shell;
 use coss_gpui::{
-    ATTACHMENT_INSET, ActiveTheme as _, Avatar, Button, ButtonSize, ButtonVariant, ChatBubble,
-    ChatDatePill, ChatHistory, ChatImage, ChatMessage as MessageView, ChatMessageActionToolbar,
-    ChatMessageText, ChatReplyReference, ChatRow, ChatSide, ChatUnreadDivider, ComposerPart,
-    IconName, MediaDownload, MediaViewer, MenuItem, ToastType, ViewerContent, ViewerIntent,
-    ViewerItem, ViewerKind, ViewerLabels, ViewerSender,
+    ATTACHMENT_INSET, ActionAlign, ActiveTheme as _, Avatar, Button, ButtonSize, ButtonVariant,
+    ChatBubble, ChatDatePill, ChatHistory, ChatImage, ChatMessage as MessageView,
+    ChatMessageActionToolbar, ChatMessageText, ChatReplyReference, ChatRow, ChatSide,
+    ChatUnreadDivider, Composer, ComposerActionGroup, ComposerActions, ComposerInput,
+    ComposerLayout, ComposerPart, ComposerSubmit, IconName, Kbd, MediaDownload, MediaViewer,
+    MenuItem, Side, SubmitOnEnter, ToastType, Tooltip, ViewerContent, ViewerIntent, ViewerItem,
+    ViewerKind, ViewerLabels, ViewerSender,
 };
 use disgracord_protocol::ChatMessage;
 use disgracord_protocol::ipc::IpcCommand;
@@ -31,6 +33,7 @@ use crate::model::{
     MAX_MESSAGE_CHARS, Media, capitalize, clock, day_label, grouped, local_time, preview, same_day,
 };
 use crate::store::{Change, Msg, Source};
+use crate::suggestion::fill_on_tab;
 use crate::wallpaper::{self, chip, panel, wallpaper};
 use crate::widgets::{caption, column, heading, on_click, row, toast};
 
@@ -595,16 +598,15 @@ impl Root {
                     .border_t_1()
                     .border_color(theme.border)
                     .bg(panel(&theme))
-                    .child(self.composer_bar(&root, window, cx)),
+                    .child(self.composer_bar(&root, cx)),
             )
     }
 
     fn composer_bar(
         &self,
         root: &Entity<Self>,
-        window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> impl IntoElement + use<> {
         let theme = *cx.theme();
         let reply = self.reply_to.as_ref().map(|id| {
             let store = self.store.borrow();
@@ -670,29 +672,75 @@ impl Root {
         } else {
             Some("Enviando…")
         };
-        let has_above = reply.is_some() || attachment.is_some();
         let (pick, submit) = (root.clone(), root.clone());
-        ChatComposer::new("composer")
-            .input_label("Mensagem")
-            .placeholder("Mensagem para o squad…")
-            .submit_label("Enviar")
-            .attach("Anexar imagem", move |_, cx| {
-                pick.update(cx, |root, cx| root.pick_image(cx));
-            })
-            .allow_empty(self.attachment.is_some())
-            .notice(notice.map(Into::into))
-            .when(has_above, |this| {
-                this.above(column(8.).children(reply).children(attachment))
-            })
-            .render(
-                &self.composer,
-                theme.background,
-                window,
-                cx,
-                move |_, window, cx| {
-                    submit.update(cx, |root, cx| root.submit_message(window, cx));
-                },
+        let phrase = self.suggestion.phrase();
+        let attach = Button::new("composer-attach")
+            .variant(ButtonVariant::Ghost)
+            .size(ButtonSize::Icon)
+            .icon(IconName::Paperclip)
+            .accessibility_label("Anexar imagem")
+            .on_click(move |_, _, cx| pick.update(cx, |root, cx| root.pick_image(cx)));
+        let send = Button::new("composer-send")
+            .size(ButtonSize::Icon)
+            .radius(f32::INFINITY)
+            .accessibility_label("Enviar")
+            .icon_sized(IconName::ArrowUp, 18.);
+        let tab_hint = self.composer.read(cx).is_empty().then(|| {
+            div().mr(px(4.)).child(
+                Tooltip::new("composer-tab-tip", Kbd::new("Tab"))
+                    .content("Aperte Tab para preencher"),
             )
+        });
+        // O `ChatComposer` do coss-gpui não tem lugar para o aviso do Tab ao
+        // lado do Enviar: estas são as mesmas peças e medidas dele.
+        let composer = Composer::new(&self.composer)
+            .layout(ComposerLayout::Adaptive)
+            .submit_on_enter(SubmitOnEnter::Desktop)
+            .min_rows(1)
+            .max_rows(MAX_ROWS)
+            .allow_empty(self.attachment.is_some())
+            .on_submit(move |_, window, cx| {
+                submit.update(cx, |root, cx| root.submit_message(window, cx));
+            })
+            .input(
+                ComposerInput::new()
+                    .accessibility_label("Mensagem")
+                    .placeholder(phrase),
+            )
+            .actions(
+                ComposerActions::new()
+                    .group(
+                        ComposerActionGroup::new()
+                            .align(ActionAlign::Start)
+                            .margin(0.)
+                            .child(
+                                Tooltip::new("composer-attach-tip", attach)
+                                    .content("Anexar imagem"),
+                            ),
+                    )
+                    .group(
+                        ComposerActionGroup::new()
+                            .align(ActionAlign::End)
+                            .children(tab_hint)
+                            .child(
+                                Tooltip::new(
+                                    "composer-send-tip",
+                                    ComposerSubmit::new(&self.composer, send)
+                                        .parent_surface(theme.background),
+                                )
+                                .side(Side::Bottom)
+                                .content("Enviar"),
+                            ),
+                    ),
+            );
+        fill_on_tab(column(10.), &self.composer, phrase)
+            .px(px(16.))
+            .pb(px(16.))
+            .when(reply.is_some() || attachment.is_some(), |this| {
+                this.child(column(8.).children(reply).children(attachment))
+            })
+            .child(composer)
+            .children(notice.map(|notice| caption(notice, cx).px(px(4.))))
     }
 }
 

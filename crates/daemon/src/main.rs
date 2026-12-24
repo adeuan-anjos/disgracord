@@ -26,7 +26,7 @@ use windows::Win32::System::Console::{
 
 const USAGE: &str = "\
 Uso: disgracord-daemon [opções]
-  --no-tray          não mostra o ícone na bandeja
+  --no-tray          não mostra o ícone na bandeja nem avisos do Windows
   --print-stats      imprime RAM privada e CPU a cada segundo
   --seconds <N>      encerra sozinho após N segundos
   --profile <nome>   usa pasta de dados e pipe separados (testes)";

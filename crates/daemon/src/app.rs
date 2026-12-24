@@ -34,6 +34,7 @@ use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 
 use crate::ipc::{Frame, IpcInput, IpcServer};
 use crate::media::{self, CachedMedia, InFlight, MediaCache};
+use crate::notify::{Notice, Notifier};
 use crate::storage::{ChatState, Storage, StoredCredentials, sanitize};
 use crate::tray::{Tray, TrayCommand, TrayState};
 use crate::updater::{self, UpdateError};
@@ -69,6 +70,7 @@ pub enum Exit {
 pub struct AppOptions {
     pub storage: Storage,
     pub server: IpcServer,
+    /// Ícone na bandeja e avisos do Windows. Desligado em testes.
     pub tray: bool,
     /// Instala versões novas sem perguntar. Desligado em perfis de teste.
     pub auto_update: bool,
@@ -80,6 +82,8 @@ pub struct AppOptions {
 struct Client {
     pid: u32,
     frames: mpsc::Sender<Frame>,
+    /// A janela está em uso. Falso até a interface dizer o contrário.
+    focused: bool,
 }
 
 /// Conexão da conta atual.
@@ -198,6 +202,7 @@ pub struct App {
     voice_tx: mpsc::UnboundedSender<VoiceEvent>,
     hotkeys: Option<Hotkeys>,
     tray: Option<Tray>,
+    notifier: Option<Notifier>,
     clients: HashMap<u64, Client>,
     network: Option<Network>,
     account: Option<StoredCredentials>,
@@ -242,6 +247,13 @@ impl App {
         let settings = storage.load_settings();
         let (voice_tx, mut voice_rx) = mpsc::unbounded_channel();
         let engine = AudioEngine::start((&settings).into(), voice_tx.clone())?;
+        let notifier = tray
+            .then(|| Notifier::start(storage.root(), command_sender.clone()))
+            .transpose()
+            .unwrap_or_else(|error| {
+                tracing::error!(%error, "sem avisos do Windows");
+                None
+            });
         let tray = tray
             .then(|| Tray::start(command_sender))
             .transpose()
@@ -264,6 +276,7 @@ impl App {
             voice_tx,
             hotkeys: None,
             tray,
+            notifier,
             clients: HashMap::new(),
             network: None,
             account: None,
@@ -358,6 +371,7 @@ impl App {
         self.save_settings();
         self.hotkeys = None;
         self.tray = None;
+        self.notifier = None;
         if let Some(mut network) = self.network.take() {
             network.send(VoiceCommand::Leave);
             if timeout(SHUTDOWN_TIMEOUT, &mut network.task).await.is_err() {
@@ -449,11 +463,24 @@ impl App {
                     let _ = self.meter.sample();
                     self.refresh_devices();
                 }
-                self.clients.insert(client, Client { pid, frames });
+                let connected = Client {
+                    pid,
+                    frames,
+                    focused: false,
+                };
+                self.clients.insert(client, connected);
                 self.engine.handle().set_monitored(true);
             }
             IpcInput::Command { client, command } => {
-                if self.clients.contains_key(&client) {
+                let Some(sender) = self.clients.get_mut(&client) else {
+                    return;
+                };
+                if let IpcCommand::SetWindowFocused(focused) = command {
+                    sender.focused = focused;
+                    if focused {
+                        self.clear_notices();
+                    }
+                } else {
                     self.on_command(command);
                 }
             }
@@ -518,6 +545,15 @@ impl App {
                 self.settings.minimize_behavior = behavior;
                 self.settings_changed();
             }
+            IpcCommand::SetNotificationsEnabled(enabled) => {
+                self.settings.notifications_enabled = enabled;
+                self.settings_changed();
+                if !enabled {
+                    self.clear_notices();
+                }
+            }
+            // Pertence à conexão: tratado em `on_ipc`.
+            IpcCommand::SetWindowFocused(_) => {}
             IpcCommand::LoadOlderMessages { before_seq, limit } => {
                 let limit = limit.clamp(1, MAX_PAGE_SIZE);
                 self.with_client(async move |client| {
@@ -551,6 +587,7 @@ impl App {
                 if last_seq > self.chat.last_read_seq {
                     self.chat.last_read_seq = last_seq;
                     self.save_chat_state();
+                    self.clear_notices();
                 }
             }
             IpcCommand::AdminCreateInvite { ttl_seconds } => self.create_invite(ttl_seconds),
@@ -611,6 +648,31 @@ impl App {
                 deafened: self.voice.deafened,
                 unread: self.unread_count() > 0,
             });
+        }
+    }
+
+    // ----- Avisos do Windows -----
+
+    /// Só para mensagens ao vivo: o que chegou com o daemon desconectado
+    /// aparece como não lido, sem uma leva de avisos ao reconectar.
+    fn notify(&self, message: &ChatMessage) {
+        let (Some(notifier), Some(account)) = (&self.notifier, &self.account) else {
+            return;
+        };
+        let notice = Notice::new(
+            message,
+            &account.user_id,
+            self.settings.notifications_enabled,
+            self.clients.values().any(|c| c.focused),
+        );
+        if let Some(notice) = notice {
+            notifier.show(notice);
+        }
+    }
+
+    fn clear_notices(&self) {
+        if let Some(notifier) = &self.notifier {
+            notifier.clear();
         }
     }
 
@@ -750,6 +812,7 @@ impl App {
         // Rascunho e leitura pertencem à conta.
         self.chat = ChatState::default();
         self.save_chat_state();
+        self.clear_notices();
         self.sync_peers();
         self.refresh_voice_state();
         self.broadcast_snapshot();
@@ -804,7 +867,10 @@ impl App {
             | ServerWsMessage::PresenceSnapshot { participants } => {
                 self.set_participants(participants);
             }
-            ServerWsMessage::ChatMessage { message } => self.receive_message(message),
+            ServerWsMessage::ChatMessage { message } => {
+                self.notify(&message);
+                self.receive_message(message);
+            }
             ServerWsMessage::ChatMessageDeleted { id } => self.message_deleted(id),
             // Presença e voz já chegam por `PresenceSnapshot`; os demais erros
             // dizem respeito à sessão de voz, que se recupera sozinha.
@@ -1152,6 +1218,9 @@ impl App {
     }
 
     fn message_deleted(&mut self, id: String) {
+        if let Some(notifier) = &self.notifier {
+            notifier.remove(&id);
+        }
         if let Some(message) = self.messages.iter_mut().find(|m| m.id == id) {
             let now = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
             message.mark_deleted(now.as_millis() as i64);

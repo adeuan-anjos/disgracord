@@ -69,6 +69,8 @@ async fn single_instance_settings_and_clean_shutdown() {
     until(&mut client, "convite inválido", error_text).await;
 
     send(&mut client, IpcCommand::SetInputGain(1.5)).await;
+    send(&mut client, IpcCommand::SetWindowFocused(true)).await;
+    send(&mut client, IpcCommand::SetNotificationsEnabled(false)).await;
     send(&mut client, IpcCommand::SetVadThreshold(f32::MAX)).await;
     send(
         &mut client,
@@ -92,6 +94,7 @@ async fn single_instance_settings_and_clean_shutdown() {
     let settings = daemon.connect().await.1.snapshot.settings;
     assert_eq!((settings.input_gain, settings.vad_threshold), (1.5, 1.0));
     assert_eq!(settings.user_volumes["u_1"], 0.25);
+    assert!(!settings.notifications_enabled);
 }
 
 fn png(width: u32, height: u32) -> Vec<u8> {

@@ -7,34 +7,41 @@ use std::time::{Duration, Instant};
 
 use coss_gpui::kit::prelude::FluentBuilder as _;
 use coss_gpui::kit::{
-    AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, Styled as _, Subscription, Window, WindowControlArea,
-    div, px,
+    AnyElement, App, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Window,
+    WindowControlArea, div, px, white,
 };
+use coss_gpui::theme::with_alpha;
 use coss_gpui::window_controls::{TOTAL_WIDTH, window_controls};
 use coss_gpui::{
     ActiveTheme as _, AlertDialog, AlertDialogClose, AlertDialogDescription, AlertDialogFooter,
     AlertDialogHeader, AlertDialogPopup, AlertDialogTitle, Button, ButtonSize, ButtonVariant,
-    ComposerState, DialogHandle, Empty, EmptyContent, EmptyHeader, EmptyMedia, IconName, Separator,
-    Spinner, ToastType, ToastViewport,
+    ComposerState, DialogHandle, Empty, EmptyContent, EmptyHeader, EmptyMedia, Icon, IconName,
+    Separator, Spinner, ToastType, ToastViewport,
 };
 use disgracord_protocol::ipc::{
     ConnectionState, DaemonSnapshot, IpcCommand, IpcEvent, ToastLevel, UiState, UpdatePhase,
 };
 
-use crate::TITLE;
 use crate::admin::Admin;
 use crate::brand::brand;
 use crate::chat::{Attachment, History, PendingSend, Viewer};
+use crate::icons::{Glyph, glyph};
 use crate::ipc::{Daemon, Link};
 use crate::lifecycle::{Grace, fullscreen_app_running};
 use crate::model::{Media, MediaMap, Model, capitalize};
 use crate::onboarding::Onboarding;
 use crate::settings::SettingsView;
 use crate::store::{Change, Source, Store};
-use crate::widgets::{caption, column, heading, row, toast};
+use crate::suggestion::Suggestion;
+use crate::theme::FONT;
+use crate::widgets::{column, icon_button, row, toast};
 
 pub const TITLE_BAR: f32 = 40.;
+/// O nome em caixa alta. O espaço fino da Merriweather mede 0,06 em, que é o
+/// espaçamento entre letras do desenho (o GPUI não tem um próprio).
+const WORDMARK: &str =
+    "D\u{200a}I\u{200a}S\u{200a}G\u{200a}R\u{200a}A\u{200a}Ç\u{200a}O\u{200a}R\u{200a}D";
 /// Altura do compositor de uma linha.
 const TOAST_BOTTOM: f32 = 64.;
 const FULLSCREEN_POLL: Duration = Duration::from_secs(3);
@@ -74,6 +81,7 @@ pub struct Root {
     pub seeking: bool,
     pub media: MediaMap,
     pub composer: Entity<ComposerState>,
+    pub suggestion: Suggestion,
     /// `id` da mensagem respondida.
     pub reply_to: Option<String>,
     pub attachment: Option<Attachment>,
@@ -107,6 +115,7 @@ impl Root {
         };
         let history = cx.new(|cx| History::new(source, cx));
         let onboarding = Onboarding::new(window, cx);
+        let composer = cx.new(|cx| ComposerState::new(window, cx));
         let mut subscriptions = vec![
             cx.observe_window_visibility(window, |this, visibility, window, cx| {
                 if visibility.is_visible() {
@@ -117,8 +126,16 @@ impl Root {
                 }
             }),
             // A leitura do chat depende de a janela estar em uso.
-            cx.observe_window_activation(window, |_, _, cx| cx.notify()),
+            cx.observe_window_activation(window, |this, window, cx| {
+                this.report_focus(window);
+                cx.notify();
+            }),
             cx.observe(&history, |_, _, cx| cx.notify()),
+            cx.observe(&composer, |this, composer, cx| {
+                if this.suggestion.draft_changed(composer.read(cx).is_empty()) {
+                    cx.notify();
+                }
+            }),
         ];
         subscriptions.extend(onboarding.subscriptions(cx));
 
@@ -161,7 +178,8 @@ impl Root {
             unread_after: None,
             seeking: false,
             media: MediaMap::new(),
-            composer: cx.new(|cx| ComposerState::new(window, cx)),
+            composer,
+            suggestion: Suggestion::new(),
             reply_to: None,
             attachment: None,
             attaching: false,
@@ -183,6 +201,11 @@ impl Root {
     }
 
     // ----- Ciclo de vida -----
+
+    /// Com a janela em uso, o daemon não mostra avisos do Windows.
+    fn report_focus(&self, window: &Window) {
+        self.send(IpcCommand::SetWindowFocused(window.is_window_active()));
+    }
 
     fn save_ui_state(&mut self, cx: &App) {
         // Sem o snapshot, o estado salvo no daemon ainda não foi lido.
@@ -238,6 +261,7 @@ impl Root {
             Link::Connected(welcome) => {
                 let first = !std::mem::replace(&mut self.connected_once, true);
                 self.link = LinkState::Online;
+                self.report_focus(window);
                 self.apply_snapshot(welcome.snapshot, first, window, cx);
                 // Ao abrir: se houver versão nova, o daemon já a instala.
                 if first && !self.model.settings.update_repo.is_empty() {
@@ -480,15 +504,25 @@ impl Root {
             .items_center()
             .h(px(TITLE_BAR))
             .pl(px(16.))
-            .pr(px(TOTAL_WIDTH + 4.))
+            .pr(px(TOTAL_WIDTH + 8.))
+            .text_size(px(13.))
             .bg(theme.sidebar)
             .window_control_area(WindowControlArea::Drag)
             .gap(px(8.))
             .child(brand(20., window))
-            .child(heading(TITLE))
-            .when(connected, |this| {
-                this.child(connection_status(&self.model.connection, cx))
-            })
+            .child(
+                row(10.)
+                    .child(div().font_weight(FontWeight::BOLD).child(WORDMARK))
+                    .when(connected, |this| {
+                        this.child(div().w(px(1.)).h(px(14.)).bg(with_alpha(white(), 0.15)))
+                            .child(
+                                div()
+                                    .text_color(theme.muted_foreground)
+                                    .child(connection_label(&self.model.connection)),
+                            )
+                    }),
+            )
+            .when(connected, |this| this.child(self.title_actions(cx)))
             .child(
                 div()
                     .absolute()
@@ -496,6 +530,29 @@ impl Root {
                     .right_0()
                     .child(window_controls(window, &theme, TITLE_BAR)),
             )
+    }
+
+    /// Ao lado do botão de minimizar.
+    fn title_actions(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let dim = cx.theme().muted_foreground;
+        row(8.)
+            .ml_auto()
+            // Sem tampar a barra, o Windows trataria o clique como arraste.
+            .occlude()
+            .when(self.model.is_admin(), |this| {
+                this.child(icon_button(
+                    "open-admin",
+                    "Administração",
+                    Icon::new(IconName::ShieldAlert).size(16.).color(dim),
+                    cx.listener(|this, _, window, cx| this.open_admin(window, cx)),
+                ))
+            })
+            .child(icon_button(
+                "open-settings",
+                "Configurações",
+                glyph(Glyph::Sliders, 16., dim),
+                cx.listener(|this, _, window, cx| this.open_settings(window, cx)),
+            ))
     }
 
     fn update_banner(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
@@ -601,7 +658,7 @@ impl Render for Root {
             .size_full()
             .flex()
             .flex_col()
-            .font_family(coss_gpui::FONT_SANS)
+            .font_family(FONT)
             .font_variations(coss_gpui::font_variations())
             .text_size(px(14.))
             .line_height(px(20.))
@@ -632,18 +689,12 @@ impl Render for Root {
     }
 }
 
-/// Bolinha e texto do estado da conexão com o servidor.
-fn connection_status(connection: &ConnectionState, cx: &App) -> impl IntoElement + use<> {
-    let theme = cx.theme();
-    let (color, label) = match connection {
-        ConnectionState::Connected => (theme.success, "Conectado"),
-        ConnectionState::Connecting => (theme.warning, "Conectando..."),
-        ConnectionState::Reconnecting => (theme.warning, "Reconectando..."),
-        ConnectionState::LoggedOut => (theme.destructive_foreground, "Desconectado"),
-        ConnectionState::Rejected { .. } => (theme.destructive_foreground, "Acesso recusado"),
-    };
-    row(6.)
-        .ml(px(4.))
-        .child(div().size(px(6.)).rounded_full().bg(color))
-        .child(caption(label, cx))
+fn connection_label(connection: &ConnectionState) -> &'static str {
+    match connection {
+        ConnectionState::Connected => "Conectado",
+        ConnectionState::Connecting => "Conectando...",
+        ConnectionState::Reconnecting => "Reconectando...",
+        ConnectionState::LoggedOut => "Desconectado",
+        ConnectionState::Rejected { .. } => "Acesso recusado",
+    }
 }

@@ -1,6 +1,7 @@
 //! Efeitos sonoros da chamada, embutidos no executável.
 //!
-//! Origem e licença (CC0) em `assets/sounds/ATTRIBUTION.md`.
+//! São sons originais do projeto, sob licença MIT: ver
+//! `assets/sounds/ATTRIBUTION.md`.
 
 use crate::SAMPLE_RATE;
 
@@ -50,8 +51,8 @@ impl Chime {
         }
     }
 
-    /// Os arquivos têm o mesmo pico, mas um clique soa bem mais fraco que uma
-    /// nota sustentada. Os sons dos amigos são os mais discretos.
+    /// Complementa o nível de cada arquivo: mudo e desmudo já vêm mais baixos,
+    /// por isso não são atenuados. Os sons dos amigos são os mais discretos.
     fn gain(self) -> f32 {
         match self {
             Self::Mute | Self::Unmute => 1.0,
@@ -166,7 +167,9 @@ mod tests {
             assert!((80..=450).contains(&ms), "{chime:?}: {ms} ms");
             assert!(pcm[0].abs() < 1e-3 && pcm[pcm.len() - 1].abs() < 1e-3);
             let peak = pcm.iter().fold(0.0f32, |m, s| m.max(s.abs()));
-            assert!((0.49..0.51).contains(&peak), "{chime:?}: {peak}");
+            assert!((0.25..=0.85).contains(&peak), "{chime:?}: {peak}");
+            let played = peak * chime.gain();
+            assert!(played <= 0.55, "{chime:?}: {played} com ganho");
         }
     }
 

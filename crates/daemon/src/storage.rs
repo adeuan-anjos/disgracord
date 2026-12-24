@@ -303,6 +303,8 @@ mod tests {
         std::fs::write(&path, "input_gain = 99.0\nvad_threshold = nan\n").unwrap();
         let settings = storage.load_settings();
         assert_eq!((settings.input_gain, settings.vad_threshold), (2.0, 0.5));
+        // Um arquivo de antes dos avisos os deixa ligados.
+        assert!(settings.notifications_enabled);
 
         std::fs::write(&path, "isto não é toml").unwrap();
         assert_eq!(storage.load_settings(), UserSettings::default());

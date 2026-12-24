@@ -9,8 +9,7 @@ use coss_gpui::kit::{
 use coss_gpui::theme::with_alpha;
 use coss_gpui::{
     ActiveTheme as _, Align, Avatar, Button, ButtonSize, ButtonVariant, Icon, IconName, Label,
-    Popover, PopoverDescription, PopoverTitle, ScrollArea, Separator, Side, Slider, Switch,
-    Tooltip,
+    Popover, PopoverDescription, PopoverTitle, ScrollArea, Side, Slider, Switch, Tooltip,
 };
 use disgracord_protocol::ParticipantState;
 use disgracord_protocol::ipc::{ConnectionState, IpcCommand};
@@ -18,18 +17,22 @@ use disgracord_protocol::ipc::{ConnectionState, IpcCommand};
 use crate::app::Root;
 use crate::icons::{Glyph, glyph};
 use crate::model::capitalize;
-use crate::widgets::{caption, column, heading, icon_button, on_value, person_avatar, row};
+use crate::widgets::{caption, column, heading, on_value, row};
 
-const WIDTH: f32 = 320.;
+const WIDTH: f32 = 280.;
 /// Sem a borda da direita.
 const INNER_WIDTH: f32 = WIDTH - 1.;
-/// Largura de uma linha de pessoa. O botão encolheria até o conteúdo.
-const ROW_WIDTH: f32 = INNER_WIDTH - 24.;
-const DOCK_WIDTH: f32 = INNER_WIDTH - 32.;
+const LIST_PADDING: f32 = 8.;
+/// Largura de quem está na chamada. O botão encolheria até o conteúdo.
+const ROW_WIDTH: f32 = INNER_WIDTH - 2. * LIST_PADDING;
+const ROW_RADIUS: f32 = 8.;
+const DOCK_PADDING: f32 = 12.;
+const DOCK_WIDTH: f32 = INNER_WIDTH - 2. * DOCK_PADDING;
 const DOCK_GAP: f32 = 8.;
-const STATE_ICON: f32 = 18.;
+/// Fundo da faixa de quem está na chamada.
+const CALL_BACKGROUND: u32 = 0x1a1a1a;
 
-/// O que a coluna da direita mostra de quem está na voz.
+/// O estado de quem está na voz.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum VoiceMark {
     Deafened,
@@ -65,16 +68,13 @@ impl VoiceMark {
         }
     }
 
-    fn icon(self, cx: &App) -> impl IntoElement + use<> {
-        let theme = cx.theme();
-        let (icon, color) = match self {
-            Self::Deafened => (Glyph::HeadphonesOff, theme.destructive_foreground),
-            Self::Muted => (Glyph::MicOff, theme.destructive_foreground),
-            Self::LocalMuted => (Glyph::HeadphonesOff, theme.muted_foreground),
-            Self::Talking => (Glyph::Mic, theme.success),
-            Self::Quiet => (Glyph::Mic, with_alpha(white(), 0.3)),
-        };
-        glyph(icon, STATE_ICON, color)
+    /// Só quem foge do normal ganha ícone. Quem fala já tem o anel.
+    fn icon(self) -> Option<Glyph> {
+        match self {
+            Self::Deafened | Self::LocalMuted => Some(Glyph::HeadphonesOff),
+            Self::Muted => Some(Glyph::MicOff),
+            Self::Talking | Self::Quiet => None,
+        }
     }
 }
 
@@ -88,7 +88,6 @@ impl Root {
             .bg(theme.sidebar)
             .border_r_1()
             .border_color(theme.sidebar_border)
-            .child(self.room_header(cx))
             .child(
                 ScrollArea::new("sidebar-people")
                     .vertical(true)
@@ -101,75 +100,57 @@ impl Root {
             .child(self.dock(cx))
     }
 
-    fn room_header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let dim = cx.theme().muted_foreground;
-        let voice = self.model.voice;
-        let summary = if voice.in_voice && !voice.connected {
-            "Conectando à voz...".to_owned()
-        } else {
-            match self.model.people().in_voice.len() {
-                0 => "Ninguém na voz".to_owned(),
-                1 => "1 participante".to_owned(),
-                count => format!("{count} participantes"),
-            }
-        };
-        div()
-            .flex()
-            .flex_shrink_0()
-            .items_start()
-            .pt(px(16.))
-            .pr(px(12.))
-            .pb(px(16.))
-            .pl(px(20.))
-            .child(
-                column(0.)
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .text_size(px(20.))
-                            .line_height(px(28.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Sala principal"),
-                    )
-                    .child(div().text_color(dim).child(summary)),
-            )
-            .when(self.model.is_admin(), |this| {
-                this.child(icon_button(
-                    "open-admin",
-                    "Administração",
-                    Icon::new(IconName::ShieldAlert).size(18.).color(dim),
-                    cx.listener(|this, _, window, cx| this.open_admin(window, cx)),
-                ))
-            })
-            .child(icon_button(
-                "open-settings",
-                "Configurações",
-                glyph(Glyph::Sliders, 18., dim),
-                cx.listener(|this, _, window, cx| this.open_settings(window, cx)),
-            ))
-    }
-
     fn people(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let people = self.model.people();
         let root = cx.entity();
-        let nearby = !people.available.is_empty() || !people.offline.is_empty();
         column(0.)
-            .px(px(12.))
             .pb(px(16.))
+            .children(self.call(&people.in_voice, &root, cx))
             .child(
-                column(2.).children(
-                    people
-                        .in_voice
-                        .iter()
-                        .map(|person| self.voice_row(person, &root, cx)),
-                ),
+                column(0.)
+                    .px(px(LIST_PADDING))
+                    .pt(px(8.))
+                    .children(self.group("Disponíveis", &people.available, cx))
+                    .children(self.group("Offline", &people.offline, cx)),
             )
-            .when(nearby && !people.in_voice.is_empty(), |this| {
-                this.child(div().pt(px(12.)).child(Separator::horizontal()))
-            })
-            .children(self.group("Disponíveis", &people.available, cx))
-            .children(self.group("Offline", &people.offline, cx))
+    }
+
+    /// Quem está na chamada, em uma faixa mais clara de borda a borda.
+    fn call(
+        &self,
+        people: &[&ParticipantState],
+        root: &Entity<Self>,
+        cx: &App,
+    ) -> Option<impl IntoElement + use<>> {
+        let theme = cx.theme();
+        let voice = self.model.voice;
+        let connecting = voice.in_voice && !voice.connected;
+        if people.is_empty() && !connecting {
+            return None;
+        }
+        let status = if connecting {
+            "Conectando...".to_owned()
+        } else {
+            people.len().to_string()
+        };
+        Some(
+            column(0.)
+                .px(px(LIST_PADDING))
+                .pt(px(8.))
+                .pb(px(10.))
+                .border_b_1()
+                .border_color(theme.sidebar_border)
+                .bg(rgb(CALL_BACKGROUND))
+                .child(
+                    row(8.)
+                        .justify_between()
+                        .h(px(36.))
+                        .px(px(8.))
+                        .child(div().font_weight(FontWeight::MEDIUM).child("Em chamada"))
+                        .child(div().text_color(theme.muted_foreground).child(status)),
+                )
+                .children(people.iter().map(|person| self.voice_row(person, root, cx))),
+        )
     }
 
     fn name_of(&self, person: &ParticipantState) -> SharedString {
@@ -201,55 +182,37 @@ impl Root {
         let name = self.name_of(person);
         let content = row(12.)
             .w(px(ROW_WIDTH))
-            .h(px(52.))
+            .h(px(44.))
             .px(px(8.))
-            .rounded(px(12.))
-            .when(talking, |this| this.bg(with_alpha(theme.success, 0.1)))
+            .rounded(px(ROW_RADIUS))
             .child(
                 div()
                     .relative()
                     .flex_shrink_0()
-                    .child(person_avatar(
-                        &person.user_id,
-                        &person.display_name,
-                        36.,
-                        15.,
-                    ))
+                    // O anel de 2 px, a 2 px do avatar.
                     .when(talking, |this| {
                         this.child(
                             div()
                                 .absolute()
-                                .inset(px(-2.))
+                                .inset(px(-4.))
                                 .rounded_full()
                                 .border_2()
-                                .border_color(theme.success),
+                                .border_color(theme.success)
+                                .bg(rgb(CALL_BACKGROUND)),
                         )
-                    }),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(15.))
-                    .line_height(px(20.))
-                    .map(|this| {
-                        if talking {
-                            this.font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.foreground)
-                        } else {
-                            this.font_weight(FontWeight::NORMAL)
-                                .text_color(with_alpha(theme.foreground, 0.85))
-                        }
                     })
-                    .child(name.clone()),
+                    .child(avatar(person, 32., 13., rgb(0x383838).into())),
             )
-            .child(mark.icon(cx));
+            .child(div().flex_1().min_w_0().truncate().child(name.clone()))
+            .children(
+                mark.icon()
+                    .map(|icon| glyph(icon, 16., theme.muted_foreground)),
+            );
         if own {
             let hover = theme.accent;
             return content
                 .id("own-voice-row")
-                .when(!talking, |this| this.hover(move |style| style.bg(hover)))
+                .hover(move |style| style.bg(hover))
                 .into_any_element();
         }
         let label = match mark.description() {
@@ -260,11 +223,13 @@ impl Root {
         let (root, user_id) = (root.clone(), person.user_id.clone());
         Popover::new(
             id("person-popover"),
-            filled_button(id("person"), content).accessibility_label(label),
+            filled_button(id("person"), content)
+                .radius(ROW_RADIUS)
+                .accessibility_label(label),
         )
         .side(Side::Right)
         .align(Align::Start)
-        .side_offset(16.)
+        .side_offset(8.)
         .width(272.)
         .radius(16.)
         .content(move |_, _, cx| person_controls(&root, &user_id, &name, cx))
@@ -283,14 +248,13 @@ impl Root {
         }
         Some(
             column(0.)
-                .pt(px(16.))
+                .pt(px(8.))
                 .child(
                     row(8.)
                         .justify_between()
+                        .h(px(32.))
                         .px(px(8.))
-                        .mb(px(4.))
                         .text_size(px(13.))
-                        .line_height(px(20.))
                         .text_color(cx.theme().muted_foreground)
                         .child(title)
                         .child(people.len().to_string()),
@@ -300,49 +264,21 @@ impl Root {
     }
 
     fn nearby_row(&self, person: &ParticipantState, cx: &App) -> impl IntoElement + use<> {
-        let theme = cx.theme();
-        let avatar = if person.online {
-            person_avatar(&person.user_id, &person.display_name, 28., 12.)
+        let (text, background) = if person.online {
+            (cx.theme().muted_foreground, 0.1)
         } else {
-            Avatar::new()
-                .size(28.)
-                .text_size(12.)
-                .fallback(Avatar::initials(&person.display_name))
-                .fallback_background(with_alpha(rgb(0x4a4a4a).into(), 0.4))
-                .fallback_color(with_alpha(theme.foreground, 0.4))
+            (with_alpha(white(), 0.35), 0.05)
         };
         row(12.)
-            .h(px(40.))
+            .h(px(36.))
             .px(px(8.))
-            .child(
-                div()
-                    .relative()
-                    .flex_shrink_0()
-                    .child(avatar)
-                    .when(person.online, |this| {
-                        this.child(
-                            div()
-                                .absolute()
-                                .right(px(-2.))
-                                .bottom(px(-2.))
-                                .size(px(10.))
-                                .rounded_full()
-                                .border_2()
-                                .border_color(theme.sidebar)
-                                .bg(theme.success),
-                        )
-                    }),
-            )
+            .text_color(text)
+            .child(avatar(person, 24., 11., with_alpha(white(), background)))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_color(if person.online {
-                        with_alpha(theme.foreground, 0.85)
-                    } else {
-                        with_alpha(white(), 0.45)
-                    })
                     .child(self.name_of(person)),
             )
     }
@@ -373,11 +309,7 @@ impl Root {
     fn dock(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = *cx.theme();
         let voice = self.model.voice;
-        let dock = row(DOCK_GAP)
-            .flex_shrink_0()
-            .px(px(16.))
-            .pt(px(12.))
-            .pb(px(16.));
+        let dock = row(DOCK_GAP).flex_shrink_0().p(px(DOCK_PADDING));
         if !voice.in_voice {
             let connected = self.model.connection == ConnectionState::Connected;
             let content = dock_surface(DOCK_WIDTH, theme.primary)
@@ -464,6 +396,14 @@ impl Root {
             muted,
         });
     }
+}
+
+fn avatar(person: &ParticipantState, size: f32, text_size: f32, background: Hsla) -> Avatar {
+    Avatar::new()
+        .size(size)
+        .text_size(text_size)
+        .fallback(Avatar::initials(&person.display_name))
+        .fallback_background(background)
 }
 
 /// Botão do coss-gpui ocupado inteiro por `content`, que traz o tamanho e o
@@ -575,5 +515,22 @@ mod tests {
         );
         assert_eq!(VoiceMark::of(false, false, false, true), VoiceMark::Talking);
         assert_eq!(VoiceMark::of(false, false, false, false), VoiceMark::Quiet);
+    }
+
+    #[test]
+    fn only_who_is_silenced_gets_an_icon() {
+        let icon = |own_deafened, muted, local_muted, talking| {
+            VoiceMark::of(own_deafened, muted, local_muted, talking).icon()
+        };
+        assert_eq!(icon(false, false, false, false), None);
+        assert_eq!(icon(false, false, false, true), None);
+        for talking in [false, true] {
+            assert_eq!(icon(true, true, false, talking), Some(Glyph::HeadphonesOff));
+            assert_eq!(icon(false, true, false, talking), Some(Glyph::MicOff));
+            assert_eq!(
+                icon(false, false, true, talking),
+                Some(Glyph::HeadphonesOff)
+            );
+        }
     }
 }

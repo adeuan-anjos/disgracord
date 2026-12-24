@@ -78,10 +78,12 @@ impl TrayState {
     }
 }
 
+pub(crate) const BRAND_PNG: &[u8] = include_bytes!("../../../assets/tray-32.png");
+
 /// A marca em RGBA com a cor multiplicada pelo alfa, para que os cantos
 /// transparentes não escureçam o contorno ao reduzir. Decodificada uma vez.
 static BRAND: LazyLock<RgbaImage> = LazyLock::new(|| {
-    let mut image = image::load_from_memory(include_bytes!("../../../assets/tray-32.png"))
+    let mut image = image::load_from_memory(BRAND_PNG)
         .expect("a marca embutida é um PNG válido")
         .into_rgba8();
     for pixel in image.pixels_mut() {

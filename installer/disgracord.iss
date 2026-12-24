@@ -41,8 +41,12 @@ Source: "{#DaemonExe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{userprograms}\Disgraçord"; Filename: "{app}\disgracord.exe"; WorkingDir: "{app}"; AppUserModelID: "disgracord"
-Name: "{userdesktop}\Disgraçord"; Filename: "{app}\disgracord.exe"; WorkingDir: "{app}"; AppUserModelID: "disgracord"; Tasks: desktopicon
+Name: "{userprograms}\Disgraçord"; Filename: "{app}\disgracord.exe"; WorkingDir: "{app}"; AppUserModelID: "Disgracord.Desktop"
+Name: "{userdesktop}\Disgraçord"; Filename: "{app}\disgracord.exe"; WorkingDir: "{app}"; AppUserModelID: "Disgracord.Desktop"; Tasks: desktopicon
+
+[Registry]
+; Criada pelo daemon, para os avisos do Windows.
+Root: HKCU; Subkey: "Software\Classes\AppUserModelId\Disgracord.Desktop"; Flags: dontcreatekey uninsdeletekey
 
 [Run]
 Filename: "{app}\disgracord.exe"; Description: "Abrir o Disgraçord"; Flags: postinstall nowait skipifsilent

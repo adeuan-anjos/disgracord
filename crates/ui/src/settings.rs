@@ -487,8 +487,20 @@ fn hotkeys_tab(root: &Entity<Root>, cx: &App) -> Div {
 }
 
 fn window_tab(root: &Entity<Root>, cx: &App) -> Div {
-    let behavior = root.read(cx).model.settings.minimize_behavior;
+    let settings = &root.read(cx).model.settings;
+    let behavior = settings.minimize_behavior;
     column(20.)
+        .child(switch_row(
+            "notifications",
+            "Notificações de mensagens",
+            "O Windows avisa quando alguém escreve e esta janela não está em uso, mesmo fechada.",
+            settings.notifications_enabled,
+            on_value(root, |root, enabled, _| {
+                root.model.settings.notifications_enabled = enabled;
+                root.send(IpcCommand::SetNotificationsEnabled(enabled));
+            }),
+            cx,
+        ))
         .child(
             column(8.)
                 .child(

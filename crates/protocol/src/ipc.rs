@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{AdminUser, ChatMessage, ParticipantState};
 
-pub const IPC_PROTOCOL_VERSION: u32 = 1;
+pub const IPC_PROTOCOL_VERSION: u32 = 2;
 /// Tamanho máximo do JSON de um frame.
 pub const MAX_IPC_FRAME: usize = 4 * 1024 * 1024;
 /// Maior PNG que cabe em `SendMessage::image_rgba_png` (vai em base64). Acima
@@ -131,6 +131,9 @@ pub enum IpcCommand {
     SetMicTest(bool),
     SetHotkeys(HotkeySettings),
     SetMinimizeBehavior(MinimizeBehavior),
+    SetNotificationsEnabled(bool),
+    /// A janela ganhou ou perdeu o foco. Vale até a conexão fechar.
+    SetWindowFocused(bool),
     LoadOlderMessages {
         before_seq: Option<i64>,
         limit: u32,
@@ -316,6 +319,10 @@ pub struct AudioDevice {
     pub is_likely_bluetooth_handsfree: bool,
 }
 
+/// Identidade dos dois executáveis para o Windows (`AppUserModelID`). O
+/// instalador põe a mesma nos atalhos.
+pub const APP_ID: &str = "Disgracord.Desktop";
+
 /// Repositório oficial, de onde as versões assinadas são baixadas por padrão.
 pub const DEFAULT_UPDATE_REPO: &str = "adeuan-anjos/disgracord";
 
@@ -332,6 +339,8 @@ pub struct UserSettings {
     pub vad_threshold: f32,
     /// `owner/repo` no GitHub; vazio desativa as atualizações.
     pub update_repo: String,
+    /// Avisos do Windows para mensagens novas.
+    pub notifications_enabled: bool,
     pub hotkeys: HotkeySettings,
     pub minimize_behavior: MinimizeBehavior,
     /// Volume por `user_id`, `0.0..=2.0`.
@@ -348,6 +357,7 @@ impl Default for UserSettings {
             input_gain: 1.0,
             vad_threshold: 0.5,
             update_repo: DEFAULT_UPDATE_REPO.to_owned(),
+            notifications_enabled: true,
             hotkeys: HotkeySettings::default(),
             minimize_behavior: MinimizeBehavior::default(),
             user_volumes: BTreeMap::new(),
@@ -496,5 +506,6 @@ mod tests {
         let settings: UserSettings = serde_json::from_str(r#"{"input_gain":1.5}"#).unwrap();
         assert_eq!(settings.input_gain, 1.5);
         assert!(settings.noise_suppression);
+        assert!(settings.notifications_enabled);
     }
 }

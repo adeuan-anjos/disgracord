@@ -16,6 +16,7 @@ mod onboarding;
 mod settings;
 mod sidebar;
 mod store;
+mod suggestion;
 mod theme;
 mod wallpaper;
 mod widgets;
@@ -25,6 +26,8 @@ use std::time::Duration;
 use coss_gpui::kit::{
     App, AppContext as _, Bounds, QuitMode, TitlebarOptions, WindowBounds, WindowOptions, px, size,
 };
+
+use disgracord_protocol::ipc::APP_ID;
 
 use crate::app::Root;
 use crate::ipc::Daemon;
@@ -57,6 +60,8 @@ fn main() -> anyhow::Result<()> {
     coss_gpui::kit::application().run(move |cx: &mut App| {
         // Quem encerra é o `on_window_closed`, depois de o daemon ler o estado.
         cx.set_quit_mode(QuitMode::Explicit);
+        // Antes da janela: é o que a liga ao atalho e aos avisos do daemon.
+        cx.set_app_identity(APP_ID, TITLE);
         coss_gpui::init(cx);
         theme::init(cx);
         cx.background_spawn(async { clipboard::clean_temporary() })
@@ -101,7 +106,6 @@ fn main() -> anyhow::Result<()> {
                 traffic_light_position: None,
             }),
             window_min_size: Some(size(px(720.), px(480.))),
-            app_id: Some("disgracord".into()),
             // Sem o limite de quadros das janelas sem foco: o Windows rola a
             // janela sob o mouse mesmo assim. Parada, ela não desenha.
             inactive_frame_interval: None,

@@ -1,5 +1,7 @@
 //! As cores do aplicativo: o tema escuro do coss-gpui com os tons do Disgraçord.
 
+use std::borrow::Cow;
+
 use coss_gpui::Theme;
 use coss_gpui::kit::{App, Hsla, rgb, white};
 use coss_gpui::theme::with_alpha;
@@ -9,8 +11,18 @@ const AVATARS: [u32; 8] = [
     0xa8641b, 0x7d4bb0, 0x2b719c, 0xb3283d, 0x4b7d3a, 0xa34f35, 0x2e7d6f, 0x8a4b76,
 ];
 
-/// O único tema. Chame depois de `coss_gpui::init`, que segue o do Windows.
+/// A Merriweather, fonte de toda a interface. O DirectWrite põe o tamanho óptico
+/// no nome da família; só com "Merriweather", ele cairia na Segoe UI sem avisar.
+/// É variável: use com `coss_gpui::font_variations`.
+pub const FONT: &str = "Merriweather 18pt";
+const FONT_FILE: &[u8] = include_bytes!("../../../assets/fonts/Merriweather.ttf");
+
+/// A fonte e o único tema. Chame depois de `coss_gpui::init`, que segue o tema
+/// do Windows, e antes de abrir a janela.
 pub fn init(cx: &mut App) {
+    cx.text_system()
+        .add_fonts(vec![Cow::Borrowed(FONT_FILE)])
+        .expect("a fonte embutida é um TTF válido");
     cx.set_global(theme());
 }
 
@@ -46,7 +58,35 @@ fn avatar_index(user_id: &str) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use coss_gpui::kit::{FontWeight, font};
+    use gpui::Platform as _;
+
     use super::*;
+
+    #[test]
+    fn windows_finds_the_embedded_font_in_every_weight() {
+        let text = gpui_windows::WindowsPlatform::new(false)
+            .unwrap()
+            .text_system();
+        text.add_fonts(vec![Cow::Borrowed(FONT_FILE)]).unwrap();
+        let width = |weight| {
+            let mut font = font(FONT);
+            font.weight = weight;
+            font.variations = coss_gpui::font_variations();
+            // Falha se a família não existir: aqui não há fonte reserva.
+            let id = text.font_id(&font).unwrap();
+            let glyph = text.glyph_for_char(id, 'D').unwrap();
+            text.advance(id, glyph).unwrap().width
+        };
+        let widths = [
+            FontWeight::NORMAL,
+            FontWeight::MEDIUM,
+            FontWeight::SEMIBOLD,
+            FontWeight::BOLD,
+        ]
+        .map(width);
+        assert!(widths.is_sorted_by(|a, b| a < b), "{widths:?}");
+    }
 
     #[test]
     fn avatar_colors_are_stable_and_varied() {
