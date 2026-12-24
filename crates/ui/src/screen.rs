@@ -260,23 +260,25 @@ impl Root {
         )
     }
 
-    /// Só para quem está na chamada, e nunca para a própria tela.
+    /// Só para quem está na chamada. Na própria linha, abre a prévia.
     pub fn watch_button(
         &self,
         person: &ParticipantState,
         root: &Entity<Self>,
         width: f32,
     ) -> Option<Button> {
-        person.screen.as_ref()?;
-        if !self.model.voice.in_voice || self.model.is_own(&person.user_id) {
+        if !self.model.can_watch(person) {
             return None;
         }
         let watching = self.model.is_watching(&person.user_id);
         let user_id = person.user_id.clone();
-        let (label, description) = if watching {
-            ("Fechar", "Fechar a tela de")
-        } else {
-            ("Assistir", "Assistir à tela de")
+        let label = if watching { "Fechar" } else { "Assistir" };
+        let name = &person.display_name;
+        let description = match (self.model.is_own(&person.user_id), watching) {
+            (true, true) => "Fechar a prévia da sua tela".to_owned(),
+            (true, false) => "Ver a prévia da sua tela".to_owned(),
+            (false, true) => format!("Fechar a tela de {name}"),
+            (false, false) => format!("Assistir à tela de {name}"),
         };
         Some(
             Button::new(ElementId::Name(format!("watch-{user_id}").into()))
@@ -284,7 +286,7 @@ impl Root {
                 .variant(ButtonVariant::Outline)
                 .min_w(width)
                 .label(label)
-                .accessibility_label(format!("{description} {}", person.display_name))
+                .accessibility_label(description)
                 .on_click(on_click(root, move |root, _, _| {
                     let user_id = user_id.clone();
                     root.send(if watching {

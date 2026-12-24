@@ -88,6 +88,10 @@ pub mod helper {
         Stop,
         /// Só em `watch`: quem compartilha trocou de sessão.
         Refresh,
+        /// Só em `share`, como o seguinte: mostra a própria tela em uma janela, sem
+        /// usar a rede.
+        OpenPreview,
+        ClosePreview,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,6 +106,12 @@ pub mod helper {
         /// Só em `watch`: a conexão não comporta (ou voltou a comportar) o vídeo.
         Overloaded {
             active: bool,
+        },
+        /// Só em `share`: a janela da prévia abriu, ou fechou por qualquer motivo.
+        /// `problem`, quando há, já serve para mostrar à pessoa.
+        Preview {
+            open: bool,
+            problem: Option<String>,
         },
         /// Uma vez por segundo enquanto conectado.
         Stats {

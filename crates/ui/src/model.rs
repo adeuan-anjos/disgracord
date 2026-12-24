@@ -4,7 +4,8 @@ use std::collections::{HashMap, HashSet};
 
 use disgracord_protocol::ipc::{
     AccountInfo, AudioDevice, AudioDeviceList, ConnectionState, DaemonDiagnostics, DaemonSnapshot,
-    LocalScreenState, LocalVoiceState, SpeakingLevel, UpdateInfo, UpdatePhase, UserSettings,
+    LocalScreenState, LocalVoiceState, ScreenShareStatus, SpeakingLevel, UpdateInfo, UpdatePhase,
+    UserSettings,
 };
 use disgracord_protocol::{
     AdminUser, ChatMessage, MAX_BIO, MAX_DISPLAY_NAME, ParticipantState, Role,
@@ -106,6 +107,16 @@ impl Model {
 
     pub fn is_watching(&self, user_id: &str) -> bool {
         self.screen.watching.iter().any(|w| w.user_id == user_id)
+    }
+
+    /// A própria tela só pode ser vista no computador que a compartilha.
+    pub fn can_watch(&self, person: &ParticipantState) -> bool {
+        self.voice.in_voice
+            && if self.is_own(&person.user_id) {
+                matches!(self.screen.share, ScreenShareStatus::Live { .. })
+            } else {
+                person.screen.is_some()
+            }
     }
 
     /// A conexão não comporta a tela desta pessoa.
@@ -334,6 +345,7 @@ pub type MediaMap = HashMap<String, Media>;
 mod tests {
     use super::*;
     use crate::store::tests::message;
+    use disgracord_protocol::ScreenShare;
     use jiff::civil::date;
 
     #[test]
@@ -402,14 +414,7 @@ mod tests {
     #[test]
     fn levels_only_redraw_when_something_visible_changes() {
         let mut model = Model {
-            account: Some(AccountInfo {
-                server_url: String::new(),
-                user_id: "ana".into(),
-                display_name: "Ana".into(),
-                bio: String::new(),
-                avatar_id: None,
-                role: Role::User,
-            }),
+            account: Some(ana()),
             ..Model::default()
         };
         let level = |user: &str, level, speaking| SpeakingLevel {
@@ -433,9 +438,19 @@ mod tests {
         assert_eq!(meter_level(f32::NAN), 0.0);
     }
 
-    #[test]
-    fn people_are_split_by_voice_and_presence() {
-        let person = |id: &str, in_voice, online| ParticipantState {
+    fn ana() -> AccountInfo {
+        AccountInfo {
+            server_url: String::new(),
+            user_id: "ana".into(),
+            display_name: "Ana".into(),
+            bio: String::new(),
+            avatar_id: None,
+            role: Role::User,
+        }
+    }
+
+    fn person(id: &str, in_voice: bool, online: bool) -> ParticipantState {
+        ParticipantState {
             user_id: id.into(),
             display_name: id.into(),
             bio: String::new(),
@@ -448,7 +463,37 @@ mod tests {
             sfu_session_id: None,
             track_name: None,
             screen: None,
+        }
+    }
+
+    #[test]
+    fn the_own_screen_can_be_watched_only_where_it_is_shared() {
+        let shared = |id: &str| {
+            let mut person = person(id, true, true);
+            person.screen = Some(ScreenShare {
+                session_id: "t1".into(),
+                started_at: 1,
+            });
+            person
         };
+        let mut model = Model {
+            account: Some(ana()),
+            ..Model::default()
+        };
+        assert!(!model.can_watch(&shared("bia")), "fora da chamada");
+        model.voice.in_voice = true;
+        assert!(model.can_watch(&shared("bia")));
+        assert!(!model.can_watch(&person("bia", true, true)));
+        // Compartilhada de outro computador, ou ainda iniciando neste.
+        assert!(!model.can_watch(&shared("ana")));
+        model.screen.share = ScreenShareStatus::Starting { problem: None };
+        assert!(!model.can_watch(&shared("ana")));
+        model.screen.share = ScreenShareStatus::Live { fps: 60, kbps: 1 };
+        assert!(model.can_watch(&shared("ana")));
+    }
+
+    #[test]
+    fn people_are_split_by_voice_and_presence() {
         let model = Model {
             participants: vec![
                 person("nando", false, false),

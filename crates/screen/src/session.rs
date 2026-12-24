@@ -5,6 +5,7 @@
 
 use std::io::{BufRead, Write};
 use std::pin::pin;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -18,7 +19,7 @@ use disgracord_screen::{ScreenShare, ShareConfig, ShareEnd, Viewer, ViewerConfig
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::sync::mpsc;
-use tokio::task::spawn_blocking;
+use tokio::task::{JoinHandle, spawn_blocking};
 use tokio::time::{MissedTickBehavior, interval, timeout};
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 
@@ -30,6 +31,12 @@ const ENGINE_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 const RECOVERED_AFTER: Duration = Duration::from_secs(5);
 /// Um silêncio maior que isto interrompe a sequência.
 const MAX_FRAME_GAP: Duration = Duration::from_millis(500);
+
+/// Espera entre os pedidos de quadro-chave da prévia, que dobra a cada um.
+const PREVIEW_KEYFRAME_WAIT: (Duration, Duration) =
+    (Duration::from_secs(1), Duration::from_secs(30));
+/// Sem pedidos por este tempo, a espera volta ao começo.
+const PREVIEW_STEADY: Duration = Duration::from_secs(60);
 
 type Commands = mpsc::UnboundedReceiver<HelperCommand>;
 
@@ -106,7 +113,7 @@ impl Drop for TimerResolution {
 }
 
 async fn stopped(commands: &mut Commands) {
-    while let Some(HelperCommand::Refresh) = commands.recv().await {}
+    while !matches!(commands.recv().await, Some(HelperCommand::Stop) | None) {}
 }
 
 fn failed(message: impl Into<String>) -> EndReason {
@@ -149,6 +156,123 @@ fn emit_stats(stats: ScreenStats) {
     }
 }
 
+/// Avisos da janela para o laço da sessão.
+fn window_notices(
+    window: std::sync::mpsc::Receiver<ViewerNotice>,
+) -> mpsc::UnboundedReceiver<ViewerNotice> {
+    let (sender, notices) = mpsc::unbounded_channel();
+    std::thread::spawn(move || {
+        for notice in window {
+            if sender.send(notice).is_err() {
+                break;
+            }
+        }
+    });
+    notices
+}
+
+/// Um quadro-chave pedido pela prévia custa nitidez a quem assiste de verdade, e
+/// uma janela que não consegue decodificar pediria outro a cada meio segundo.
+#[derive(Default)]
+struct KeyframePace {
+    last: Option<Instant>,
+    wait: Duration,
+}
+
+impl KeyframePace {
+    fn allow(&mut self, now: Instant) -> bool {
+        let since = self.last.map(|last| now.duration_since(last));
+        if since.is_some_and(|since| since < self.wait) {
+            return false;
+        }
+        let (first, longest) = PREVIEW_KEYFRAME_WAIT;
+        self.wait = match since {
+            Some(since) if since < PREVIEW_STEADY => (2 * self.wait).min(longest),
+            _ => first,
+        };
+        self.last = Some(now);
+        true
+    }
+}
+
+type Opened = Result<(Viewer, std::sync::mpsc::Receiver<ViewerNotice>)>;
+
+/// A própria tela como os outros a veem: a janela recebe os mesmos quadros que
+/// vão para a rede.
+#[derive(Default)]
+struct Preview {
+    /// Dividido com quem encaminha os quadros; vazio, nada é copiado.
+    viewer: Arc<Mutex<Option<Viewer>>>,
+    opening: Option<JoinHandle<Opened>>,
+    notices: Option<mpsc::UnboundedReceiver<ViewerNotice>>,
+    keyframes: KeyframePace,
+}
+
+impl Preview {
+    fn open(&mut self) {
+        if self.opening.is_some() || self.notices.is_some() {
+            return;
+        }
+        let config = ViewerConfig {
+            title: "Sua tela (prévia)".into(),
+            adapter: None,
+            // Compartilhando a tela inteira, ela apareceria dentro de si mesma.
+            hide_from_capture: true,
+        };
+        self.opening = Some(spawn_blocking(move || Viewer::open(config)));
+    }
+
+    /// Não espera a janela, que pode estar presa no driver.
+    fn close(&mut self, problem: Option<String>) -> JoinHandle<()> {
+        self.notices = None;
+        let opening = self.opening.take();
+        let viewer = self.viewer.lock().expect("lock").take();
+        emit(&HelperEvent::Preview {
+            open: false,
+            problem,
+        });
+        spawn_blocking(move || drop((opening, viewer)))
+    }
+
+    /// Cuida da janela e só volta quando ela precisa de um quadro-chave.
+    /// Cancel-safe.
+    async fn keyframe_needed(&mut self) {
+        loop {
+            if let Some(opening) = &mut self.opening {
+                let opened = opening.await;
+                self.opening = None;
+                match opened {
+                    Ok(Ok((viewer, window))) => {
+                        *self.viewer.lock().expect("lock") = Some(viewer);
+                        self.notices = Some(window_notices(window));
+                        emit(&HelperEvent::Preview {
+                            open: true,
+                            problem: None,
+                        });
+                        self.keyframes = KeyframePace::default();
+                        self.keyframes.allow(Instant::now());
+                        return;
+                    }
+                    Ok(Err(error)) => drop(self.close(Some(format!("{error:#}")))),
+                    Err(_) => drop(self.close(Some("falha interna ao abrir a janela".into()))),
+                }
+            } else if let Some(notices) = &mut self.notices {
+                match notices.recv().await {
+                    Some(ViewerNotice::KeyframeNeeded) => {
+                        if self.keyframes.allow(Instant::now()) {
+                            return;
+                        }
+                    }
+                    Some(ViewerNotice::Failed(message)) => drop(self.close(Some(message))),
+                    Some(ViewerNotice::Closed) | None => drop(self.close(None)),
+                }
+            } else {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+}
+
 async fn share_until_stopped(setup: ShareSetup, mut commands: Commands) -> EndReason {
     let Ok(source) = setup.source_id.parse() else {
         return failed("a fonte escolhida não existe mais");
@@ -174,14 +298,24 @@ async fn share_until_stopped(setup: ShareSetup, mut commands: Commands) -> EndRe
 
     let mut publisher = ScreenPublisher::start(client, bitrate);
     let sender = publisher.frame_sender();
+    let mut preview = Preview::default();
+    let mirror = preview.viewer.clone();
     let mut forwarding = spawn_blocking(move || {
         // Um quadro recusado faz a própria rede pedir um quadro-chave.
         for frame in frames {
+            let keyframe = frame.keyframe;
+            let viewer = mirror.lock().expect("lock");
+            let copy = viewer.as_ref().map(|viewer| (viewer, frame.data.clone()));
             sender.send(net::VideoFrame {
                 data: frame.data,
                 captured_at: frame.captured_at,
-                keyframe: frame.keyframe,
+                keyframe,
             });
+            if let Some((viewer, data)) = copy {
+                // Depois de descartar um quadro, a captura só entrega a partir do
+                // próximo quadro-chave: a falta, se houve, foi logo antes de um.
+                viewer.push(data, keyframe, !keyframe);
+            }
         }
     });
 
@@ -192,7 +326,13 @@ async fn share_until_stopped(setup: ShareSetup, mut commands: Commands) -> EndRe
     // `None`: o motor terminou, e o motivo está nele.
     let reason = loop {
         tokio::select! {
-            () = stopped(&mut commands) => break Some(EndReason::Stopped),
+            command = commands.recv() => match command {
+                Some(HelperCommand::OpenPreview) => preview.open(),
+                Some(HelperCommand::ClosePreview) => drop(preview.close(None)),
+                Some(HelperCommand::Refresh) => {}
+                Some(HelperCommand::Stop) | None => break Some(EndReason::Stopped),
+            },
+            () = preview.keyframe_needed() => share.request_keyframe(),
             _ = &mut forwarding => break None,
             event = publisher.next_event() => match event {
                 Some(PublisherEvent::Connected) => {
@@ -214,7 +354,12 @@ async fn share_until_stopped(setup: ShareSetup, mut commands: Commands) -> EndRe
         }
     };
     let engine = spawn_blocking(move || share.stop());
-    let (end, ()) = tokio::join!(timeout(ENGINE_STOP_TIMEOUT, engine), publisher.stop());
+    let window = preview.close(None);
+    let (end, _, ()) = tokio::join!(
+        timeout(ENGINE_STOP_TIMEOUT, engine),
+        timeout(ENGINE_STOP_TIMEOUT, window),
+        publisher.stop()
+    );
     reason.unwrap_or_else(|| match end {
         Ok(Ok(ShareEnd::SourceClosed)) => EndReason::SourceClosed,
         Ok(Ok(ShareEnd::Failed(message))) => failed(message),
@@ -270,22 +415,16 @@ async fn watch_until_stopped(setup: WatchSetup, mut commands: Commands) -> EndRe
         Err(error) => return failed(error.to_string()),
     };
     let config = ViewerConfig {
-        name: display_name,
+        title: format!("Tela de {display_name}"),
         adapter: None,
+        hide_from_capture: false,
     };
     let (viewer, window) = match spawn_blocking(move || Viewer::open(config)).await {
         Ok(Ok(opened)) => opened,
         Ok(Err(error)) => return failed(format!("{error:#}")),
         Err(_) => return failed("falha interna ao abrir a janela"),
     };
-    let (notice_tx, mut notices) = mpsc::unbounded_channel();
-    std::thread::spawn(move || {
-        for notice in window {
-            if notice_tx.send(notice).is_err() {
-                break;
-            }
-        }
-    });
+    let mut notices = window_notices(window);
 
     let mut network = ScreenViewer::start(client.clone(), user_id.clone());
     let mut stats = interval(STATS_INTERVAL);
@@ -312,6 +451,7 @@ async fn watch_until_stopped(setup: WatchSetup, mut commands: Commands) -> EndRe
                     }
                     network = ScreenViewer::start(client.clone(), user_id.clone());
                 }
+                Some(HelperCommand::OpenPreview | HelperCommand::ClosePreview) => {}
                 Some(HelperCommand::Stop) | None => break EndReason::Stopped,
             },
             notice = notices.recv() => match notice {
@@ -354,6 +494,24 @@ async fn close(viewer: Viewer, network: impl Future<Output = ()>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_broken_preview_asks_for_fewer_and_fewer_keyframes() {
+        let start = Instant::now();
+        let mut pace = KeyframePace::default();
+        // A janela insiste a cada meio segundo durante dois minutos.
+        let mut asked: Vec<u64> = (0..240)
+            .map(|n| n * 500)
+            .filter(|&ms| pace.allow(start + Duration::from_millis(ms)))
+            .map(|ms| ms / 1000)
+            .collect();
+        assert_eq!(asked, [0, 1, 3, 7, 15, 31, 61, 91]);
+        // Depois de um tempo bom, volta a responder logo.
+        asked = (200..203)
+            .filter(|&s| pace.allow(start + Duration::from_secs(s)))
+            .collect();
+        assert_eq!(asked, [200, 201]);
+    }
 
     #[test]
     fn a_weak_connection_warning_clears_only_after_steady_video() {

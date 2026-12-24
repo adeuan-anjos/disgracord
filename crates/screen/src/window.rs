@@ -57,6 +57,7 @@ pub(crate) struct WindowSignals {
 
 struct State {
     title: String,
+    hide_from_capture: bool,
     signals: Arc<WindowSignals>,
     video: Cell<HWND>,
     fullscreen: Cell<bool>,
@@ -71,11 +72,13 @@ struct State {
 /// moldura e do vídeo.
 pub(crate) fn run(
     title: String,
+    hide_from_capture: bool,
     signals: Arc<WindowSignals>,
     created: &SyncSender<Result<(isize, isize)>>,
 ) {
     let state = Box::new(State {
         title,
+        hide_from_capture,
         signals: signals.clone(),
         video: Cell::default(),
         fullscreen: Cell::new(false),
@@ -147,6 +150,12 @@ fn create(state: &State) -> Result<HWND> {
             Some(instance),
             None,
         )?;
+        // Antes de aparecer. Falha no Windows anterior ao 10 2004: abre assim mesmo.
+        if state.hide_from_capture
+            && let Err(error) = SetWindowDisplayAffinity(frame, WDA_EXCLUDEFROMCAPTURE)
+        {
+            tracing::warn!(%error, "a janela vai aparecer em capturas de tela");
+        }
         let dark = BOOL(1);
         let _ = DwmSetWindowAttribute(
             frame,

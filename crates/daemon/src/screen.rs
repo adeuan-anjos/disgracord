@@ -187,6 +187,8 @@ struct Share {
     absent_since: Option<Instant>,
     revivals: u32,
     launched_at: Instant,
+    /// A janela com a própria tela está aberta, segundo o processo.
+    preview: bool,
 }
 
 struct Watch {
@@ -246,6 +248,7 @@ pub struct Screens {
     launcher: Launcher,
     reports: mpsc::UnboundedSender<Report>,
     in_voice: bool,
+    own_id: Option<String>,
     own_voice: OwnVoice,
     ghost: Option<Ghost>,
     next_id: u64,
@@ -263,6 +266,7 @@ impl Screens {
             launcher,
             reports,
             in_voice: false,
+            own_id: None,
             own_voice: OwnVoice::default(),
             ghost: None,
             next_id: 0,
@@ -274,7 +278,9 @@ impl Screens {
         }
     }
 
+    /// A prévia da própria tela aparece em `watching` com o próprio usuário.
     pub fn state(&self) -> LocalScreenState {
+        let preview = self.share.as_ref().is_some_and(|share| share.preview);
         LocalScreenState {
             share: self.status.clone(),
             watching: self
@@ -285,6 +291,16 @@ impl Screens {
                     live: watch.live,
                     overloaded: watch.overloaded,
                 })
+                .chain(
+                    self.own_id
+                        .iter()
+                        .filter(|_| preview)
+                        .map(|own| WatchedScreen {
+                            user_id: own.clone(),
+                            live: true,
+                            overloaded: false,
+                        }),
+                )
                 .collect(),
         }
     }
@@ -322,6 +338,7 @@ impl Screens {
             absent_since: None,
             revivals,
             launched_at: Instant::now(),
+            preview: false,
         });
         self.status = ScreenShareStatus::Starting { problem: None };
     }
@@ -335,6 +352,9 @@ impl Screens {
     pub fn watch(&mut self, access: Access, person: &ParticipantState) -> Result<(), &'static str> {
         if !self.in_voice {
             return Err("Entre na voz antes de assistir a uma tela");
+        }
+        if self.own_id.as_ref() == Some(&person.user_id) {
+            return self.open_preview();
         }
         let Some(screen) = &person.screen else {
             return Err("Esta pessoa não está compartilhando a tela");
@@ -355,6 +375,18 @@ impl Screens {
         Ok(())
     }
 
+    /// Só do que este computador compartilha: a mesma conta pode estar
+    /// compartilhando de outro. O estado muda quando a janela abre.
+    fn open_preview(&mut self) -> Result<(), &'static str> {
+        match (&self.share, &self.status) {
+            (Some(share), ScreenShareStatus::Live { .. }) => {
+                let _ = share.helper.commands.send(HelperCommand::OpenPreview);
+                Ok(())
+            }
+            _ => Err("Este computador não está compartilhando a tela"),
+        }
+    }
+
     fn start_watch(&mut self, setup: WatchSetup, session_id: String) {
         let lane = Lane::Watch(setup.user_id.clone());
         let helper = self.launch(lane, "watch", &setup);
@@ -372,7 +404,11 @@ impl Screens {
     }
 
     pub fn stop_watching(&mut self, user_id: &str) {
-        self.watches.remove(user_id);
+        if self.own_id.as_deref() != Some(user_id) {
+            self.watches.remove(user_id);
+        } else if let Some(share) = &self.share {
+            let _ = share.helper.commands.send(HelperCommand::ClosePreview);
+        }
     }
 
     /// Ajusta tudo à chamada e à presença atuais. Fora da chamada nada roda, o
@@ -386,6 +422,9 @@ impl Screens {
         own_id: Option<&str>,
     ) {
         self.in_voice = voice.in_voice;
+        if self.own_id.as_deref() != own_id {
+            self.own_id = own_id.map(str::to_owned);
+        }
         if !voice.in_voice {
             self.own_voice = OwnVoice::default();
             self.ghost = None;
@@ -521,6 +560,14 @@ impl Screens {
 
     fn on_share(&mut self, event: HelperReport) -> Option<Outcome> {
         let reason = match event {
+            HelperReport::Event(HelperEvent::Preview { open, problem }) => {
+                self.share.as_mut()?.preview = open;
+                return problem.map(|problem| {
+                    Outcome::Problem(format!(
+                        "Não foi possível mostrar a prévia da sua tela\n{problem}"
+                    ))
+                });
+            }
             HelperReport::Event(event) => {
                 self.status = match event {
                     HelperEvent::Connected => ScreenShareStatus::Live { fps: 0, kbps: 0 },
@@ -528,7 +575,9 @@ impl Screens {
                     HelperEvent::Reconnecting { reason } => {
                         ScreenShareStatus::Starting { problem: reason }
                     }
-                    HelperEvent::Overloaded { .. } | HelperEvent::Ended { .. } => return None,
+                    HelperEvent::Overloaded { .. }
+                    | HelperEvent::Preview { .. }
+                    | HelperEvent::Ended { .. } => return None,
                 };
                 return None;
             }
@@ -558,7 +607,9 @@ impl Screens {
                         (watch.live, watch.overloaded) = (false, false);
                     }
                     HelperEvent::Overloaded { active } => watch.overloaded = active,
-                    HelperEvent::Stats { .. } | HelperEvent::Ended { .. } => {}
+                    HelperEvent::Stats { .. }
+                    | HelperEvent::Preview { .. }
+                    | HelperEvent::Ended { .. } => {}
                 }
                 return None;
             }
@@ -846,13 +897,24 @@ mod tests {
             fps: 60,
             kbps: 8_000,
         });
-        end(
-            match serde_json::from_str(&lines.next().unwrap()).unwrap() {
-                HelperCommand::Stop => EndReason::Stopped,
+        let preview = |open, problem| say(&HelperEvent::Preview { open, problem });
+        for line in lines {
+            match serde_json::from_str(&line).unwrap() {
+                HelperCommand::Stop => return end(EndReason::Stopped),
                 // Desiste, como se o servidor ainda não tivesse a sessão nova.
-                HelperCommand::Refresh => EndReason::NotSharing,
-            },
-        );
+                HelperCommand::Refresh => return end(EndReason::NotSharing),
+                HelperCommand::OpenPreview if mode == Some("sem-janela") => {
+                    preview(false, Some("sem janela".into()));
+                }
+                HelperCommand::OpenPreview => {
+                    preview(true, None);
+                    if mode == Some("fecha-janela") {
+                        preview(false, None);
+                    }
+                }
+                HelperCommand::ClosePreview => preview(false, None),
+            }
+        }
     }
 
     fn access(dir: &Path) -> Access {
@@ -983,6 +1045,54 @@ mod tests {
         // Parou de compartilhar: a janela fecha.
         screens.sync(IN_CALL, true, &[person("bia", None)], None);
         assert_eq!(screens.state(), LocalScreenState::default());
+        timeout(WAIT, screens.shut_down()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_own_screen_is_previewed_only_while_shared_from_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut screens, mut reports) = screens(dir.path());
+        // A conta compartilha, mas de outro computador.
+        let [me] = own("outro", Some("t0"));
+        screens.sync(IN_CALL, true, std::slice::from_ref(&me), Some("ana"));
+        assert!(screens.watch(access(dir.path()), &me).is_err());
+
+        let open = |s: &LocalScreenState| s.watching.iter().any(|w| w.user_id == "ana" && w.live);
+        let closed = |s: &LocalScreenState| s.watching.is_empty();
+        let share = |screens: &mut Screens, source: &str| {
+            screens
+                .start_share(access(dir.path()), source.into())
+                .unwrap();
+            assert!(screens.watch(access(dir.path()), &me).is_err(), "iniciando");
+        };
+        share(&mut screens, "tela");
+        until(&mut screens, &mut reports, live).await;
+        screens.watch(access(dir.path()), &me).unwrap();
+        until(&mut screens, &mut reports, open).await;
+        screens.stop_watching("ana");
+        until(&mut screens, &mut reports, closed).await;
+        assert!(live(&screens.state()), "o compartilhamento continua");
+
+        // Junto com o compartilhamento, a prévia acaba.
+        screens.watch(access(dir.path()), &me).unwrap();
+        until(&mut screens, &mut reports, open).await;
+        screens.stop_share();
+        assert_eq!(screens.state(), LocalScreenState::default());
+
+        // Fechada pela própria janela, sem pedido daqui.
+        share(&mut screens, "fecha-janela");
+        until(&mut screens, &mut reports, live).await;
+        screens.watch(access(dir.path()), &me).unwrap();
+        until(&mut screens, &mut reports, open).await;
+        until(&mut screens, &mut reports, closed).await;
+        assert!(live(&screens.state()));
+
+        share(&mut screens, "sem-janela");
+        until(&mut screens, &mut reports, live).await;
+        screens.watch(access(dir.path()), &me).unwrap();
+        let outcome = screens.on_report(reports.recv().await.unwrap());
+        assert!(matches!(outcome, Some(Outcome::Problem(_))), "{outcome:?}");
+        assert!(live(&screens.state()));
         timeout(WAIT, screens.shut_down()).await.unwrap();
     }
 
