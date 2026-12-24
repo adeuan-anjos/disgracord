@@ -383,7 +383,8 @@ impl Screens {
                 let _ = share.helper.commands.send(HelperCommand::OpenPreview);
                 Ok(())
             }
-            _ => Err("Este computador não está compartilhando a tela"),
+            (Some(_), _) => Err("A sua tela ainda está conectando"),
+            (None, _) => Err("Este computador não está compartilhando a tela"),
         }
     }
 
@@ -1079,8 +1080,15 @@ mod tests {
         screens.stop_share();
         assert_eq!(screens.state(), LocalScreenState::default());
 
-        // Fechada pela própria janela, sem pedido daqui.
+        // Trocar de fonte também a fecha.
+        share(&mut screens, "tela");
+        until(&mut screens, &mut reports, live).await;
+        screens.watch(access(dir.path()), &me).unwrap();
+        until(&mut screens, &mut reports, open).await;
         share(&mut screens, "fecha-janela");
+        assert!(closed(&screens.state()));
+
+        // Fechada pela própria janela, sem pedido daqui.
         until(&mut screens, &mut reports, live).await;
         screens.watch(access(dir.path()), &me).unwrap();
         until(&mut screens, &mut reports, open).await;
@@ -1097,15 +1105,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn at_most_four_screens_are_watched() {
+    async fn at_most_four_screens_are_watched_besides_the_preview() {
         let dir = tempfile::tempdir().unwrap();
-        let (mut screens, _reports) = screens(dir.path());
-        // Sem ceder à task, nenhum processo chega a iniciar.
+        let (mut screens, mut reports) = screens(dir.path());
+        let [me] = own("v1", Some("t1"));
+        screens.sync(IN_CALL, true, std::slice::from_ref(&me), Some("ana"));
+        screens
+            .start_share(access(dir.path()), "tela".into())
+            .unwrap();
+        until(&mut screens, &mut reports, live).await;
+        screens.watch(access(dir.path()), &me).unwrap();
+        until(&mut screens, &mut reports, |s| !s.watching.is_empty()).await;
+        // Sem ceder às tasks daqui em diante, nenhum outro processo chega a iniciar.
         for user in ["a", "b", "c", "d", "a"] {
             screens
                 .watch(access(dir.path()), &person(user, Some("s")))
                 .unwrap();
         }
+        assert_eq!(screens.state().watching.len(), 5);
+        screens.watch(access(dir.path()), &me).unwrap();
         assert!(
             screens
                 .watch(access(dir.path()), &person("e", Some("s")))

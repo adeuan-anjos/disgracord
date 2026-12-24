@@ -109,11 +109,13 @@ impl Model {
         self.screen.watching.iter().any(|w| w.user_id == user_id)
     }
 
-    /// A própria tela só pode ser vista no computador que a compartilha.
+    /// A própria tela só pode ser vista no computador que a compartilha. Já
+    /// aberta, continua podendo ser fechada durante uma reconexão.
     pub fn can_watch(&self, person: &ParticipantState) -> bool {
         self.voice.in_voice
             && if self.is_own(&person.user_id) {
                 matches!(self.screen.share, ScreenShareStatus::Live { .. })
+                    || self.is_watching(&person.user_id)
             } else {
                 person.screen.is_some()
             }
@@ -346,6 +348,7 @@ mod tests {
     use super::*;
     use crate::store::tests::message;
     use disgracord_protocol::ScreenShare;
+    use disgracord_protocol::ipc::WatchedScreen;
     use jiff::civil::date;
 
     #[test]
@@ -489,6 +492,14 @@ mod tests {
         model.screen.share = ScreenShareStatus::Starting { problem: None };
         assert!(!model.can_watch(&shared("ana")));
         model.screen.share = ScreenShareStatus::Live { fps: 60, kbps: 1 };
+        assert!(model.can_watch(&shared("ana")));
+        // Reconectando com a prévia aberta.
+        model.screen.share = ScreenShareStatus::Starting { problem: None };
+        model.screen.watching.push(WatchedScreen {
+            user_id: "ana".into(),
+            live: true,
+            overloaded: false,
+        });
         assert!(model.can_watch(&shared("ana")));
     }
 
