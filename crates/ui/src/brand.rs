@@ -1,18 +1,23 @@
-//! O ícone da marca dentro da janela.
+//! O ícone da marca dentro da janela, e o do Google.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use coss_gpui::kit::{Img, RenderImage, Styled as _, Window, img, px};
+use coss_gpui::kit::{
+    App, DevicePixels, Img, RenderImage, Styled as _, SvgSize, Window, img, px, size,
+};
 use image::RgbaImage;
 use image::imageops::{FilterType, resize};
 
 const BRAND: &[u8] = include_bytes!("../../../assets/brand.png");
+const GOOGLE: &[u8] = include_bytes!("../../../assets/google.svg");
 
 thread_local! {
     /// Uma cópia por tamanho em pixels da tela.
     static SIZES: RefCell<HashMap<u32, Arc<RenderImage>>> = RefCell::default();
+    /// O do Google no último tamanho usado.
+    static GOOGLE_IMAGE: RefCell<Option<(u32, Arc<RenderImage>)>> = const { RefCell::new(None) };
 }
 
 /// A marca com `size` de lado. O GPUI reduz imagens sem mipmaps, o que
@@ -25,6 +30,29 @@ pub fn brand(size: f32, window: &Window) -> Img {
         }))
     });
     img(image).size(px(size)).flex_shrink_0()
+}
+
+/// O "G" nas cores originais (o `svg()` do GPUI é de uma cor só).
+pub fn google(side: f32, window: &Window, cx: &App) -> Img {
+    let pixels = (side * window.scale_factor()).round().max(1.) as u32;
+    let image = GOOGLE_IMAGE.with_borrow_mut(|cached| match cached {
+        Some((size, image)) if *size == pixels => Arc::clone(image),
+        _ => {
+            let image = google_image(pixels, cx);
+            *cached = Some((pixels, Arc::clone(&image)));
+            image
+        }
+    });
+    img(image).size(px(side)).flex_shrink_0()
+}
+
+fn google_image(pixels: u32, cx: &App) -> Arc<RenderImage> {
+    let renderer = cx.svg_renderer();
+    let side = DevicePixels(pixels as i32);
+    renderer
+        .parse_svg(GOOGLE)
+        .and_then(|svg| renderer.render_parsed(&svg, SvgSize::ExactSize(size(side, side))))
+        .expect("o logo embutido é um SVG válido")
 }
 
 fn scaled_bgra(size: u32) -> RgbaImage {

@@ -9,6 +9,7 @@ mod chat;
 mod clipboard;
 mod icons;
 mod ipc;
+mod jump;
 mod lifecycle;
 mod memory;
 mod model;

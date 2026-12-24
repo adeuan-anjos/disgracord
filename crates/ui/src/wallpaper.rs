@@ -4,8 +4,8 @@ use std::sync::{Arc, LazyLock};
 
 use coss_gpui::Theme;
 use coss_gpui::kit::{
-    Bounds, Corners, Div, Hsla, ParentElement as _, Pixels, RenderImage, Styled as _, canvas, div,
-    point, px, rgb, size, white,
+    Bounds, Corners, Div, Hsla, ParentElement as _, Pixels, RenderImage, Styled as _, Window,
+    canvas, div, point, px, rgb, size, white,
 };
 use coss_gpui::theme::{over, with_alpha};
 use image::RgbaImage;
@@ -76,6 +76,23 @@ fn cover_from_left(area: Bounds<Pixels>, width: f32, height: f32) -> Bounds<Pixe
         ),
         drawn,
     )
+}
+
+/// A arte sem o véu, centralizada e ampliada por `zoom`. O que passar da área
+/// tem de ser cortado pelo contêiner.
+pub fn paint_centered(area: Bounds<Pixels>, zoom: f32, window: &mut Window) {
+    let art = IMAGE.size(0);
+    let cover = cover_from_left(area, art.width.0 as f32, art.height.0 as f32);
+    let image = Bounds::centered_at(area.center(), cover.size.map(|side| side * zoom));
+    // Só falha se a textura não couber na placa de vídeo: fica sem a arte.
+    let _ = window.paint_image(
+        image,
+        image,
+        Corners::default(),
+        Arc::clone(&IMAGE),
+        0,
+        false,
+    );
 }
 
 fn scrim(theme: &Theme) -> Hsla {

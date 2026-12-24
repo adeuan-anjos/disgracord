@@ -181,6 +181,8 @@ impl Root {
             && self.restore_scroll.is_none()
             // Cobertas pela tela de alguém, ninguém as viu.
             && self.embedded.is_none()
+            // Nem durante a saída da tela de entrada.
+            && self.jump.is_none()
             && self.history.read(cx).scroll().at_bottom()
         {
             self.model.last_read_seq = last;

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use coss_gpui::kit::prelude::FluentBuilder as _;
 use coss_gpui::kit::{
-    AnyElement, App, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _,
+    AnyElement, App, AppContext as _, Context, Div, Entity, FontWeight, InteractiveElement as _,
     IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString, Styled as _, Subscription,
     Window, WindowControlArea, div, px, white,
 };
@@ -29,6 +29,7 @@ use crate::brand::brand;
 use crate::chat::{Attachment, History, PendingSend, Viewer};
 use crate::icons::{Glyph, glyph};
 use crate::ipc::{Daemon, Link};
+use crate::jump::{Jump, JumpEvent};
 use crate::lifecycle::{Grace, foreground_on_another_monitor, fullscreen_app_running};
 use crate::model::{Media, MediaMap, Model, capitalize};
 use crate::onboarding::Onboarding;
@@ -94,6 +95,8 @@ pub struct Root {
     pub viewer: Option<Viewer>,
 
     pub onboarding: Onboarding,
+    /// O fundo animado da tela de entrada, enquanto ela estiver à vista.
+    pub jump: Option<(Entity<Jump>, Subscription)>,
     pub settings: SettingsView,
     pub admin: Admin,
     pub screen_picker: ScreenPicker,
@@ -158,7 +161,10 @@ impl Root {
 
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(link) = links.recv().await {
-                let applied = this.update_in(cx, |this, window, cx| this.on_link(link, window, cx));
+                let applied = this.update_in(cx, |this, window, cx| {
+                    this.on_link(link, window, cx);
+                    this.update_jump(window, cx);
+                });
                 if applied.is_err() {
                     break;
                 }
@@ -198,6 +204,7 @@ impl Root {
             pending: VecDeque::new(),
             viewer: None,
             onboarding,
+            jump: None,
             settings,
             admin: Admin::new(cx),
             screen_picker: ScreenPicker::new(cx),
@@ -291,6 +298,45 @@ impl Root {
             Link::Offline(reason) => self.disconnected(LinkState::Offline(reason), window, cx),
         }
         cx.notify();
+    }
+
+    /// Começa, encerra ou descarta o salto conforme a tela de entrada aparece ou
+    /// dá lugar ao aplicativo.
+    fn update_jump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let online = matches!(self.link, LinkState::Online);
+        let login = online && self.model.account.is_none();
+        if let Some((jump, _)) = &self.jump {
+            let leaving = jump.read(cx).leaving();
+            if online && leaving != login {
+                return;
+            }
+            if online && !leaving && window.visibility().is_visible() && !cx.reduce_motion() {
+                jump.update(cx, |jump, cx| jump.leave(window, cx));
+                return;
+            }
+            self.end_jump(window, cx);
+        }
+        if login {
+            let jump = cx.new(|cx| Jump::new(window, cx));
+            let events = cx.subscribe_in(&jump, window, |this, jump, event, window, cx| {
+                match event {
+                    JumpEvent::Peak if !jump.read(cx).leaving() => this.focus_server(window, cx),
+                    JumpEvent::Peak => {}
+                    JumpEvent::Left => this.end_jump(window, cx),
+                }
+                cx.notify();
+            });
+            self.jump = Some((jump, events));
+            if cx.reduce_motion() {
+                self.focus_server(window, cx);
+            }
+        }
+    }
+
+    fn end_jump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((jump, _)) = self.jump.take() {
+            jump.update(cx, |jump, cx| jump.release(window, cx));
+        }
     }
 
     fn disconnected(&mut self, link: LinkState, window: &mut Window, cx: &mut Context<Self>) {
@@ -573,10 +619,52 @@ impl Root {
             )
     }
 
+    /// Na tela de entrada: só os botões da janela, e a barra inteira a arrasta.
+    fn login_title_bar(window: &Window, cx: &App) -> impl IntoElement + use<> {
+        div()
+            .id("title-bar")
+            .flex()
+            .justify_end()
+            .h(px(TITLE_BAR))
+            .window_control_area(WindowControlArea::Drag)
+            .child(window_controls(window, cx.theme(), TITLE_BAR))
+    }
+
+    /// A tela de entrada e a saída dela, que cobrem a janela.
+    fn login_layers(
+        &mut self,
+        jump: &Entity<Jump>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> [Div; 2] {
+        let content = self.onboarding_screen(jump, window, cx);
+        let (leaving, arrived) = (jump.read(cx).leaving(), jump.read(cx).arrived());
+        let screen = div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .child(jump.clone())
+            .children(content)
+            // O que está sumindo não recebe mais cliques.
+            .when(leaving, |this| {
+                this.child(div().absolute().inset_0().occlude())
+            });
+        let bar = div().absolute().top_0().left_0().right_0().map(|this| {
+            if arrived {
+                this.child(self.title_bar(window, cx))
+                    .child(Separator::horizontal())
+            } else {
+                this.child(Self::login_title_bar(window, cx))
+            }
+        });
+        [screen, bar]
+    }
+
     /// Ao lado do botão de minimizar.
     fn title_actions(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let dim = cx.theme().muted_foreground;
         row(8.)
+            .relative()
             .ml_auto()
             // Sem tampar a barra, o Windows trataria o clique como arraste.
             .occlude()
@@ -594,6 +682,10 @@ impl Root {
                 glyph(Glyph::Sliders, 16., dim),
                 cx.listener(|this, _, window, cx| this.open_settings(window, cx)),
             ))
+            // Só depois do fim da saída da tela de entrada.
+            .when(self.jump.is_some(), |this| {
+                this.child(div().absolute().inset_0().occlude())
+            })
     }
 
     fn update_banner(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
@@ -688,9 +780,11 @@ impl Render for Root {
         let theme = *cx.theme();
         let content = match self.link_screen(cx) {
             Some(screen) => screen,
-            None if self.model.account.is_none() => self.onboarding_screen(window, cx),
+            None if self.model.account.is_none() => div().into_any_element(),
             None => self.main_screen(window, cx),
         };
+        let jump = self.jump.as_ref().map(|(jump, _)| jump.clone());
+        let login = jump.map(|jump| self.login_layers(&jump, window, cx));
         let viewer = self.viewer_layer(window, cx);
         let online = matches!(self.link, LinkState::Online) && self.model.account.is_some();
         div()
@@ -714,17 +808,26 @@ impl Render for Root {
             }))
             // Coberta pelo visualizador, a barra não pode responder por baixo.
             .when(viewer.is_none(), |this| {
-                this.child(self.title_bar(window, cx))
+                if login.is_some() {
+                    // A barra vai por cima da tela de entrada.
+                    this.child(div().flex_shrink_0().h(px(TITLE_BAR)))
+                } else {
+                    this.child(self.title_bar(window, cx))
+                }
             })
             .child(Separator::horizontal())
             .child(div().flex_1().min_h_0().child(content))
-            .when(online, |this| {
+            // Um diálogo que ficou aberto passaria por cima da tela de entrada.
+            .when(online && self.jump.is_none(), |this| {
                 this.child(self.settings_dialog(cx))
                     .child(self.admin_dialog(cx))
                     .child(self.screen_dialog(cx))
             })
-            .children(self.confirm_dialog(cx))
+            .when(self.jump.is_none(), |this| {
+                this.children(self.confirm_dialog(cx))
+            })
             .children(viewer)
+            .children(login.into_iter().flatten())
             // Acima do compositor: um aviso de falha não pode cobrir o Enviar.
             .child(
                 div()
@@ -745,5 +848,92 @@ fn connection_label(connection: &ConnectionState) -> &'static str {
         ConnectionState::Reconnecting => "Reconectando...",
         ConnectionState::LoggedOut => "Desconectado",
         ConnectionState::Rejected { .. } => "Acesso recusado",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use disgracord_protocol::ipc::{AccountInfo, IPC_PROTOCOL_VERSION, IpcWelcome};
+    use gpui::{TestAppContext, WindowVisibility};
+
+    use super::*;
+
+    fn snapshot(signed_in: bool) -> DaemonSnapshot {
+        DaemonSnapshot {
+            account: signed_in.then(|| AccountInfo {
+                server_url: String::new(),
+                user_id: "ana".into(),
+                display_name: "Ana".into(),
+                bio: String::new(),
+                avatar_id: None,
+                role: disgracord_protocol::Role::User,
+            }),
+            ..DaemonSnapshot::default()
+        }
+    }
+
+    fn connected(signed_in: bool) -> Link {
+        Link::Connected(Box::new(IpcWelcome {
+            ipc_version: IPC_PROTOCOL_VERSION,
+            daemon_version: String::new(),
+            snapshot: snapshot(signed_in),
+        }))
+    }
+
+    fn changed(signed_in: bool) -> Link {
+        Link::Event(Box::new(IpcEvent::Snapshot(Box::new(snapshot(signed_in)))))
+    }
+
+    /// Sem simular nenhum quadro: só o relógio leva a saída até o fim.
+    #[gpui::test]
+    fn the_clock_ends_the_exit_and_frees_the_keyboard(cx: &mut TestAppContext) {
+        cx.update(coss_gpui::init);
+        let (daemon, _) = Daemon::recorded();
+        let (links, receiver) = async_channel::unbounded();
+        let (root, cx) = cx.add_window_view(|window, cx| Root::new(daemon, receiver, window, cx));
+        let leaving = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            root.read_with(cx, |root, cx| {
+                (root.jump.as_ref()).map(|(jump, _)| jump.read(cx).leaving())
+            })
+        };
+        let wait = |cx: &mut gpui::VisualTestContext, ms| {
+            cx.executor().advance_clock(Duration::from_millis(ms));
+        };
+        // Já conectado: direto ao aplicativo.
+        links.try_send(connected(true)).unwrap();
+        assert_eq!(leaving(cx), None);
+        // Ao sair da conta, a entrada; depois, o cruzeiro, sem fim.
+        links.try_send(changed(false)).unwrap();
+        assert_eq!(leaving(cx), Some(false));
+        wait(cx, 60_000);
+        assert_eq!(leaving(cx), Some(false));
+
+        links.try_send(changed(true)).unwrap();
+        assert_eq!(leaving(cx), Some(true));
+        let composer = root.read_with(cx, |root, _| root.composer.clone());
+        let typed = |cx: &mut gpui::VisualTestContext, key| {
+            composer.update_in(cx, |composer, window, cx| composer.focus(window, cx));
+            cx.simulate_keystrokes(key);
+            composer.read_with(cx, |composer, _| composer.text())
+        };
+        wait(cx, 3_700);
+        assert_eq!(leaving(cx), Some(true));
+        assert_eq!(typed(cx, "a"), "");
+        wait(cx, 100);
+        assert_eq!(leaving(cx), None);
+        assert_eq!(typed(cx, "b"), "b");
+
+        // Escondida, a janela troca direto. Sem o serviço, o efeito acaba.
+        let window = cx.update(|window, _| window.window_handle());
+        links.try_send(changed(false)).unwrap();
+        assert_eq!(leaving(cx), Some(false));
+        cx.simulate_window_visibility_change(window, WindowVisibility::Hidden);
+        links.try_send(changed(true)).unwrap();
+        assert_eq!(leaving(cx), None);
+        links.try_send(changed(false)).unwrap();
+        assert_eq!(leaving(cx), Some(false));
+        links.try_send(Link::Offline("caiu".into())).unwrap();
+        assert_eq!(leaving(cx), None);
     }
 }
