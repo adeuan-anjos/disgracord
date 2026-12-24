@@ -136,8 +136,8 @@ export default {
       // Encerra só esta sessão; as de outros computadores continuam
       if (request.method === "POST" && url.pathname === "/api/logout") {
         await endSession(auth, session.token);
-        const screens = await stub.endLoginSession(session.id);
-        ctx.waitUntil(closeSessions(env, screens, "leave"));
+        const closed = await stub.endLoginSession(user.user_id, session.id);
+        ctx.waitUntil(closeSessions(env, closed, "leave"));
         return json({ ok: true });
       }
 
@@ -275,11 +275,11 @@ export default {
           return json({ error: "invalid_publish_payload" }, 400);
         }
 
-        const session = await createSfuSession(sfu.appId, sfu.appSecret);
+        const created = await createSfuSession(sfu.appId, sfu.appSecret);
         const published = await publishLocalTrack(
           sfu.appId,
           sfu.appSecret,
-          session.sessionId,
+          created.sessionId,
           body.track_name,
           body.mid,
           body.offer,
@@ -302,26 +302,23 @@ export default {
 
         const { accepted, replaced } = await stub.registerVoiceSession(
           user.user_id,
-          session.sessionId,
+          session.id,
+          created.sessionId,
           body.track_name,
           body.mid,
           body.muted === true,
           body.deafened === true,
         );
         if (!accepted) {
-          // Revogado enquanto o SFU publicava: a track recém-criada não pode ficar ativa.
-          await closeSessionTracks(env, session.sessionId, [body.mid], "revoked");
+          // Revogado ou deslogado enquanto o SFU publicava: a track nova não pode ficar ativa.
+          await closeSessionTracks(env, created.sessionId, [body.mid], "revoked");
           return json({ error: "unauthorized" }, 401);
         }
-        if (replaced) {
-          // Não atrasa a resposta: o cliente ainda precisa concluir ICE/DTLS.
-          ctx.waitUntil(
-            closeSessionTracks(env, replaced.sfuSessionId, replaced.mids, "replaced"),
-          );
-        }
+        // Não atrasa a resposta: o cliente ainda precisa concluir ICE/DTLS.
+        ctx.waitUntil(closeSessions(env, replaced, "replaced"));
 
         return json({
-          session_id: session.sessionId,
+          session_id: created.sessionId,
           track_name: body.track_name,
           answer: published.sessionDescription,
         });

@@ -42,6 +42,15 @@ export function authOptions(
       // Com assinatura obrigatória, um vazamento do D1 não basta para usar as sessões.
       bearer({ requireSignature: true }),
     ],
+    user: {
+      // O e-mail é único no banco. Se o do Google mudou para o de outro usuário, atualizá-lo
+      // daria erro 500; com a recusa, o Better Auth volta ao aplicativo com um erro.
+      validateUserInfo: async ({ user, source }, { context }) => {
+        if (source.action !== "sign-in" || !user.email) return;
+        const owner = await context.internalAdapter.findUserByEmail(user.email);
+        if (owner && owner.user.id !== user.id) return { error: "email_taken" };
+      },
+    },
     session: { expiresIn: SESSION_TTL_SECONDS, updateAge: SESSION_REFRESH_SECONDS },
     account: {
       // A identidade é o `sub` do Google; e-mail igual nunca une duas contas.

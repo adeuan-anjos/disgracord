@@ -65,9 +65,25 @@ async function assertClosed(...ids: string[]) {
   assert.deepEqual(ids.filter((id) => open.get(id)!.size > 0), []);
 }
 
-async function screenOf(userId: string) {
+const storage = (): Promise<any> =>
+  worker.getDurableObjectStorage("ROOM_DO", { name: "squad-v1" });
+
+async function participant(userId: string) {
   const participants = await (await room()).buildParticipants();
-  return participants.find((p: any) => p.user_id === userId).screen;
+  return participants.find((p: any) => p.user_id === userId);
+}
+
+/** Simula o fim da espera de 45 s: vence o que já está marcado e dispara o alarm. */
+async function expireDisconnected(token: string) {
+  for (const table of ["voice_sessions", "screen_views"]) {
+    await (await storage()).exec(`UPDATE ${table} SET disconnected_at = 0 WHERE disconnected_at IS NOT NULL`);
+  }
+  // Enviar uma mensagem reagenda o alarm, que dispara na hora para o que já venceu.
+  await api(token, "POST", "/api/messages", { body: "oi" });
+}
+
+async function screenOf(userId: string) {
+  return (await participant(userId)).screen;
 }
 
 test("publicar, assistir, renegociar e parar", async () => {
@@ -138,7 +154,10 @@ test("reconexão da voz preserva a tela; sair, logout e revogação encerram", a
 
   // Sair da voz enquanto o SFU publica: a track nova é recusada e fechada.
   await joinVoice(caio.token);
-  duringTracksNew = async () => (await room()).clearVoiceSession(caio.user.user_id);
+  const [voice] = await (await storage()).exec(
+    `SELECT auth_session_id AS login FROM voice_sessions WHERE user_id = '${caio.user.user_id}'`,
+  );
+  duringTracksNew = async () => (await room()).clearVoiceSession(caio.user.user_id, voice.login);
   assert.deepEqual(await publish(caio.token), { status: 409, body: { error: "not_in_voice" } });
   await assertClosed(`sfu-${sessions}`);
 
@@ -152,25 +171,82 @@ test("reconexão da voz preserva a tela; sair, logout e revogação encerram", a
   await assertClosed(dudaShare.body.session_id);
 });
 
-test("sessão fantasma encerra a tela e as recepções", async () => {
+test("queda do socket marca e expira a tela e as recepções", async () => {
   const [enzo, fabi] = [await login(person("enzo")), await login(person("fabi"))];
+  const enzoWs = (await connect(enzo.token)).ws;
+  const fabiWs = (await connect(fabi.token)).ws;
   await joinVoice(enzo.token);
   const share = await publish(enzo.token);
   const view = await watch(fabi.token, enzo.user.user_id);
-  const storage = await worker.getDurableObjectStorage("ROOM_DO", { name: "squad-v1" });
-
-  // Enviar uma mensagem reagenda o alarm, que dispara na hora para o que já venceu.
-  const fireAlarm = () => api(fabi.token, "POST", "/api/messages", { body: "oi" });
+  const marked = async (table: string, userId: string) => {
+    for (let i = 0; i < 100; i++) {
+      const [row] = await (await storage()).exec(
+        `SELECT disconnected_at AS at FROM ${table} WHERE user_id = '${userId}'`,
+      );
+      if (row.at !== null) return;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.fail(`${table} sem disconnected_at`);
+  };
 
   // Quem só assiste e some perde a recepção, sem afetar quem compartilha.
-  await storage.exec("UPDATE screen_views SET disconnected_at = 0");
-  await fireAlarm();
+  fabiWs.close();
+  await marked("screen_views", fabi.user.user_id);
+  await expireDisconnected(fabi.token);
   await assertClosed(view.body.session_id);
   assert.notEqual(await screenOf(enzo.user.user_id), null);
 
-  const second = await watch(fabi.token, enzo.user.user_id);
-  await storage.exec(`UPDATE voice_sessions SET disconnected_at = 0 WHERE user_id = '${enzo.user.user_id}'`);
-  await fireAlarm();
-  await assertClosed(share.body.session_id, second.body.session_id);
+  enzoWs.close();
+  await marked("voice_sessions", enzo.user.user_id);
+  await expireDisconnected(fabi.token);
+  await assertClosed(share.body.session_id);
   assert.equal(await screenOf(enzo.user.user_id), null);
+});
+
+test("dois logins da mesma conta", async () => {
+  const [pc1, pc2] = [await login(person("gabi")), await login(person("gabi"))];
+  const id = pc1.user.user_id;
+  const [ws1, ws2] = [await connect(pc1.token), await connect(pc2.token)];
+  const voice1 = await joinVoice(pc1.token);
+  const share1 = await publish(pc1.token);
+
+  // O ocioso não derruba nem altera a voz do ativo.
+  ws2.ws.send(JSON.stringify({ type: "voice_leave" }));
+  ws2.ws.send(JSON.stringify({ type: "voice_state", muted: true, deafened: true }));
+  ws2.ws.send(JSON.stringify({ type: "voice_published", sfu_session_id: voice1, track_name: "mic" }));
+  await ws2.next((m) => m.code === "session_not_owned");
+  const before = await participant(id);
+  assert.deepEqual(
+    [before.sfu_session_id, before.muted, before.screen.session_id],
+    [voice1, false, share1.body.session_id],
+  );
+  assert.equal((await publish(pc2.token)).body.error, "not_in_voice");
+
+  // Assumir a voz avisa o outro e encerra a tela dele.
+  const voice2 = await joinVoice(pc2.token);
+  await ws1.next((m) => m.type === "error" && m.code === "voice_replaced");
+  await assertClosed(voice1, share1.body.session_id);
+  assert.equal(ws2.received.some((m) => m.code === "voice_replaced"), false);
+
+  // A queda do ativo expira mesmo com o ocioso conectado.
+  ws2.ws.close();
+  for (let i = 0; i < 100 && open.get(voice2)!.size > 0; i++) {
+    await expireDisconnected(pc1.token);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  await assertClosed(voice2);
+  assert.equal((await participant(id)).in_voice, false);
+  ws1.ws.close();
+});
+
+test("revogação fecha o WebSocket", async () => {
+  const [admin, hugo] = [await login(person("admin")), await login(person("hugo"))];
+  const { ws, next } = await connect(hugo.token);
+  // Como o cliente real. Sem nenhuma mensagem, o workerd local não conclui o fechamento.
+  ws.send(JSON.stringify({ type: "hello", protocol_version: 2, client_version: "test" }));
+  await next((m) => m.type === "welcome");
+  const closed = new Promise<any>((resolve) => (ws.onclose = resolve));
+  const target = { user_id: hugo.user.user_id };
+  assert.equal((await api(admin.token, "POST", "/api/admin/revoke", target)).status, 200);
+  assert.equal((await closed).code, 4003);
 });

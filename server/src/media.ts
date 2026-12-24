@@ -4,7 +4,9 @@ import type { Env, MediaUpload } from "./room_do.ts";
 
 const MAX_MEDIA_BYTES = 8 * 1024 * 1024;
 const MAX_AVATAR_BYTES = 1024 * 1024;
-const MAX_DIMENSION = 8192;
+const MAX_MEDIA_DIMENSION = 8192;
+/** Aparece sempre pequeno: um maior só gastaria memória de quem o decodifica. */
+const MAX_AVATAR_DIMENSION = 1024;
 const MEDIA_ID_PATTERN = /^[A-Za-z0-9_-]{16,32}$/;
 
 interface Dimensions {
@@ -75,11 +77,16 @@ const IMAGE_READERS: Record<string, (data: Uint8Array, view: DataView) => Dimens
   "image/webp": webpDimensions,
 };
 
-function declaredDimension(request: Request, url: URL, name: "width" | "height"): number | null {
+function declaredDimension(
+  request: Request,
+  url: URL,
+  name: "width" | "height",
+  max: number,
+): number | null {
   const raw = request.headers.get(`X-Media-${name}`) ?? url.searchParams.get(name) ?? "";
   if (!/^\d{1,4}$/.test(raw)) return null;
   const value = Number(raw);
-  return value >= 1 && value <= MAX_DIMENSION ? value : null;
+  return value >= 1 && value <= max ? value : null;
 }
 
 interface UploadedImage {
@@ -94,13 +101,14 @@ async function readImage(
   request: Request,
   url: URL,
   maxBytes: number,
+  maxDimension: number,
 ): Promise<UploadedImage | Response> {
   const mime = (request.headers.get("Content-Type") ?? "").trim().toLowerCase();
   const readDimensions = Object.hasOwn(IMAGE_READERS, mime) ? IMAGE_READERS[mime] : undefined;
   if (!readDimensions) return Response.json({ error: "unsupported_media_type" }, { status: 415 });
 
-  const width = declaredDimension(request, url, "width");
-  const height = declaredDimension(request, url, "height");
+  const width = declaredDimension(request, url, "width", maxDimension);
+  const height = declaredDimension(request, url, "height", maxDimension);
   if (width === null || height === null) {
     return Response.json({ error: "invalid_dimensions" }, { status: 400 });
   }
@@ -130,7 +138,7 @@ export async function uploadMedia(
   env: Env,
   register: (media: MediaUpload) => Promise<boolean>,
 ): Promise<Response> {
-  const image = await readImage(request, url, MAX_MEDIA_BYTES);
+  const image = await readImage(request, url, MAX_MEDIA_BYTES, MAX_MEDIA_DIMENSION);
   if (image instanceof Response) return image;
   const { data, mime, width, height } = image;
 
@@ -162,7 +170,7 @@ export async function uploadAvatar<T>(
   env: Env,
   assign: (avatarId: string) => Promise<T | null>,
 ): Promise<T | Response> {
-  const image = await readImage(request, url, MAX_AVATAR_BYTES);
+  const image = await readImage(request, url, MAX_AVATAR_BYTES, MAX_AVATAR_DIMENSION);
   if (image instanceof Response) return image;
 
   const avatarId = randomBase64Url(18);

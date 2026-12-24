@@ -23,6 +23,7 @@ test("migração do banco antigo", async () => {
   const storage = await worker.getDurableObjectStorage("ROOM_DO", { name: "squad-v1" });
   await storage.exec("CREATE TABLE users (user_id TEXT)");
   await storage.exec("CREATE TABLE invites (code_hash TEXT)");
+  await storage.exec("ALTER TABLE voice_sessions DROP COLUMN auth_session_id");
   await storage.exec(
     `INSERT INTO voice_sessions (user_id, sfu_session_id, track_name, updated_at)
      VALUES ('u_antigo', 's', 't', 0)`,
@@ -66,7 +67,7 @@ test("papel, revogação e restauração", async () => {
   const target = { user_id: ana.user.user_id };
   assert.equal((await api(admin.token, "POST", "/api/admin/revoke", target)).status, 200);
   assert.equal((await api(ana.token, "GET", "/api/me")).status, 401);
-  assert.equal((await exchange(pending.code!, pending.verifier)).status, 403);
+  assert.equal((await exchange(pending.code!, pending.verifier)).status, 400);
   assert.equal((await browserLogin(person("ana"))).error, "revoked");
 
   assert.equal((await api(admin.token, "POST", "/api/admin/restore", target)).status, 200);
