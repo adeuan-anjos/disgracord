@@ -342,9 +342,14 @@ fn declare_color(sps: &[u8]) -> Option<Vec<u8>> {
     out.ue(references.max(1));
     out.bits(1, 1);
 
-    let mut nal = Vec::with_capacity(out.data.len() + 4);
+    Some(protect(&out.data))
+}
+
+/// Põe os bytes de prevenção de emulação: dados nunca podem parecer um start code.
+fn protect(rbsp: &[u8]) -> Vec<u8> {
+    let mut nal = Vec::with_capacity(rbsp.len() + 4);
     let mut zeros = 0;
-    for byte in out.data {
+    for &byte in rbsp {
         if zeros >= 2 && byte <= 3 {
             nal.push(3);
             zeros = 0;
@@ -352,15 +357,15 @@ fn declare_color(sps: &[u8]) -> Option<Vec<u8>> {
         zeros = if byte == 0 { zeros + 1 } else { 0 };
         nal.push(byte);
     }
-    Some(nal)
+    nal
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// SPS High 1920x1080 sem VUI, montado campo a campo.
-    fn plain_sps() -> Vec<u8> {
+    /// SPS High 1920x1080, campo a campo, até antes do indicador de VUI.
+    fn sps_until_vui() -> BitWriter {
         let mut w = BitWriter::default();
         for byte in [0x67, 100, 0, 42] {
             w.bits(byte, 8);
@@ -379,9 +384,61 @@ mod tests {
         for value in [0, 0, 0, 4] {
             w.ue(value);
         }
+        w
+    }
+
+    fn plain_sps() -> Vec<u8> {
+        let mut w = sps_until_vui();
+        w.bits(0b01, 2);
+        protect(&w.data)
+    }
+
+    /// Escreve a VUI entre a cor e a restrição final: base de tempo e HRD, ou nada.
+    fn timing_and_hrd(w: &mut BitWriter, present: bool) {
         w.bits(0, 1);
+        w.bits(present.into(), 1);
+        if present {
+            w.bits(1, 32);
+            w.bits(120, 32);
+            w.bits(1, 1);
+        }
+        w.bits(present.into(), 1);
+        if present {
+            // Um buffer: escalas, taxa, tamanho, CBR e quatro comprimentos de campo.
+            w.ue(0);
+            w.bits(0x46, 8);
+            w.ue(7811);
+            w.ue(1562);
+            w.bits(1, 1);
+            w.bits(0b10111_10111_00101_11000, 20);
+        }
+        w.bits(0, 1);
+        if present {
+            w.bits(1, 1);
+        }
+        w.bits(present.into(), 1);
+    }
+
+    /// O que `declare_color` deve produzir, escrito à parte com os valores da norma.
+    fn expected_sps(aspect: bool, hrd: bool) -> Vec<u8> {
+        let mut w = sps_until_vui();
         w.bits(1, 1);
-        w.data
+        w.bits(aspect.into(), 1);
+        if aspect {
+            w.bits(1, 8);
+        }
+        w.bits(0, 1);
+        // Sinal presente, formato 5, faixa limitada (0), cor presente, BT.709 (1, 1, 1).
+        w.bits(0b11_0101, 6);
+        w.bits(0x01_01_01, 24);
+        timing_and_hrd(&mut w, hrd);
+        // Restrição presente, vetores livres, 0, 0, 16, 16, nenhum reordenado, 1 no buffer.
+        w.bits(0b11, 2);
+        for value in [0, 0, 16, 16, 0, 1] {
+            w.ue(value);
+        }
+        w.bits(1, 1);
+        protect(&w.data)
     }
 
     #[test]
@@ -425,5 +482,28 @@ mod tests {
         // desalinhado, o resultado mudaria.
         assert_eq!(declare_color(&once).unwrap(), once);
         assert_eq!(declare_color(&[0x67, 100]), None);
+    }
+
+    #[test]
+    fn declares_limited_bt709_and_keeps_timing_and_hrd() {
+        assert_eq!(
+            declare_color(&plain_sps()).unwrap(),
+            expected_sps(false, false)
+        );
+
+        // Encoder que declara o contrário (faixa completa, BT.601) e traz HRD.
+        let mut w = sps_until_vui();
+        w.bits(0b11, 2);
+        w.bits(1, 8);
+        w.bits(0, 1);
+        w.bits(0b11_0111, 6);
+        w.bits(0x06_06_06, 24);
+        timing_and_hrd(&mut w, true);
+        w.bits(0, 1);
+        w.bits(1, 1);
+        assert_eq!(
+            declare_color(&protect(&w.data)).unwrap(),
+            expected_sps(true, true)
+        );
     }
 }

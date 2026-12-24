@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use windows::Win32::Foundation::{E_NOTIMPL, HANDLE, LUID};
@@ -16,7 +16,7 @@ use windows::Win32::System::Variant::VARIANT;
 use windows::core::{GUID, Interface, PWSTR, Ref, implement};
 
 use crate::bitstream::Normalizer;
-use crate::gpu::{Adapter, Gpu, VENDOR_AMD};
+use crate::gpu::{Adapter, Gpu, VENDOR_AMD, VENDOR_NVIDIA};
 use crate::platform::Event;
 use crate::{FPS, HEIGHT, VideoFrame, WIDTH};
 
@@ -26,6 +26,8 @@ const GOP: u32 = FPS * 600;
 /// Tamanho do buffer do controle de taxa, em quadros médios. É o teto de um quadro-chave:
 /// pequeno para não represar a rede, sem deixá-lo borrado demais.
 const VBV_FRAMES: u32 = 6;
+/// Bem acima da latência com a GPU cheia (~50 ms no pior caso medido).
+const STUCK_AFTER: Duration = Duration::from_secs(2);
 
 /// Resultado assíncrono à espera da thread do encoder.
 struct Pending(IMFAsyncResult);
@@ -78,6 +80,9 @@ pub(crate) struct Encoder {
     in_flight: VecDeque<InFlight>,
     /// Entradas que o encoder já pediu e ainda não recebeu.
     requests: u32,
+    /// Último sinal de vida do encoder.
+    progress: Instant,
+    honors_min_qp: bool,
     pub name: String,
 }
 
@@ -148,13 +153,33 @@ impl Encoder {
 
             let api: ICodecAPI = mft.cast()?;
             // As propriedades vêm antes dos tipos: depois deles vários encoders as ignoram.
-            configure(&api, adapter, bitrate)?;
+            let b_frames_off = configure(&api, adapter, bitrate)?;
 
             let output = media_type(MFVideoFormat_H264)?;
             output.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
-            output.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
-            mft.SetOutputType(0, &output, 0)
-                .context("formato de saída recusado")?;
+            // Sem a propriedade que desliga os quadros B (NVIDIA), pede o perfil que os proíbe:
+            // Constrained High é o High sem quadros B nem entrelaçamento.
+            let profiles = if b_frames_off {
+                [
+                    eAVEncH264VProfile_High,
+                    eAVEncH264VProfile_UCConstrainedHigh,
+                ]
+            } else {
+                [
+                    eAVEncH264VProfile_UCConstrainedHigh,
+                    eAVEncH264VProfile_High,
+                ]
+            };
+            let mut accepted = Ok(());
+            for profile in profiles {
+                output.SetUINT32(&MF_MT_MPEG2_PROFILE, profile.0 as u32)?;
+                accepted = mft.SetOutputType(0, &output, 0);
+                if accepted.is_ok() {
+                    tracing::debug!(perfil = profile.0, "perfil H.264 aceito");
+                    break;
+                }
+            }
+            accepted.context("formato de saída recusado")?;
             mft.SetInputType(0, &media_type(MFVideoFormat_NV12)?, 0)
                 .context("formato de entrada recusado")?;
 
@@ -177,6 +202,8 @@ impl Encoder {
                 normalizer,
                 in_flight: VecDeque::new(),
                 requests: 0,
+                progress: Instant::now(),
+                honors_min_qp: adapter.vendor != VENDOR_NVIDIA,
                 name,
                 mft,
             };
@@ -198,6 +225,17 @@ impl Encoder {
 
     pub fn wants_input(&self) -> bool {
         self.requests > 0
+    }
+
+    /// O encoder tem trabalho a fazer e não dá sinal há tempo demais?
+    pub fn is_stuck(&self, now: Instant) -> bool {
+        let owes = !self.in_flight.is_empty() || self.requests == 0;
+        owes && now.duration_since(self.progress) > STUCK_AFTER
+    }
+
+    /// O driver da NVIDIA aceita o QP mínimo e o ignora; a taxa dele não precisa disso.
+    pub fn honors_min_qp(&self) -> bool {
+        self.honors_min_qp
     }
 
     /// A textura `slot` ainda está sendo lida pelo encoder?
@@ -272,6 +310,7 @@ impl Encoder {
         // SAFETY: evento vivo.
         let (kind, status) = unsafe { (event.GetType()?, event.GetStatus()?) };
         status.ok().context("o encoder relatou uma falha")?;
+        self.progress = Instant::now();
         if kind == METransformNeedInput.0 as u32 {
             self.requests += 1;
         } else if kind == METransformHaveOutput.0 as u32
@@ -317,14 +356,7 @@ impl Encoder {
             buffer.Unlock()?;
             (sample.GetSampleTime()?, normalized)
         };
-        // Sem quadros B a saída segue a ordem da entrada; o que ficou para trás foi
-        // descartado pelo encoder.
-        while self.in_flight.front().is_some_and(|f| f.time < time) {
-            self.in_flight.pop_front();
-        }
-        let Some(source) = self.in_flight.pop_front() else {
-            bail!("o encoder devolveu um quadro desconhecido");
-        };
+        let source = take_source(&mut self.in_flight, time)?;
         Ok(normalized.map(|(data, keyframe)| Encoded {
             frame: VideoFrame {
                 data,
@@ -366,8 +398,43 @@ impl Drop for Encoder {
             let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
             let _ = self.activate.ShutdownObject();
         }
+        // O cancelamento chega como um último resultado, que segura o callback, que segura
+        // esta caixa: sem esvaziá-la, o conjunto nunca seria liberado.
+        *self.mailbox.result.lock().expect("lock") = None;
     }
 }
+
+/// Entrada que deu origem à saída com horário `time`.
+///
+/// A saída tem de seguir a ordem da entrada. Entradas puladas foram descartadas pelo
+/// encoder; uma que volta depois disso indica quadros B, que atrasariam a imagem e cujos
+/// horários a transmissão não sabe representar.
+fn take_source(in_flight: &mut VecDeque<InFlight>, time: i64) -> Result<InFlight> {
+    while let Some(frame) = in_flight.pop_front() {
+        if frame.time == time {
+            return Ok(frame);
+        }
+        if frame.time > time {
+            break;
+        }
+    }
+    Err(anyhow!(EncoderFault(
+        "o encoder da placa de vídeo entrega quadros fora de ordem (quadros B); \
+         atualize o driver ou escolha outra placa"
+    )))
+}
+
+/// Defeito do encoder que repetir não conserta.
+#[derive(Debug)]
+pub(crate) struct EncoderFault(pub &'static str);
+
+impl std::fmt::Display for EncoderFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for EncoderFault {}
 
 /// Encoders H.264 de hardware do adaptador, achados pelo LUID.
 fn find(adapter: &Adapter) -> Result<Vec<IMFActivate>> {
@@ -412,8 +479,9 @@ fn low_latency_mode(adapter: &Adapter) -> bool {
 }
 
 /// Propriedades do encoder. Só taxa constante e bitrate são obrigatórias: o resto melhora
-/// latência ou qualidade, e cada fabricante aceita um subconjunto.
-fn configure(api: &ICodecAPI, adapter: &Adapter, bitrate: u32) -> Result<()> {
+/// latência ou qualidade, e cada fabricante aceita um subconjunto. Devolve se os quadros B
+/// foram desligados.
+fn configure(api: &ICodecAPI, adapter: &Adapter, bitrate: u32) -> Result<bool> {
     set(
         api,
         &CODECAPI_AVEncCommonRateControlMode,
@@ -423,7 +491,7 @@ fn configure(api: &ICodecAPI, adapter: &Adapter, bitrate: u32) -> Result<()> {
     set(api, &CODECAPI_AVEncCommonMeanBitRate, bitrate).context("taxa recusada")?;
     optional(api, &CODECAPI_AVEncCommonBufferSize, vbv_size(bitrate));
     optional(api, &CODECAPI_AVEncMPVGOPSize, GOP);
-    optional(api, &CODECAPI_AVEncMPVDefaultBPictureCount, 0u32);
+    let b_frames_off = optional(api, &CODECAPI_AVEncMPVDefaultBPictureCount, 0u32);
     if low_latency_mode(adapter) {
         optional(api, &CODECAPI_AVLowLatencyMode, true);
     }
@@ -433,12 +501,13 @@ fn configure(api: &ICodecAPI, adapter: &Adapter, bitrate: u32) -> Result<()> {
         // predefinição rápida mantém a cadência. A NVIDIA fica no padrão do driver.
         optional(api, &CODECAPI_AVEncCommonQualityVsSpeed, 0u32);
     }
-    Ok(())
+    Ok(b_frames_off)
 }
 
-/// Capacidade do buffer do controle de taxa.
+/// Capacidade do buffer do controle de taxa, em bytes (é a unidade no H.264, embora parte da
+/// documentação fale em bits).
 fn vbv_size(bitrate: u32) -> u32 {
-    bitrate / FPS * VBV_FRAMES
+    bitrate / FPS * VBV_FRAMES / 8
 }
 
 fn set(api: &ICodecAPI, key: &GUID, value: impl Into<VARIANT>) -> windows::core::Result<()> {
@@ -446,13 +515,16 @@ fn set(api: &ICodecAPI, key: &GUID, value: impl Into<VARIANT>) -> windows::core:
     unsafe { api.SetValue(key, &value.into()) }
 }
 
-fn optional(api: &ICodecAPI, key: &GUID, value: impl Into<VARIANT>) {
+/// Devolve se o encoder aceitou.
+fn optional(api: &ICodecAPI, key: &GUID, value: impl Into<VARIANT>) -> bool {
     // SAFETY: chave válida; `IsSupported` devolve S_FALSE (ou erro) quando não há suporte.
     let supported = unsafe { api.IsSupported(key) }.is_ok();
     let result = supported.then(|| set(api, key, value));
-    if !matches!(result, Some(Ok(()))) {
+    let accepted = matches!(result, Some(Ok(())));
+    if !accepted {
         tracing::debug!(?key, ?result, "propriedade opcional ignorada pelo encoder");
     }
+    accepted
 }
 
 /// Tipo de mídia 1080p60 progressivo com a cor declarada.
@@ -513,4 +585,34 @@ fn friendly_name(activate: &IMFActivate) -> String {
 fn vendor(activate: &IMFActivate) -> Option<u32> {
     let text = string(activate, &MFT_ENUM_HARDWARE_VENDOR_ID_Attribute)?;
     u32::from_str_radix(text.strip_prefix("VEN_")?, 16).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reordered_output_is_an_error_and_dropped_input_is_not() {
+        let now = Instant::now();
+        let queue = |times: &[i64]| -> VecDeque<InFlight> {
+            let frame = |&time| InFlight {
+                time,
+                slot: time as usize,
+                captured_at: now,
+                submitted: now,
+            };
+            times.iter().map(frame).collect()
+        };
+        let mut frames = queue(&[0, 1, 2, 3]);
+        assert_eq!(take_source(&mut frames, 0).unwrap().slot, 0);
+        assert_eq!(take_source(&mut frames, 2).unwrap().slot, 2);
+        assert_eq!(take_source(&mut frames, 3).unwrap().slot, 3);
+        // Ordem de decodificação com um quadro B: 0, 2, 1.
+        for rest in [&[1, 2][..], &[1, 2, 3]] {
+            let mut frames = queue(rest);
+            assert_eq!(take_source(&mut frames, 2).unwrap().slot, 2);
+            let error = take_source(&mut frames, 1).err().unwrap();
+            assert!(error.is::<EncoderFault>());
+        }
+    }
 }

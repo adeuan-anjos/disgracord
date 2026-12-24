@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Gdi::HMONITOR;
 
 use crate::cadence::{Pacer, Tick};
 use crate::capture::{Capture, CapturedFrame};
-use crate::encoder::{Encoded, Encoder};
+use crate::encoder::{Encoded, Encoder, EncoderFault};
 use crate::governor::Governor;
 use crate::gpu::{self, Adapter, Gpu, VideoProcessor};
 use crate::platform::{CaptureThread, Event, MediaRuntime, Timer, wait_any};
@@ -32,6 +32,12 @@ const CHANNEL_FRAMES: usize = 15;
 const SLOTS: usize = 6;
 /// Tentativas de recriar tudo após perder a GPU (o driver leva alguns segundos para voltar).
 const REBUILD_ATTEMPTS: u32 = 20;
+/// Destas, quantas insistem na mesma placa antes de aceitar outra.
+const SAME_ADAPTER_ATTEMPTS: u32 = 10;
+/// Depois de tanto tempo no ar, uma falha nova não é continuação da anterior.
+const STABLE_AFTER: Duration = Duration::from_secs(30);
+/// Espera pela primeira imagem antes de transmitir preto.
+const FIRST_IMAGE_WAIT: Duration = Duration::from_millis(300);
 const REBUILD_WAIT: Duration = Duration::from_millis(500);
 /// Intervalo mínimo entre quadros-chave pedidos: vários espectadores pedindo juntos, ou um
 /// consumidor travado, não podem transformar o vídeo numa sequência deles.
@@ -255,18 +261,26 @@ fn run(
     let mut pacer = None;
     let mut started = false;
     let mut failures = 0;
+    let mut lost = false;
+    // Pelo nome, porque o LUID muda quando o driver reinicia.
+    let mut home: Option<String> = None;
     let end = loop {
-        let result = Pipeline::build(config, bitrate).and_then(|mut pipeline| {
+        let same = home
+            .as_deref()
+            .filter(|_| lost && failures <= SAME_ADAPTER_ATTEMPTS);
+        let result = Pipeline::build(config, bitrate, same).and_then(|mut pipeline| {
+            home = Some(pipeline.adapter.clone());
             if !started {
                 started = true;
                 let _ = ready.send(Ok(()));
             }
             // A grade de tempo é uma só, mesmo se o encoder for recriado no meio.
             let pacer = pacer.get_or_insert_with(|| Pacer::new(Instant::now(), FPS));
-            let before = control.stats.lock().expect("lock").totals.frames;
+            let since = Instant::now();
             let exit = pipeline.run(control, pacer, &mut outlet, &mut bitrate);
-            if control.stats.lock().expect("lock").totals.frames > before {
+            if since.elapsed() >= STABLE_AFTER {
                 failures = 0;
+                lost = false;
             }
             // Um encoder que falha com a GPU perdida nem sempre devolve o código certo.
             exit.map_err(|error| match pipeline.gpu.is_lost() {
@@ -286,14 +300,22 @@ fn run(
             let _ = ready.send(Err(error));
             break ShareEnd::Failed(String::new());
         }
-        if !sources::exists(config.source) {
-            break ShareEnd::SourceClosed;
-        }
         failures += 1;
         tracing::warn!(failures, "captura interrompida: {error:#}");
-        let lost = error.downcast_ref::<DeviceLost>().is_some() || gpu::is_device_lost(&error);
+        lost |= error.is::<DeviceLost>() || gpu::is_device_lost(&error);
         // Falha sem perda da GPU ganha poucas chances: repetir não a conserta.
-        if failures > if lost { REBUILD_ATTEMPTS } else { 3 } {
+        let attempts = match () {
+            () if lost => REBUILD_ATTEMPTS,
+            () if error.is::<EncoderFault>() => 1,
+            () => 3,
+        };
+        let exhausted = failures > attempts;
+        // Enquanto a placa volta os monitores somem por alguns segundos; janelas, não.
+        let may_return = lost && !exhausted && matches!(config.source, SourceId::Monitor(_));
+        if !may_return && !sources::exists(config.source) {
+            break ShareEnd::SourceClosed;
+        }
+        if exhausted {
             break ShareEnd::Failed(format!("{error:#}"));
         }
         control.stats.lock().expect("lock").totals.rebuilds += 1;
@@ -333,12 +355,14 @@ pub(crate) struct Converter {
     tone: Option<ToneMapper>,
     /// Brilho do branco SDR, quando a captura é HDR.
     white: Option<f32>,
-    current: Option<usize>,
+    current: usize,
 }
 
 impl Converter {
-    pub fn new(gpu: &Gpu, input: (u32, u32), white: Option<f32>) -> Result<Self> {
-        let processor = Self::processor(gpu, input)?;
+    /// Começa com uma imagem preta em `current`.
+    pub fn new(gpu: &Gpu, white: Option<f32>) -> Result<Self> {
+        const BLACK: (u32, u32) = (64, 64);
+        let processor = Self::processor(gpu, BLACK)?;
         let slots = (0..SLOTS)
             .map(|_| {
                 let texture = gpu.texture(
@@ -349,13 +373,16 @@ impl Converter {
                 let view = processor.output_view(gpu, &texture)?;
                 Ok(Slot { texture, view })
             })
-            .collect::<Result<_>>()?;
+            .collect::<Result<Vec<Slot>>>()?;
+        let black = gpu.texture(BLACK, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_RENDER_TARGET)?;
+        gpu.clear(&black)?;
+        processor.draw(gpu, &black, 0, BLACK, &slots[0].view)?;
         Ok(Self {
             processor,
             slots,
             tone: None,
             white,
-            current: None,
+            current: 0,
         })
     }
 
@@ -378,7 +405,7 @@ impl Converter {
         busy: impl Fn(usize) -> bool,
     ) -> Result<bool> {
         // A atual também fica de fora: é a que se repete se a conversão falhar.
-        let free = (0..self.slots.len()).find(|&i| Some(i) != self.current && !busy(i));
+        let free = (0..self.slots.len()).find(|&i| i != self.current && !busy(i));
         let Some(free) = free else {
             return Ok(false);
         };
@@ -404,12 +431,12 @@ impl Converter {
         // drivers codificariam o conteúdo anterior.
         // SAFETY: interface viva.
         unsafe { gpu.context.Flush() };
-        self.current = Some(free);
+        self.current = free;
         Ok(true)
     }
 
-    pub fn current(&self) -> Option<(usize, &ID3D11Texture2D)> {
-        self.current.map(|slot| (slot, &self.slots[slot].texture))
+    pub fn current(&self) -> (usize, &ID3D11Texture2D) {
+        (self.current, &self.slots[self.current].texture)
     }
 }
 
@@ -428,11 +455,15 @@ struct Pipeline {
     adapter: String,
     /// Horários de quadros prontos ainda não codificados.
     pending: Option<Tick>,
+    started: Instant,
+    /// Já chegou alguma imagem da fonte?
+    has_image: bool,
     last_keyframe: Option<Instant>,
 }
 
 impl Pipeline {
-    fn build(config: &ShareConfig, bitrate: u32) -> Result<Self> {
+    /// `only`: nome da única placa aceitável, enquanto se espera que ela volte.
+    fn build(config: &ShareConfig, bitrate: u32, only: Option<&str>) -> Result<Self> {
         let adapters = gpu::adapters()?;
         let monitor = sources::monitor_of(config.source).context("a fonte não existe mais")?;
         let (home, hdr) = gpu::monitor_output(&adapters, monitor).unwrap_or((0, false));
@@ -448,6 +479,9 @@ impl Pipeline {
         };
         let mut first_error = None;
         for adapter in candidates {
+            if only.is_some_and(|name| name != adapter.name) {
+                continue;
+            }
             let attempt = (|| {
                 let gpu = Gpu::new(adapter)?;
                 let encoder = Encoder::new(&gpu, adapter, bitrate)?;
@@ -460,10 +494,8 @@ impl Pipeline {
                     let item = sources::capture_item(config.source)?;
                     let capture = Capture::start(&gpu, &item, hdr)?;
                     let white = hdr.then(|| sources::sdr_white_level(monitor));
-                    let size = item.Size()?;
-                    let input = (size.Width.max(1) as u32, size.Height.max(1) as u32);
                     return Ok(Self {
-                        converter: Converter::new(&gpu, input, white)?,
+                        converter: Converter::new(&gpu, white)?,
                         capture,
                         encoder,
                         gpu,
@@ -475,6 +507,8 @@ impl Pipeline {
                         force_hdr: config.force_hdr,
                         adapter: adapter.name.clone(),
                         pending: None,
+                        started: Instant::now(),
+                        has_image: false,
                         last_keyframe: None,
                     });
                 }
@@ -525,8 +559,12 @@ impl Pipeline {
             if let Some(value) = requests.bitrate
                 && value != *bitrate
             {
+                let floor = governor.retarget(Instant::now(), *bitrate, value);
                 *bitrate = value;
                 self.encoder.set_bitrate(value)?;
+                if let Some(floor) = floor {
+                    self.encoder.set_min_qp(floor);
+                }
             }
 
             self.encoder.poll(|encoded| {
@@ -536,7 +574,14 @@ impl Pipeline {
             })?;
 
             let now = Instant::now();
-            if let Some(floor) = governor.update(now, *bitrate) {
+            if self.encoder.is_stuck(now) {
+                bail!(EncoderFault(
+                    "o encoder da placa de vídeo parou de responder"
+                ));
+            }
+            if self.encoder.honors_min_qp()
+                && let Some(floor) = governor.update(now, *bitrate)
+            {
                 tracing::debug!(floor, "QP mínimo ajustado para conter a taxa");
                 self.encoder.set_min_qp(floor);
             }
@@ -554,15 +599,16 @@ impl Pipeline {
 
             if now.duration_since(checked) >= Duration::from_secs(1) {
                 checked = now;
+                // Antes da fonte: sem a placa, os monitores também somem.
+                if self.gpu.is_lost() {
+                    bail!(DeviceLost);
+                }
                 if self.capture.closed() || !sources::exists(self.source) {
                     return Ok(Exit::End(ShareEnd::SourceClosed));
                 }
                 if self.display_changed() {
                     tracing::info!("configuração do monitor mudou; recriando a captura");
                     return Ok(Exit::Rebuild);
-                }
-                if self.gpu.is_lost() {
-                    bail!(DeviceLost);
                 }
             }
         }
@@ -572,6 +618,7 @@ impl Pipeline {
     /// só o encoder: não há cópia nem conversão.
     fn encode(&mut self, control: &Control, keyframe_wanted: &mut bool) -> Result<()> {
         let mut fresh = None;
+        self.capture.refresh_if_incomplete(&self.gpu)?;
         if let Some(frame) = self.capture.take()? {
             let encoder = &self.encoder;
             let CapturedFrame {
@@ -582,13 +629,16 @@ impl Pipeline {
                 .convert(&self.gpu, texture, *content, |slot| encoder.is_busy(slot))?
             {
                 fresh = Some(*content);
+                self.has_image = true;
             }
         }
-        // Ainda não chegou a primeira imagem (janela minimizada, por exemplo).
-        let Some((slot, texture)) = self.converter.current() else {
+        // A primeira imagem costuma chegar em milissegundos. Se não vier (janela minimizada),
+        // vai preto: o servidor de mídia descarta uma transmissão sem pacotes.
+        if !self.has_image && self.started.elapsed() < FIRST_IMAGE_WAIT {
             self.pending = None;
             return Ok(());
-        };
+        }
+        let (slot, texture) = self.converter.current();
         let Some(tick) = self.pending.take() else {
             return Ok(());
         };

@@ -26,6 +26,8 @@ use crate::window::{self, WindowSignals};
 const KEYFRAME_RETRY: Duration = Duration::from_millis(500);
 /// Um segundo sem conseguir decodificar: melhor recomeçar do próximo quadro-chave.
 const QUEUE_FRAMES: usize = 60;
+/// Meio segundo decodificando sem produzir nada: o decoder perdeu o fio e não avisou.
+const SILENT_LIMIT: u32 = 30;
 const GPU_RETRY: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, Default)]
@@ -249,6 +251,8 @@ impl Renderer {
         let mut waiting_keyframe = true;
         let mut asked: Option<Instant> = None;
         let mut sequence = 0i64;
+        // Entradas seguidas aceitas sem imagem nem erro.
+        let mut silent = 0;
         loop {
             wait_any(&[signals.wake.handle()], KEYFRAME_RETRY / 2)?;
             if signals.closed.load(Ordering::Acquire) {
@@ -284,6 +288,12 @@ impl Renderer {
                         let now = Instant::now();
                         let took = now.duration_since(start).as_secs_f64() * 1000.0;
                         stats.decode_ms.push(now, took);
+                        silent = if frames.is_empty() { silent + 1 } else { 0 };
+                        if silent >= SILENT_LIMIT {
+                            tracing::debug!("decoder sem imagem; pedindo quadro-chave");
+                            silent = 0;
+                            waiting_keyframe = true;
+                        }
                         for frame in frames {
                             if frame.corrupted {
                                 waiting_keyframe = true;

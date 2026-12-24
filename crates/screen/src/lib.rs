@@ -33,7 +33,7 @@ pub use platform::disable_power_throttling;
 pub use share::{ScreenShare, ShareConfig, ShareEnd};
 pub use sources::{Source, SourceId, SourceKind, list_sources};
 pub use stats::{ShareStats, ViewerStats};
-pub use synthetic::run as run_synthetic;
+pub use synthetic::{SyntheticOptions, run as run_synthetic};
 pub use viewer::{Viewer, ViewerConfig, ViewerNotice};
 
 pub const WIDTH: u32 = 1920;
