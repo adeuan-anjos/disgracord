@@ -128,6 +128,28 @@ pub fn icon_button(
     .content(label)
 }
 
+/// Um número pequeno e neutro no canto do ícone.
+pub fn with_counter(icon: impl IntoElement, count: Option<String>, cx: &App) -> Div {
+    let theme = cx.theme();
+    div().relative().child(icon).children(count.map(|count| {
+        row(0.)
+            .absolute()
+            .top(px(-6.))
+            .right(px(-7.))
+            .justify_center()
+            .min_w(px(14.))
+            .h(px(14.))
+            .px(px(3.))
+            .rounded_full()
+            .bg(theme.foreground)
+            .text_color(theme.background)
+            .text_size(px(9.))
+            .line_height(px(14.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(count)
+    }))
+}
+
 /// Barra de nível do microfone.
 pub fn level_bar(level: f32, active: bool, cx: &App) -> Div {
     let theme = cx.theme();

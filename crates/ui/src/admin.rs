@@ -1,4 +1,4 @@
-//! Administração: quem tem acesso ao servidor.
+//! Administração: quem tem acesso ao servidor e quem pediu para entrar.
 
 use coss_gpui::kit::prelude::FluentBuilder as _;
 use coss_gpui::kit::{
@@ -9,10 +9,16 @@ use coss_gpui::{
     DialogPanel, DialogPopup, DialogTitle, IconName, Spinner,
 };
 use disgracord_protocol::ipc::IpcCommand;
-use disgracord_protocol::{AdminUser, Role};
+use disgracord_protocol::{AccessRequest, AdminUser, Role};
 
 use crate::app::Root;
+use crate::model::untrusted_line;
 use crate::widgets::{caption, column, error_line, heading, on_click, person_avatar, row};
+
+/// Letras mostradas do que um desconhecido escreveu; a linha ainda corta o que
+/// não couber.
+const MAX_REQUEST_NAME: usize = 40;
+const MAX_REQUEST_EMAIL: usize = 80;
 
 pub struct Admin {
     dialog: DialogHandle,
@@ -39,6 +45,21 @@ impl Root {
     fn load_users(&mut self, cx: &mut Context<Self>) {
         self.admin.loading = true;
         self.send(IpcCommand::AdminListUsers);
+        cx.notify();
+    }
+
+    /// Com o painel aberto, a lista acompanha os pedidos que chegam.
+    pub fn refresh_admin(&mut self, cx: &mut Context<Self>) {
+        if self.admin.dialog.is_open(cx) {
+            self.load_users(cx);
+        }
+    }
+
+    /// A lista nova vem sozinha depois da resposta.
+    fn answer_request(&mut self, command: IpcCommand, cx: &mut Context<Self>) {
+        self.dialog_error = None;
+        self.admin.loading = true;
+        self.send(command);
         cx.notify();
     }
 
@@ -70,7 +91,7 @@ impl Root {
                     DialogHeader::new()
                         .child(DialogTitle::new("Administração"))
                         .child(DialogDescription::new(
-                            "Quem já entrou neste servidor com o Google.",
+                            "Quem pediu para entrar e quem já entrou neste servidor com o Google.",
                         )),
                 )
                 .panel(
@@ -79,10 +100,88 @@ impl Root {
                         .flex_col()
                         .gap(px(12.))
                         .children(error)
+                        .children(requests_section(&root, cx))
                         .child(members_section(&root, cx)),
                 )
         })
     }
+}
+
+/// Só aparece se houver algum pedido.
+fn requests_section(root: &Entity<Root>, cx: &App) -> Option<impl IntoElement + use<>> {
+    let requests = &root.read(cx).model.requests;
+    (!requests.is_empty()).then(|| {
+        column(12.)
+            .pb(px(8.))
+            .child(heading("Pedidos de entrada"))
+            .children(requests.iter().map(|r| request_row(root, r, cx)))
+    })
+}
+
+fn request_row(root: &Entity<Root>, request: &AccessRequest, cx: &App) -> impl IntoElement + use<> {
+    let email = untrusted_line(&request.email, MAX_REQUEST_EMAIL);
+    let name = match untrusted_line(&request.name, MAX_REQUEST_NAME) {
+        name if name.is_empty() => email.clone(),
+        name => name,
+    };
+    let approved = request.approved_at.is_some();
+    let loading = root.read(cx).admin.loading;
+    let button = |part: &str, label: &'static str, action: &str| {
+        Button::new(ElementId::Name(format!("{part}-{}", request.email).into()))
+            .size(ButtonSize::Sm)
+            .label(label)
+            .accessibility_label(format!("{action} de {name} ({email})"))
+            .disabled(loading)
+    };
+    let refuse = {
+        let email = request.email.clone();
+        on_click(root, move |root, _, cx| {
+            let email = email.clone();
+            root.answer_request(IpcCommand::AdminRefuseRequest { email }, cx);
+        })
+    };
+    let actions = if approved {
+        row(4.).child(
+            button("request-cancel", "Cancelar", "Cancelar a aprovação")
+                .variant(ButtonVariant::Outline)
+                .on_click(refuse),
+        )
+    } else {
+        let email = request.email.clone();
+        row(4.)
+            .child(
+                button("request-refuse", "Recusar", "Recusar o pedido")
+                    .variant(ButtonVariant::Ghost)
+                    .on_click(refuse),
+            )
+            .child(
+                button("request-approve", "Aprovar", "Aprovar o pedido").on_click(on_click(
+                    root,
+                    move |root, _, cx| {
+                        let email = email.clone();
+                        root.answer_request(IpcCommand::AdminApproveRequest { email }, cx);
+                    },
+                )),
+            )
+    };
+    row(12.)
+        .min_h(px(36.))
+        .child(person_avatar(&name, None, 28., 11.))
+        .child(
+            column(0.)
+                .flex_1()
+                .min_w_0()
+                .child(heading(name.clone()).truncate())
+                .child(caption(email.clone(), cx).truncate()),
+        )
+        .when(approved, |this| {
+            this.child(
+                caption("Aprovado, ainda não entrou", cx)
+                    .w(px(104.))
+                    .flex_shrink_0(),
+            )
+        })
+        .child(actions.flex_shrink_0())
 }
 
 fn members_section(root: &Entity<Root>, cx: &App) -> impl IntoElement + use<> {
@@ -173,4 +272,43 @@ fn member_row(root: &Entity<Root>, user: &AdminUser, cx: &App) -> impl IntoEleme
                 .justify_end()
                 .children(action),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use disgracord_protocol::ipc::IpcEvent;
+    use gpui::TestAppContext;
+
+    use super::*;
+    use crate::ipc::{Daemon, Link};
+
+    #[gpui::test]
+    fn requests_show_up_only_when_there_are_any(cx: &mut TestAppContext) {
+        cx.update(coss_gpui::init);
+        let (daemon, mut sent) = Daemon::recorded();
+        let (links, receiver) = async_channel::unbounded();
+        let (root, cx) = cx.add_window_view(|window, cx| Root::new(daemon, receiver, window, cx));
+        let mut event = |event, cx: &mut gpui::VisualTestContext| {
+            links.try_send(Link::Event(Box::new(event))).unwrap();
+            cx.run_until_parked();
+            let listed = |c: &IpcCommand| matches!(c, IpcCommand::AdminListUsers);
+            let visible = cx.update(|_, cx| requests_section(&root, cx).is_some());
+            (sent().iter().any(listed), visible)
+        };
+        let request = AccessRequest {
+            email: "ana@example.com".into(),
+            name: "Ana".into(),
+            requested_at: 1,
+            approved_at: None,
+        };
+        // Fechado, o painel não pede nada; aberto, acompanha os pedidos.
+        assert_eq!(event(IpcEvent::AccessRequestCount(1), cx), (false, false));
+        root.update_in(cx, |root, window, cx| root.open_admin(window, cx));
+        cx.run_until_parked();
+        assert_eq!(event(IpcEvent::AccessRequestCount(2), cx), (true, false));
+        let loaded = IpcEvent::AccessRequestsLoaded(vec![request]);
+        assert_eq!(event(loaded, cx), (false, true));
+        let empty = IpcEvent::AccessRequestsLoaded(Vec::new());
+        assert_eq!(event(empty, cx), (false, false));
+    }
 }

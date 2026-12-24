@@ -6,9 +6,10 @@ use std::fmt;
 use std::time::Duration;
 
 use disgracord_protocol::{
-    AdminUser, AdminUsersResponse, ChatMessage, CloseTracksRequest, MessagesPage,
-    PublishTrackRequest, PublishTrackResponse, RenegotiateRequest, SelfProfile, SendMessageRequest,
-    SendMessageResponse, SubscribeTracksRequest, SubscribeTracksResponse, UploadedMedia,
+    AccessRequest, AccessRequestsResponse, AdminUser, AdminUsersResponse, ChatMessage,
+    CloseTracksRequest, MessagesPage, PublishTrackRequest, PublishTrackResponse,
+    RenegotiateRequest, SelfProfile, SendMessageRequest, SendMessageResponse,
+    SubscribeTracksRequest, SubscribeTracksResponse, UploadedMedia,
 };
 use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE};
 use reqwest::{Method, RequestBuilder, Url, redirect};
@@ -93,6 +94,11 @@ pub struct DownloadedMedia {
 #[derive(Serialize)]
 struct UserBody<'a> {
     user_id: &'a str,
+}
+
+#[derive(Serialize)]
+struct EmailBody<'a> {
+    email: &'a str,
 }
 
 #[derive(Serialize)]
@@ -327,6 +333,28 @@ impl SfuClient {
     pub async fn restore_user(&self, user_id: &str) -> Result<(), ApiError> {
         let request = self.authorized(Method::POST, "/api/admin/restore");
         execute(request.json(&UserBody { user_id })).await.map(drop)
+    }
+
+    /// Pendentes e aprovados que ainda não entraram, dos mais antigos aos mais novos.
+    pub async fn list_access_requests(&self) -> Result<Vec<AccessRequest>, ApiError> {
+        let request = self.authorized(Method::GET, "/api/admin/requests");
+        match send::<AccessRequestsResponse>(request).await {
+            Ok(response) => Ok(response.requests),
+            // Um servidor anterior aos pedidos: a lista de membros ainda vale.
+            Err(ApiError::Status { status: 404, .. }) => Ok(Vec::new()),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub async fn approve_request(&self, email: &str) -> Result<(), ApiError> {
+        let request = self.authorized(Method::POST, "/api/admin/approve");
+        execute(request.json(&EmailBody { email })).await.map(drop)
+    }
+
+    /// Apaga o pedido, ou a aprovação de quem ainda não entrou.
+    pub async fn refuse_request(&self, email: &str) -> Result<(), ApiError> {
+        let request = self.authorized(Method::POST, "/api/admin/refuse");
+        execute(request.json(&EmailBody { email })).await.map(drop)
     }
 
     fn endpoint(&self, path: &str) -> Url {

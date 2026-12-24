@@ -35,7 +35,7 @@ Quem usava o `.zip` da v0.1.0 precisa executar o instalador uma vez: aquela vers
 
 ### Entrar com o Google
 
-Clique em **Continuar com o Google**. Se a tela inicial pedir o endereço do servidor (`https://...`), peça-o a quem o administra e cole-o antes. Quando o instalador já traz um servidor, dá para trocar em **Usar outro servidor**. O login acontece no seu navegador; ao terminar, volte ao programa. Se desistir, clique em **Cancelar**: a espera também acaba sozinha em 5 minutos.
+Clique em **Continuar com o Google**. Se a tela inicial pedir o endereço do servidor (`https://...`), peça-o a quem o administra e cole-o antes. Quando o instalador já traz um servidor, dá para trocar em **Usar outro servidor**. O login acontece no seu navegador; ao terminar, volte ao programa. Se desistir, clique em **Cancelar**: a espera também acaba sozinha em 5 minutos. Se o servidor ainda não liberou seu e-mail, o login envia um pedido de entrada; depois que um administrador aprovar, entre de novo.
 
 Entre só em um servidor em que você confia: quem administra o servidor vê seu nome e seu e-mail do Google. Nome, foto e bio podem ser mudados em **Configurações → Perfil**.
 

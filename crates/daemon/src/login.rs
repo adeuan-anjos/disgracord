@@ -49,6 +49,8 @@ pub enum LoginError {
     Revoked,
     #[error("este e-mail não tem acesso a este servidor; peça a um administrador para liberá-lo")]
     NotAllowed,
+    #[error("seu pedido de entrada foi enviado; quando um administrador aprovar, entre de novo")]
+    ApprovalPending,
     #[error("o login não foi concluído; tente de novo")]
     Failed,
 }
@@ -140,6 +142,10 @@ async fn answer(mut stream: TcpStream, state: String) -> Option<Result<Secret, L
     let outcome = parse_callback(&head, &state);
     let (status, text) = match &outcome {
         Some(Ok(_)) => ("200 OK", "Login concluído. Volte ao Disgraçord."),
+        Some(Err(LoginError::ApprovalPending)) => (
+            "200 OK",
+            "Pedido de entrada enviado. Quando um administrador aprovar, entre de novo pelo Disgraçord.",
+        ),
         Some(Err(_)) => (
             "200 OK",
             "O login não foi concluído. Volte ao Disgraçord para tentar de novo.",
@@ -190,6 +196,7 @@ fn parse_callback(head: &str, state: &str) -> Option<Result<Secret, LoginError>>
         (Some("access_denied"), _) => Err(LoginError::Cancelled),
         (Some("revoked"), _) => Err(LoginError::Revoked),
         (Some("not_allowed"), _) => Err(LoginError::NotAllowed),
+        (Some("approval_pending"), _) => Err(LoginError::ApprovalPending),
         _ => Err(LoginError::Failed),
     })
 }
@@ -309,6 +316,7 @@ mod tests {
         for (code, expected) in [
             ("revoked", "revogado"),
             ("not_allowed", "este e-mail não tem acesso"),
+            ("approval_pending", "pedido de entrada foi enviado"),
             ("access_denied", "cancelado"),
             ("outro", "não foi concluído"),
         ] {

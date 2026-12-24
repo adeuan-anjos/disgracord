@@ -430,6 +430,7 @@ impl VoiceClient {
             }
             ServerWsMessage::ChatMessage { .. }
             | ServerWsMessage::ChatMessageDeleted { .. }
+            | ServerWsMessage::AccessRequests { .. }
             | ServerWsMessage::Unknown => return,
         };
         self.owner = participants

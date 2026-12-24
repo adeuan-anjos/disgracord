@@ -9,7 +9,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use disgracord_daemon::storage::{ChatState, Storage, protect};
 use disgracord_protocol::ipc::{ConnectionState, IpcCommand, IpcEvent, UiState};
-use disgracord_protocol::{ChatMessage, PROTOCOL_VERSION, Role, ServerWsMessage};
+use disgracord_protocol::{AccessRequest, ChatMessage, PROTOCOL_VERSION, Role, ServerWsMessage};
 use futures_util::{SinkExt, StreamExt};
 use harness::{Daemon, send, until};
 use serde_json::{Value, json};
@@ -300,6 +300,63 @@ async fn login_chat_image_and_session_survive_a_restart() {
 }
 
 #[tokio::test]
+async fn access_requests_are_listed_approved_and_refused() {
+    let (mock, url) = Mock::start().await;
+    let request = |name: &str| AccessRequest {
+        email: format!("{name}@example.com"),
+        name: name.into(),
+        requested_at: 1,
+        approved_at: None,
+    };
+    mock.requests
+        .lock()
+        .unwrap()
+        .extend([request("bia"), request("caio")]);
+    let home = tempfile::tempdir().unwrap();
+    let mut daemon = Daemon::start(home.path(), "requests", false);
+    let (mut client, _) = daemon.connect().await;
+    daemon.sign_in(&mut client, &url).await;
+    let count = |wanted: u32| {
+        move |event| match event {
+            IpcEvent::AccessRequestCount(count) if count == wanted => Some(()),
+            _ => None,
+        }
+    };
+    let loaded = |event| match event {
+        IpcEvent::AccessRequestsLoaded(requests) => Some(requests),
+        _ => None,
+    };
+    let toast = |event| match event {
+        IpcEvent::Toast { message, .. } => Some(message),
+        _ => None,
+    };
+    mock.emit_requests();
+    until(&mut client, "contador", count(2)).await;
+    send(&mut client, IpcCommand::AdminListUsers).await;
+    assert_eq!(until(&mut client, "pedidos", loaded).await.len(), 2);
+
+    // Cada resposta avisa e traz a lista nova, sem outro pedido da interface.
+    let email = request("bia").email;
+    send(&mut client, IpcCommand::AdminApproveRequest { email }).await;
+    let message = until(&mut client, "aprovar", toast).await;
+    assert_eq!(message, "Acesso liberado");
+    let requests = until(&mut client, "lista", loaded).await;
+    assert_eq!(requests[0].approved_at, Some(2));
+
+    let email = request("caio").email;
+    let refuse = IpcCommand::AdminRefuseRequest { email };
+    send(&mut client, refuse.clone()).await;
+    let message = until(&mut client, "recusar", toast).await;
+    assert_eq!(message, "Pedido recusado");
+    assert_eq!(until(&mut client, "lista", loaded).await.len(), 1);
+
+    send(&mut client, refuse).await;
+    let message = until(&mut client, "pedido já respondido", error_text).await;
+    assert!(message.contains("não existe mais"), "{message}");
+    until(&mut client, "lista", loaded).await;
+}
+
+#[tokio::test]
 async fn a_failed_login_is_still_explained_when_the_window_reopens() {
     let (_mock, url) = Mock::start().await;
     let home = tempfile::tempdir().unwrap();
@@ -369,6 +426,7 @@ struct Mock {
     profile: Arc<Mutex<Value>>,
     avatar: Arc<Mutex<Vec<u8>>>,
     challenge: Arc<Mutex<String>>,
+    requests: Arc<Mutex<Vec<AccessRequest>>>,
     logged_out: Arc<watch::Sender<bool>>,
     events: broadcast::Sender<String>,
 }
@@ -384,6 +442,7 @@ impl Mock {
             }))),
             avatar: Arc::default(),
             challenge: Arc::default(),
+            requests: Arc::default(),
             logged_out: Arc::default(),
             events: broadcast::channel(64).0,
         };
@@ -557,8 +616,29 @@ impl Mock {
                        "email": "ana@example.com", "role": "admin", "avatar_id": null,
                        "created_at": 1, "revoked_at": null, "in_voice": false}]}),
             ),
+            ("GET", "/api/admin/requests") => {
+                (200, json!({"requests": *self.requests.lock().unwrap()}))
+            }
+            ("POST", "/api/admin/approve" | "/api/admin/refuse") => {
+                let change: Value = serde_json::from_slice(&body).unwrap();
+                let mut requests = self.requests.lock().unwrap();
+                let Some(at) = requests.iter().position(|r| change["email"] == *r.email) else {
+                    return (404, json!({"error": "request_not_found"}));
+                };
+                if route.ends_with("approve") {
+                    requests[at].approved_at = Some(2);
+                } else {
+                    requests.remove(at);
+                }
+                (200, json!({"ok": true}))
+            }
             _ => (404, json!({"error": "not_found"})),
         }
+    }
+
+    fn emit_requests(&self) {
+        let count = self.requests.lock().unwrap().len() as u32;
+        self.emit(&ServerWsMessage::AccessRequests { count });
     }
 
     fn emit(&self, message: &ServerWsMessage) {

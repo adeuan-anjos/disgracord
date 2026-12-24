@@ -10,9 +10,9 @@ use std::collections::BTreeMap;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::{AdminUser, ChatMessage, ParticipantState, Role};
+use crate::{AccessRequest, AdminUser, ChatMessage, ParticipantState, Role};
 
-pub const IPC_PROTOCOL_VERSION: u32 = 4;
+pub const IPC_PROTOCOL_VERSION: u32 = 5;
 /// Tamanho máximo do JSON de um frame.
 pub const MAX_IPC_FRAME: usize = 4 * 1024 * 1024;
 /// Maior PNG que cabe em `SendMessage::image_rgba_png` (vai em base64). Acima
@@ -147,12 +147,20 @@ pub enum IpcCommand {
     MarkChatRead {
         last_seq: i64,
     },
+    /// A resposta é `AccessRequestsLoaded` seguido de `AdminUsersLoaded`.
     AdminListUsers,
     AdminRevokeUser {
         user_id: String,
     },
     AdminRestoreUser {
         user_id: String,
+    },
+    AdminApproveRequest {
+        email: String,
+    },
+    /// Também desfaz a aprovação de quem ainda não entrou.
+    AdminRefuseRequest {
+        email: String,
     },
     /// A resposta é `ScreenSourcesLoaded` ou `ScreenSourcesFailed`.
     ListScreenSources,
@@ -212,6 +220,9 @@ pub enum IpcEvent {
     },
     DevicesUpdated(AudioDeviceList),
     AdminUsersLoaded(Vec<AdminUser>),
+    /// Quantos pedidos de entrada esperam resposta.
+    AccessRequestCount(u32),
+    AccessRequestsLoaded(Vec<AccessRequest>),
     /// Só aqui, e não no snapshot: envelhece em segundos e pesa megabytes.
     ScreenSourcesLoaded(Vec<ScreenSource>),
     ScreenSourcesFailed {
@@ -253,6 +264,9 @@ pub struct DaemonSnapshot {
     pub last_read_seq: i64,
     pub ui_state: UiState,
     pub update: UpdateInfo,
+    /// Pedidos de entrada pendentes; sempre zero para quem não é administrador.
+    #[serde(default)]
+    pub access_requests: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -609,6 +623,27 @@ mod tests {
         let snapshot: DaemonSnapshot = serde_json::from_value(json).unwrap();
         assert_eq!(snapshot.participants[0].screen, None);
         assert_eq!(snapshot.screen, LocalScreenState::default());
+    }
+
+    #[test]
+    fn access_requests_travel_by_email() {
+        let command = IpcCommand::AdminApproveRequest {
+            email: "ana@example.com".into(),
+        };
+        assert_eq!(
+            serde_json::to_value(&command).unwrap(),
+            serde_json::json!({
+                "type": "admin_approve_request", "data": {"email": "ana@example.com"},
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(IpcEvent::AccessRequestCount(2)).unwrap(),
+            serde_json::json!({"type": "access_request_count", "data": 2})
+        );
+        let mut json = serde_json::to_value(DaemonSnapshot::default()).unwrap();
+        json.as_object_mut().unwrap().remove("access_requests");
+        let snapshot: DaemonSnapshot = serde_json::from_value(json).unwrap();
+        assert_eq!(snapshot.access_requests, 0);
     }
 
     #[test]

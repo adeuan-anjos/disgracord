@@ -46,3 +46,21 @@ pub struct AdminUser {
 pub struct AdminUsersResponse {
     pub users: Vec<AdminUser>,
 }
+
+/// Item de `GET /api/admin/requests`: alguém que pediu para entrar. Nome e
+/// e-mail vêm de um desconhecido.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccessRequest {
+    pub email: String,
+    pub name: String,
+    /// Epoch em milissegundos.
+    pub requested_at: i64,
+    /// `Some`: aprovado, mas ainda não entrou.
+    pub approved_at: Option<i64>,
+}
+
+/// Resposta de `GET /api/admin/requests`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AccessRequestsResponse {
+    pub requests: Vec<AccessRequest>,
+}

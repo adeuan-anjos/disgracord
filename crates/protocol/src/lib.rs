@@ -122,6 +122,10 @@ pub enum ServerWsMessage {
     ChatMessageDeleted {
         id: String,
     },
+    /// Pedidos de entrada pendentes. Só os administradores recebem.
+    AccessRequests {
+        count: u32,
+    },
     /// Mensagem de um servidor mais novo, a ser ignorada.
     #[serde(other)]
     Unknown,
@@ -287,6 +291,22 @@ mod tests {
             serde_json::to_value(&send).unwrap(),
             serde_json::json!({"type": "chat_send", "body": "oi", "reply_to": null, "media_id": null})
         );
+    }
+
+    #[test]
+    fn access_requests_match_the_server_json() {
+        let message = serde_json::from_str(r#"{"type":"access_requests","count":2}"#).unwrap();
+        assert!(matches!(
+            message,
+            ServerWsMessage::AccessRequests { count: 2 }
+        ));
+
+        let json = r#"{"requests":[
+            {"email":"ana@example.com","name":"Ana","requested_at":1,"approved_at":null},
+            {"email":"bia@example.com","name":"Bia","requested_at":2,"approved_at":3}]}"#;
+        let AccessRequestsResponse { requests } = serde_json::from_str(json).unwrap();
+        assert_eq!((&*requests[0].name, requests[0].approved_at), ("Ana", None));
+        assert_eq!(requests[1].approved_at, Some(3));
     }
 
     #[test]

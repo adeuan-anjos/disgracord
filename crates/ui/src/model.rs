@@ -8,7 +8,7 @@ use disgracord_protocol::ipc::{
     UpdatePhase, UserSettings,
 };
 use disgracord_protocol::{
-    AdminUser, ChatMessage, MAX_BIO, MAX_DISPLAY_NAME, ParticipantState, Role,
+    AccessRequest, AdminUser, ChatMessage, MAX_BIO, MAX_DISPLAY_NAME, ParticipantState, Role,
 };
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, Zoned};
@@ -33,6 +33,10 @@ pub struct Model {
     pub update: UpdateInfo,
     pub diagnostics: Option<DaemonDiagnostics>,
     pub users: Option<Vec<AdminUser>>,
+    /// Pedidos de entrada pendentes, mesmo com a lista ainda não carregada.
+    pub access_requests: u32,
+    /// Pendentes e aprovados que ainda não entraram.
+    pub requests: Vec<AccessRequest>,
     /// Quem está falando agora.
     pub speaking: HashSet<String>,
     /// Nível do próprio microfone no teste, já em passos do medidor.
@@ -61,8 +65,10 @@ impl Model {
         self.devices = snapshot.devices.clone();
         self.last_read_seq = snapshot.last_read_seq;
         self.update = snapshot.update.clone();
+        self.access_requests = snapshot.access_requests;
         if account_changed {
             self.users = None;
+            self.requests.clear();
         }
         if !self.voice.in_voice {
             self.speaking.clear();
@@ -308,6 +314,43 @@ pub fn preview(message: &ChatMessage) -> String {
     }
 }
 
+/// Uma linha curta com o que um desconhecido escreveu: sem quebras, sem
+/// caracteres invisíveis ou que invertem o texto, e com no máximo `max` letras.
+pub fn untrusted_line(text: &str, max: usize) -> String {
+    let hidden = |c: &char| {
+        (c.is_control() && !c.is_whitespace())
+            || matches!(c, '\u{AD}' | '\u{61C}' | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}')
+    };
+    let visible: String = text.chars().filter(|c| !hidden(c)).collect();
+    let words = visible.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = words.chars();
+    let mut line: String = chars.by_ref().take(max).collect();
+    if chars.next().is_some() {
+        line.pop();
+        line.push('…');
+    }
+    line
+}
+
+/// O número sobre o botão de administração, se houver pedidos.
+pub fn counter_text(count: u32) -> Option<String> {
+    match count {
+        0 => None,
+        1..=9 => Some(count.to_string()),
+        _ => Some("9+".into()),
+    }
+}
+
+/// Dica e nome de acessibilidade do botão de administração.
+pub fn admin_label(count: u32) -> String {
+    match count {
+        0 => "Administração".into(),
+        1 => "Administração, 1 pedido de entrada".into(),
+        _ => format!("Administração, {count} pedidos de entrada"),
+    }
+}
+
 pub fn capitalize(text: &str) -> String {
     let mut chars = text.chars();
     chars.next().map_or_else(String::new, |first| {
@@ -406,6 +449,25 @@ mod tests {
         assert_eq!(preview(&m), "Imagem");
         m.mark_deleted(1);
         assert_eq!(preview(&m), "Mensagem apagada");
+    }
+
+    #[test]
+    fn text_from_strangers_stays_in_one_short_line() {
+        assert_eq!(untrusted_line(" Ana\n\tClara ", 40), "Ana Clara");
+        assert_eq!(untrusted_line("a\u{202E}b\u{200B}c\0", 40), "abc");
+        assert_eq!(untrusted_line("ação!", 5), "ação!");
+        assert_eq!(untrusted_line(&"ã".repeat(9), 5), "ãããã…");
+        assert_eq!(untrusted_line("\u{200B} \u{200B}", 5), "");
+    }
+
+    #[test]
+    fn pending_requests_are_counted_on_the_admin_button() {
+        assert_eq!(counter_text(0), None);
+        assert_eq!(counter_text(9).as_deref(), Some("9"));
+        assert_eq!(counter_text(10).as_deref(), Some("9+"));
+        assert_eq!(admin_label(0), "Administração");
+        assert_eq!(admin_label(1), "Administração, 1 pedido de entrada");
+        assert_eq!(admin_label(12), "Administração, 12 pedidos de entrada");
     }
 
     #[test]

@@ -31,7 +31,7 @@ use crate::icons::{Glyph, glyph};
 use crate::ipc::{Daemon, Link};
 use crate::jump::{Jump, JumpEvent};
 use crate::lifecycle::{Grace, foreground_on_another_monitor, fullscreen_app_running};
-use crate::model::{Media, MediaMap, Model, capitalize};
+use crate::model::{Media, MediaMap, Model, admin_label, capitalize, counter_text};
 use crate::onboarding::Onboarding;
 use crate::photos::{Photo, Photos};
 use crate::screen::{Embedded, ScreenPicker};
@@ -39,7 +39,7 @@ use crate::settings::SettingsView;
 use crate::store::{Change, Source, Store};
 use crate::suggestion::Suggestion;
 use crate::theme::FONT;
-use crate::widgets::{column, icon_button, row, toast};
+use crate::widgets::{column, icon_button, row, toast, with_counter};
 
 pub const TITLE_BAR: f32 = 40.;
 /// O nome em caixa alta. O espaço fino da Merriweather mede 0,06 em, que é o
@@ -344,6 +344,7 @@ impl Root {
         self.model.login_in_progress = false;
         self.settings.profile.busy = false;
         self.settings.capture = None;
+        self.admin.loading = false;
         self.model.screen = LocalScreenState::default();
         self.screens_changed(window, cx);
         self.store.borrow_mut().finish_older(true);
@@ -416,6 +417,11 @@ impl Root {
                 self.model.users = Some(users);
                 self.request_photos(false, cx);
             }
+            IpcEvent::AccessRequestCount(count) => {
+                self.model.access_requests = count;
+                self.refresh_admin(cx);
+            }
+            IpcEvent::AccessRequestsLoaded(requests) => self.model.requests = requests,
             IpcEvent::ScreenSourcesLoaded(sources) => self.screen_sources_loaded(sources, cx),
             IpcEvent::ScreenSourcesFailed { message } => self.screen_sources_failed(message),
             IpcEvent::ScreenStateChanged(screen) => {
@@ -669,10 +675,12 @@ impl Root {
             // Sem tampar a barra, o Windows trataria o clique como arraste.
             .occlude()
             .when(self.model.is_admin(), |this| {
+                let count = self.model.access_requests;
+                let shield = Icon::new(IconName::ShieldAlert).size(16.).color(dim);
                 this.child(icon_button(
                     "open-admin",
-                    "Administração",
-                    Icon::new(IconName::ShieldAlert).size(16.).color(dim),
+                    admin_label(count),
+                    with_counter(shield, counter_text(count), cx),
                     cx.listener(|this, _, window, cx| this.open_admin(window, cx)),
                 ))
             })

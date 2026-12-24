@@ -23,8 +23,8 @@ use disgracord_protocol::ipc::{
     UserSettings, encode_frame,
 };
 use disgracord_protocol::{
-    AdminUser, ChatMessage, MAX_BIO, MAX_DISPLAY_NAME, MessagesPage, ParticipantState, SelfProfile,
-    SendMessageRequest, ServerWsMessage,
+    AccessRequest, AdminUser, ChatMessage, MAX_BIO, MAX_DISPLAY_NAME, MessagesPage,
+    ParticipantState, SelfProfile, SendMessageRequest, ServerWsMessage,
 };
 use semver::Version;
 use tokio::sync::{mpsc, watch};
@@ -182,9 +182,11 @@ enum TaskResult {
         media_id: String,
         result: Result<CachedMedia, String>,
     },
-    Users(Result<Vec<AdminUser>, String>),
+    Users(Result<(Vec<AccessRequest>, Vec<AdminUser>), String>),
     Revoked(Result<(), String>),
     Restored(Result<(), String>),
+    /// Pedido de entrada respondido, com o aviso de sucesso.
+    RequestAnswered(Result<(), String>, &'static str),
     Devices(Result<AudioDeviceList, String>),
     UpdateChecked(Result<Option<Version>, UpdateError>),
     UpdateDownloaded(Result<Option<(Version, PathBuf)>, UpdateError>),
@@ -227,6 +229,8 @@ pub struct App {
     browser: Browser,
     connection: ConnectionState,
     participants: Vec<ParticipantState>,
+    /// Pedidos de entrada pendentes.
+    access_requests: u32,
     voice: LocalVoiceState,
     screens: Screens,
     /// O último estado de tela enviado à interface.
@@ -311,6 +315,7 @@ impl App {
             browser,
             connection: ConnectionState::LoggedOut,
             participants: Vec::new(),
+            access_requests: 0,
             voice: LocalVoiceState::default(),
             screens,
             screen: LocalScreenState::default(),
@@ -479,6 +484,7 @@ impl App {
             last_read_seq: self.chat.last_read_seq,
             ui_state: self.chat.ui.clone(),
             update: self.update.clone(),
+            access_requests: self.access_requests,
         }
     }
 
@@ -656,6 +662,14 @@ impl App {
             }),
             IpcCommand::AdminRestoreUser { user_id } => self.with_client(async move |client| {
                 TaskResult::Restored(client.restore_user(&user_id).await.map_err(friendly))
+            }),
+            IpcCommand::AdminApproveRequest { email } => self.with_client(async move |client| {
+                let result = client.approve_request(&email).await.map_err(friendly);
+                TaskResult::RequestAnswered(result, "Acesso liberado")
+            }),
+            IpcCommand::AdminRefuseRequest { email } => self.with_client(async move |client| {
+                let result = client.refuse_request(&email).await.map_err(friendly);
+                TaskResult::RequestAnswered(result, "Pedido recusado")
             }),
             IpcCommand::ListScreenSources => self.screens.list(),
             IpcCommand::StartScreenShare { source_id } => {
@@ -941,6 +955,7 @@ impl App {
         self.account = None;
         self.connection = ConnectionState::LoggedOut;
         self.participants.clear();
+        self.access_requests = 0;
         self.messages.clear();
         self.has_more = false;
         self.next_before_seq = None;
@@ -962,6 +977,7 @@ impl App {
                 self.network = None;
                 self.engine.handle().set_network(None);
                 self.participants.clear();
+                self.access_requests = 0;
                 let reason = match result {
                     Ok(()) => "conexão encerrada".to_owned(),
                     Err(error) => error.to_string(),
@@ -1007,6 +1023,11 @@ impl App {
                 self.receive_message(message);
             }
             ServerWsMessage::ChatMessageDeleted { id } => self.message_deleted(id),
+            // Repassado mesmo sem mudar: um pedido pode ter trocado de lugar com outro.
+            ServerWsMessage::AccessRequests { count } => {
+                self.access_requests = count;
+                self.broadcast(&IpcEvent::AccessRequestCount(count));
+            }
             // A saída em si chega pelo estado da voz, como em qualquer outra.
             ServerWsMessage::Error { code, .. } if code == voice_client::VOICE_REPLACED => {
                 self.toast(
@@ -1507,7 +1528,8 @@ impl App {
 
     fn list_users(&mut self) {
         self.with_client(async move |client| {
-            TaskResult::Users(client.list_admin_users().await.map_err(friendly))
+            let lists = tokio::try_join!(client.list_access_requests(), client.list_admin_users());
+            TaskResult::Users(lists.map_err(friendly))
         });
     }
 
@@ -1713,13 +1735,24 @@ impl App {
                     Err(message) => IpcEvent::MediaError { media_id, message },
                 });
             }
-            TaskResult::Users(Ok(users)) => self.broadcast(&IpcEvent::AdminUsersLoaded(users)),
+            TaskResult::Users(Ok((requests, users))) => {
+                self.broadcast(&IpcEvent::AccessRequestsLoaded(requests));
+                self.broadcast(&IpcEvent::AdminUsersLoaded(users));
+            }
             TaskResult::Revoked(Ok(())) => {
                 self.toast(ToastLevel::Success, "Acesso revogado");
                 self.list_users();
             }
             TaskResult::Restored(Ok(())) => {
                 self.toast(ToastLevel::Success, "Acesso restaurado");
+                self.list_users();
+            }
+            TaskResult::RequestAnswered(result, message) => {
+                match result {
+                    Ok(()) => self.toast(ToastLevel::Success, message),
+                    Err(message) => self.error(message),
+                }
+                // Também na falha: outro administrador pode ter respondido antes.
                 self.list_users();
             }
             TaskResult::Devices(Ok(devices)) => {
@@ -1836,6 +1869,7 @@ fn friendly(error: ApiError) -> String {
         "invalid_display_name" => "o nome tem caracteres não permitidos",
         "invalid_bio" => "a bio tem caracteres não permitidos",
         "cannot_revoke_admin" => "não é possível revogar um administrador",
+        "request_not_found" => "este pedido de entrada não existe mais",
         "message_not_found" => "a mensagem não existe mais",
         "message_too_long" => "a mensagem é longa demais",
         "invalid_reply_to" => "a mensagem respondida não existe",
@@ -1877,6 +1911,7 @@ mod tests {
             browser: |_| Ok(()),
             connection: ConnectionState::LoggedOut,
             participants: Vec::new(),
+            access_requests: 0,
             voice: LocalVoiceState::default(),
             screens,
             screen: LocalScreenState::default(),
@@ -1950,6 +1985,16 @@ mod tests {
         let watching = app.screens.state().watching;
         assert_eq!(watching.len(), 1, "a janela separada continua");
         assert_eq!(watching[0].user_id, "caio");
+    }
+
+    #[tokio::test]
+    async fn logging_out_clears_the_access_request_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _events) = app(Storage::at(dir.path().join("dados")).unwrap());
+        app.on_server_message(ServerWsMessage::AccessRequests { count: 2 });
+        assert_eq!(app.snapshot().access_requests, 2);
+        app.log_out();
+        assert_eq!(app.snapshot().access_requests, 0);
     }
 
     #[tokio::test]
