@@ -240,12 +240,21 @@ impl Root {
         for state in mark.description().into_iter().chain(sharing) {
             label = format!("{label}, {state}");
         }
-        row(0.)
+        let line = row(0.)
             .justify_between()
             // Alinhado aos ícones das outras linhas.
             .when(watch.is_some(), |this| this.pr(px(8.)))
             .child(person_popover(root, person, name, label, content))
-            .children(watch)
+            .children(watch);
+        column(0.)
+            .child(line)
+            .when(self.model.is_overloaded(&person.user_id), |this| {
+                this.child(
+                    caption("Sua conexão não está comportando o vídeo", cx)
+                        .px(px(8.))
+                        .pb(px(8.)),
+                )
+            })
             .into_any_element()
     }
 

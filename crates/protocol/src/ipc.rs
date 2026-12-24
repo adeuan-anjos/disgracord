@@ -299,8 +299,11 @@ pub struct LocalScreenState {
 pub enum ScreenShareStatus {
     #[default]
     Stopped,
-    /// Também durante uma reconexão.
-    Starting,
+    /// Também durante uma reconexão. `problem` explica por que ainda não
+    /// conectou.
+    Starting {
+        problem: Option<String>,
+    },
     Live {
         fps: u32,
         kbps: u32,
@@ -313,7 +316,7 @@ pub enum ScreenShareStatus {
 
 impl ScreenShareStatus {
     pub fn is_active(&self) -> bool {
-        matches!(self, Self::Starting | Self::Live { .. })
+        matches!(self, Self::Starting { .. } | Self::Live { .. })
     }
 }
 
@@ -322,6 +325,8 @@ pub struct WatchedScreen {
     pub user_id: String,
     /// Recebendo imagem; falso enquanto conecta.
     pub live: bool,
+    /// A conexão deste computador não comporta o vídeo.
+    pub overloaded: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

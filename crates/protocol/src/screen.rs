@@ -94,8 +94,15 @@ pub mod helper {
     #[serde(tag = "event", rename_all = "snake_case")]
     pub enum HelperEvent {
         Connected,
-        /// Sem conexão; uma nova tentativa segue sozinha.
-        Reconnecting,
+        /// Sem conexão; uma nova tentativa segue sozinha. `reason`, quando há, já
+        /// serve para mostrar à pessoa.
+        Reconnecting {
+            reason: Option<String>,
+        },
+        /// Só em `watch`: a conexão não comporta (ou voltou a comportar) o vídeo.
+        Overloaded {
+            active: bool,
+        },
         /// Uma vez por segundo enquanto conectado.
         Stats {
             fps: u32,

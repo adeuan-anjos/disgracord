@@ -4,6 +4,7 @@
 //! registra a configuração recebida nem nomes de janelas.
 
 use std::io::{BufRead, Write};
+use std::pin::pin;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -109,14 +110,25 @@ fn failed(message: impl Into<String>) -> EndReason {
     }
 }
 
-/// A rede desistiu: traduz a última recusa do servidor.
-fn refused(last: &str) -> EndReason {
+/// A rede desistiu, com este último erro.
+fn gave_up(last: &str) -> EndReason {
     if last.contains("not_sharing") {
         EndReason::NotSharing
-    } else if last.contains("not_in_voice") {
-        failed("o servidor não encontrou você na chamada; saia da voz e entre de novo")
     } else {
-        failed("o servidor recusou a conexão de vídeo")
+        failed(describe(last))
+    }
+}
+
+/// Erro da rede em palavras para a pessoa.
+fn describe(error: &str) -> &'static str {
+    if error.contains("not_in_voice") {
+        "o servidor não encontrou você na chamada; saia da voz e entre de novo"
+    } else if error.contains("servidor recusou") {
+        "o servidor recusou a conexão de vídeo"
+    } else if error.contains("transporte HTTP") {
+        "não foi possível falar com o servidor"
+    } else {
+        "a conexão de vídeo não foi estabelecida; a rede ou um firewall pode estar bloqueando"
     }
 }
 
@@ -168,20 +180,27 @@ async fn share_until_stopped(setup: ShareSetup, mut commands: Commands) -> EndRe
     let mut stats = interval(STATS_INTERVAL);
     stats.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut last_error = String::new();
+    let mut connected = false;
     // `None`: o motor terminou, e o motivo está nele.
     let reason = loop {
         tokio::select! {
             () = stopped(&mut commands) => break Some(EndReason::Stopped),
             _ = &mut forwarding => break None,
             event = publisher.next_event() => match event {
-                Some(PublisherEvent::Connected) => emit(&HelperEvent::Connected),
+                Some(PublisherEvent::Connected) => {
+                    connected = true;
+                    emit(&HelperEvent::Connected);
+                }
                 Some(PublisherEvent::KeyframeRequested) => share.request_keyframe(),
                 Some(PublisherEvent::TargetBitrate(bitrate)) => share.set_bitrate(bitrate),
                 Some(PublisherEvent::Disconnected(error)) => {
+                    // Quem nunca conectou precisa saber por quê; uma queda no
+                    // meio costuma se resolver sozinha.
+                    let reason = (!connected).then(|| describe(&error).to_owned());
+                    emit(&HelperEvent::Reconnecting { reason });
                     last_error = error;
-                    emit(&HelperEvent::Reconnecting);
                 }
-                None => break Some(refused(&last_error)),
+                None => break Some(gave_up(&last_error)),
             },
             _ = stats.tick() => emit_stats(publisher.stats()),
         }
@@ -232,9 +251,18 @@ async fn watch_until_stopped(setup: WatchSetup, mut commands: Commands) -> EndRe
         tokio::select! {
             command = commands.recv() => match command {
                 Some(HelperCommand::Refresh) => {
-                    emit(&HelperEvent::Reconnecting);
+                    emit(&HelperEvent::Reconnecting { reason: None });
                     // Primeiro a antiga: a nova poderia ser trocada por ela no servidor.
-                    network.stop().await;
+                    let mut stopping = pin!(network.stop());
+                    let stop = tokio::select! {
+                        () = &mut stopping => false,
+                        () = stopped(&mut commands) => true,
+                    };
+                    if stop {
+                        // Um segundo aviso não caberia no prazo do daemon.
+                        close(viewer, stopping).await;
+                        return EndReason::Stopped;
+                    }
                     network = ScreenViewer::start(client.clone(), user_id.clone());
                 }
                 Some(HelperCommand::Stop) | None => break EndReason::Stopped,
@@ -251,15 +279,19 @@ async fn watch_until_stopped(setup: WatchSetup, mut commands: Commands) -> EndRe
                 }
                 Some(ViewerEvent::Disconnected(error)) => {
                     last_error = error;
-                    emit(&HelperEvent::Reconnecting);
+                    emit(&HelperEvent::Reconnecting { reason: None });
                 }
-                None => break refused(&last_error),
+                None => break gave_up(&last_error),
             },
             _ = stats.tick() => emit_stats(network.stats()),
         }
     };
-    // A janela some na hora; o aviso ao servidor pode demorar.
-    let closing = timeout(ENGINE_STOP_TIMEOUT, spawn_blocking(move || drop(viewer)));
-    let _ = tokio::join!(closing, network.stop());
+    close(viewer, network.stop()).await;
     reason
+}
+
+/// A janela some na hora; o aviso ao servidor pode demorar.
+async fn close(viewer: Viewer, network: impl Future<Output = ()>) {
+    let closing = timeout(ENGINE_STOP_TIMEOUT, spawn_blocking(move || drop(viewer)));
+    let _ = tokio::join!(closing, network);
 }

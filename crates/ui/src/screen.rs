@@ -227,7 +227,12 @@ impl Root {
     pub fn share_notice(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let (text, action) = match &self.model.screen.share {
             ScreenShareStatus::Stopped => return None,
-            ScreenShareStatus::Starting => ("Iniciando o compartilhamento…".to_owned(), "Parar"),
+            ScreenShareStatus::Starting { problem: None } => {
+                ("Iniciando o compartilhamento…".to_owned(), "Parar")
+            }
+            ScreenShareStatus::Starting {
+                problem: Some(problem),
+            } => (capitalize(problem), "Parar"),
             ScreenShareStatus::Live { fps, kbps } => (live_label(*fps, *kbps), "Parar"),
             ScreenShareStatus::Failed { message } => (capitalize(message), "Fechar"),
         };

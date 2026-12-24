@@ -108,6 +108,12 @@ impl Model {
         self.screen.watching.iter().any(|w| w.user_id == user_id)
     }
 
+    /// A conexão não comporta a tela desta pessoa.
+    pub fn is_overloaded(&self, user_id: &str) -> bool {
+        let mut watching = self.screen.watching.iter();
+        watching.any(|w| w.user_id == user_id && w.overloaded)
+    }
+
     pub fn is_admin(&self) -> bool {
         self.account.as_ref().is_some_and(|a| a.role == Role::Admin)
     }

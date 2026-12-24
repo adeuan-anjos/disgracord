@@ -184,7 +184,7 @@ impl SfuClient {
     }
 
     /// Melhor esforço: o servidor também limpa quando a chamada termina.
-    async fn screen_stop(&self, session_id: String) {
+    pub async fn screen_stop(&self, session_id: String) {
         let request = self
             .authorized(Method::POST, "/api/screen/stop")
             .json(&ScreenStopRequest { session_id });

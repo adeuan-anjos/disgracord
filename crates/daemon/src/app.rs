@@ -197,6 +197,8 @@ enum Step {
     Net(NetEvent),
     Done(Done),
     Screen(Report),
+    /// A sala ainda mostra um compartilhamento que já acabou aqui.
+    GhostScreen,
     Diagnostics,
     Save,
     CheckUpdate,
@@ -356,6 +358,8 @@ impl App {
                     }
                 },
                 Some(report) = screen_rx.recv() => Step::Screen(report),
+                () = sleep_until(app.screens.ghost_due().unwrap_or_else(Instant::now)),
+                    if app.screens.ghost_due().is_some() => Step::GhostScreen,
                 _ = diagnostics.tick(), if !app.clients.is_empty() => Step::Diagnostics,
                 () = sleep_until(app.settings_dirty_at.unwrap_or_else(Instant::now)),
                     if app.settings_dirty_at.is_some() => Step::Save,
@@ -371,6 +375,7 @@ impl App {
                 Step::Net(event) => app.on_network(event),
                 Step::Done(done) => app.on_done(done),
                 Step::Screen(report) => app.on_screen(report),
+                Step::GhostScreen => app.stop_ghost_screen(),
                 Step::Diagnostics => app.send_diagnostics(),
                 Step::Save => app.save_settings(),
                 Step::CheckUpdate => app.check_for_update(),
@@ -1161,11 +1166,18 @@ impl App {
     /// Chamado a cada passo do laço: qualquer mudança de chamada, conta ou
     /// presença chega aos processos de tela sem que alguém precise lembrar.
     fn update_screens(&mut self) {
-        self.screens.sync(self.voice.in_voice, &self.participants);
+        let own_id = self.account.as_ref().map(|a| a.profile.user_id.as_str());
+        self.screens.sync(self.voice, &self.participants, own_id);
         let screen = self.screens.state();
         if screen != self.screen {
             self.screen = screen.clone();
             self.broadcast(&IpcEvent::ScreenStateChanged(screen));
+        }
+    }
+
+    fn stop_ghost_screen(&mut self) {
+        if let Some(network) = &self.network {
+            self.screens.stop_ghost(network.client.clone());
         }
     }
 

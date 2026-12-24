@@ -13,12 +13,14 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use disgracord_net::sfu_client::SfuClient;
 use disgracord_protocol::ParticipantState;
 use disgracord_protocol::helper::{
     self, EndReason, HelperCommand, HelperEvent, ShareSetup, SourceList, WatchSetup,
 };
 use disgracord_protocol::ipc::{
-    LocalScreenState, MAX_IPC_FRAME, ScreenShareStatus, ScreenSource, WatchedScreen,
+    LocalScreenState, LocalVoiceState, MAX_IPC_FRAME, ScreenShareStatus, ScreenSource,
+    WatchedScreen,
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
@@ -37,8 +39,12 @@ use windows::core::Owned;
 pub const SCREEN_EXE: &str = "disgracord-screen.exe";
 /// Janelas abertas ao mesmo tempo, o mesmo limite do servidor.
 const MAX_WATCHED: usize = 4;
-/// Do pedido de parada até encerrar à força. Cobre o aviso ao servidor.
-const STOP_TIMEOUT: Duration = Duration::from_millis(if cfg!(test) { 400 } else { 5_000 });
+/// Do pedido de parada até encerrar à força. Cobre, com folga, os cerca de 4 s
+/// que a rede tem para fechar e avisar o servidor.
+const STOP_TIMEOUT: Duration = Duration::from_millis(if cfg!(test) { 400 } else { 6_000 });
+/// Quanto a presença tem para refletir o fim de um compartilhamento.
+const GHOST_DELAY: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 1_500 });
+const MAX_GHOST_WAIT: Duration = Duration::from_secs(60);
 /// Da saída fechada até o processo sumir.
 const EXIT_TIMEOUT: Duration = Duration::from_secs(1);
 const LIST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -175,6 +181,41 @@ struct Watch {
     /// A sessão mudou e o processo ainda não se conectou à nova.
     moved: bool,
     live: bool,
+    overloaded: bool,
+}
+
+/// Compartilhamento que acabou aqui sem o servidor saber: o processo caiu, foi
+/// morto, ou o único aviso dele se perdeu.
+struct Ghost {
+    session_id: String,
+    due: Instant,
+    wait: Duration,
+}
+
+/// A sessão de voz que a presença nos atribui, só enquanto é deste computador.
+///
+/// A mesma conta pode estar na voz em outro, e o aviso disso pode se perder;
+/// o servidor não distingue os dois ao encerrar uma tela. Por isso uma sessão só
+/// é aceita quando muda junto com uma conexão feita por aqui.
+#[derive(Default)]
+struct OwnVoice {
+    connected: bool,
+    /// Conectou, e a presença com a sessão nova ainda não chegou.
+    changing: bool,
+    session_id: Option<String>,
+}
+
+impl OwnVoice {
+    fn update(&mut self, connected: bool, session_id: Option<&String>) {
+        if connected && !self.connected {
+            self.changing = true;
+        }
+        self.connected = connected;
+        if self.changing && session_id.is_some() && session_id != self.session_id.as_ref() {
+            self.session_id = session_id.cloned();
+            self.changing = false;
+        }
+    }
 }
 
 /// Um novo processo só começa depois que o anterior do mesmo papel terminou:
@@ -189,6 +230,8 @@ pub struct Screens {
     launcher: Launcher,
     reports: mpsc::UnboundedSender<Report>,
     in_voice: bool,
+    own_voice: OwnVoice,
+    ghost: Option<Ghost>,
     next_id: u64,
     share: Option<Helper>,
     status: ScreenShareStatus,
@@ -204,6 +247,8 @@ impl Screens {
             launcher,
             reports,
             in_voice: false,
+            own_voice: OwnVoice::default(),
+            ghost: None,
             next_id: 0,
             share: None,
             status: ScreenShareStatus::Stopped,
@@ -222,6 +267,7 @@ impl Screens {
                 .map(|(user_id, watch)| WatchedScreen {
                     user_id: user_id.clone(),
                     live: watch.live,
+                    overloaded: watch.overloaded,
                 })
                 .collect(),
         }
@@ -249,7 +295,7 @@ impl Screens {
             source_id,
         };
         self.share = Some(self.launch(Lane::Share, "share", &setup));
-        self.status = ScreenShareStatus::Starting;
+        self.status = ScreenShareStatus::Starting { problem: None };
         Ok(())
     }
 
@@ -293,6 +339,7 @@ impl Screens {
                 session_id,
                 moved: false,
                 live: false,
+                overloaded: false,
             },
         );
     }
@@ -303,13 +350,24 @@ impl Screens {
 
     /// Ajusta tudo à chamada e à presença atuais. Fora da chamada nada roda, o
     /// que cobre também sair da conta e perder o acesso.
-    pub fn sync(&mut self, in_voice: bool, participants: &[ParticipantState]) {
-        self.in_voice = in_voice;
-        if !in_voice {
+    pub fn sync(
+        &mut self,
+        voice: LocalVoiceState,
+        participants: &[ParticipantState],
+        own_id: Option<&str>,
+    ) {
+        self.in_voice = voice.in_voice;
+        if !voice.in_voice {
+            self.own_voice = OwnVoice::default();
+            self.ghost = None;
             self.stop_share();
             self.watches.clear();
             return;
         }
+        let own = participants
+            .iter()
+            .find(|p| Some(p.user_id.as_str()) == own_id);
+        self.look_for_ghost(voice.connected, own);
         self.watches.retain(|user_id, watch| {
             let person = participants.iter().find(|p| p.user_id == *user_id);
             let Some(screen) = person.and_then(|p| p.screen.as_ref()) else {
@@ -318,11 +376,54 @@ impl Screens {
             if watch.session_id != screen.session_id {
                 watch.session_id.clone_from(&screen.session_id);
                 watch.moved = true;
-                watch.live = false;
+                (watch.live, watch.overloaded) = (false, false);
                 let _ = watch.helper.commands.send(HelperCommand::Refresh);
             }
             true
         });
+    }
+
+    fn look_for_ghost(&mut self, connected: bool, own: Option<&ParticipantState>) {
+        let voice_session = own.and_then(|p| p.sfu_session_id.as_ref());
+        self.own_voice.update(connected, voice_session);
+        let ours = voice_session.is_some() && voice_session == self.own_voice.session_id.as_ref();
+        let screen = own.and_then(|p| p.screen.as_ref());
+        let Some(screen) = screen.filter(|_| ours && self.share.is_none()) else {
+            self.ghost = None;
+            return;
+        };
+        if self.ghost.as_ref().map(|g| &g.session_id) != Some(&screen.session_id) {
+            self.ghost = Some(Ghost {
+                session_id: screen.session_id.clone(),
+                due: Instant::now() + GHOST_DELAY,
+                wait: 2 * GHOST_DELAY,
+            });
+        }
+    }
+
+    /// Quando chamar [`Self::stop_ghost`].
+    pub fn ghost_due(&self) -> Option<Instant> {
+        self.ghost.as_ref().map(|g| g.due)
+    }
+
+    /// Encerra no servidor o compartilhamento que sobrou, e tenta de novo até a
+    /// presença deixar de mostrá-lo. O pedido cita a sessão: não alcança um
+    /// compartilhamento iniciado depois.
+    pub fn stop_ghost(&mut self, client: SfuClient) {
+        let Some(ghost) = &mut self.ghost else {
+            return;
+        };
+        let lane = self.lanes.get(&Lane::Share);
+        if lane.is_some_and(|task| !task.is_finished()) {
+            // O próprio processo ainda pode avisar.
+            ghost.due = Instant::now() + GHOST_DELAY;
+            return;
+        }
+        ghost.due = Instant::now() + ghost.wait;
+        ghost.wait = (2 * ghost.wait).min(MAX_GHOST_WAIT);
+        tracing::info!("encerrando no servidor um compartilhamento que já acabou");
+        let session_id = ghost.session_id.clone();
+        tokio::spawn(async move { client.screen_stop(session_id).await });
     }
 
     pub fn on_report(&mut self, report: Report) -> Option<Outcome> {
@@ -348,8 +449,10 @@ impl Screens {
                 self.status = match event {
                     HelperEvent::Connected => ScreenShareStatus::Live { fps: 0, kbps: 0 },
                     HelperEvent::Stats { fps, kbps } => ScreenShareStatus::Live { fps, kbps },
-                    HelperEvent::Reconnecting => ScreenShareStatus::Starting,
-                    HelperEvent::Ended { .. } => return None,
+                    HelperEvent::Reconnecting { reason } => {
+                        ScreenShareStatus::Starting { problem: reason }
+                    }
+                    HelperEvent::Overloaded { .. } | HelperEvent::Ended { .. } => return None,
                 };
                 return None;
             }
@@ -375,7 +478,10 @@ impl Screens {
             HelperReport::Event(event) => {
                 match event {
                     HelperEvent::Connected => (watch.live, watch.moved) = (true, false),
-                    HelperEvent::Reconnecting => watch.live = false,
+                    HelperEvent::Reconnecting { .. } => {
+                        (watch.live, watch.overloaded) = (false, false);
+                    }
+                    HelperEvent::Overloaded { active } => watch.overloaded = active,
                     HelperEvent::Stats { .. } | HelperEvent::Ended { .. } => {}
                 }
                 return None;
@@ -435,7 +541,7 @@ impl Screens {
 
     /// Encerra tudo e espera os processos saírem, no máximo o prazo de um.
     pub async fn shut_down(mut self) {
-        self.sync(false, &[]);
+        self.sync(LocalVoiceState::default(), &[], None);
         if let Some(listing) = self.listing.take() {
             listing.abort();
         }
@@ -586,6 +692,7 @@ fn fit_sources(mut sources: Vec<ScreenSource>) -> Vec<ScreenSource> {
 #[cfg(test)]
 mod tests {
     use std::io::{BufRead, Write};
+    use std::os::windows::fs::OpenOptionsExt;
 
     use disgracord_protocol::ipc::{IpcEvent, ScreenSourceKind, encode_frame};
     use disgracord_protocol::{Role, ScreenShare};
@@ -593,6 +700,14 @@ mod tests {
     use super::*;
 
     const WAIT: Duration = Duration::from_secs(20);
+    const IN_CALL: LocalVoiceState = LocalVoiceState {
+        in_voice: true,
+        connected: true,
+        muted: false,
+        deafened: false,
+        push_to_talk: false,
+        mic_test: false,
+    };
 
     /// O próprio executável de testes, no papel do processo auxiliar: roda só
     /// `fake_helper`, e as linhas do libtest são ignoradas como desconhecidas.
@@ -608,7 +723,7 @@ mod tests {
             log: dir.join("screen.log"),
         };
         let mut screens = Screens::new(launcher, reports);
-        screens.sync(true, &[]);
+        screens.sync(IN_CALL, &[], None);
         (screens, receiver)
     }
 
@@ -621,6 +736,13 @@ mod tests {
         let setup: serde_json::Value = serde_json::from_str(&setup).unwrap();
         assert_eq!(setup["token"], "segredo");
         let mode = setup["source_id"].as_str().or(setup["user_id"].as_str());
+        // O endereço do servidor é a pasta do teste: um arquivo exclusivo, que o
+        // Windows solta quando o processo morre, flagra dois ao mesmo tempo.
+        let vacancy = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .share_mode(0)
+            .open(Path::new(setup["server_url"].as_str().unwrap()).join("vaga"));
         // Fora da primeira linha do libtest, que não termina em quebra.
         println!();
         let say = |event: &HelperEvent| {
@@ -628,6 +750,11 @@ mod tests {
             std::io::stdout().flush().unwrap();
         };
         let end = |reason| say(&HelperEvent::Ended { reason });
+        if vacancy.is_err() {
+            return end(EndReason::Failed {
+                message: "o processo anterior ainda existe".into(),
+            });
+        }
         if mode == Some("sem-encoder") {
             return end(EndReason::Failed {
                 message: "sem encoder".into(),
@@ -652,9 +779,9 @@ mod tests {
         );
     }
 
-    fn access() -> Access {
+    fn access(dir: &Path) -> Access {
         Access {
-            server_url: "http://127.0.0.1:1".into(),
+            server_url: dir.to_string_lossy().into_owned(),
             token: "segredo".into(),
         }
     }
@@ -711,8 +838,11 @@ mod tests {
         let (mut screens, mut reports) = screens(dir.path());
         let failed = |s: &LocalScreenState| matches!(s.share, ScreenShareStatus::Failed { .. });
 
-        screens.start_share(access(), "sem-encoder".into()).unwrap();
-        assert_eq!(screens.state().share, ScreenShareStatus::Starting);
+        screens
+            .start_share(access(dir.path()), "sem-encoder".into())
+            .unwrap();
+        let starting = ScreenShareStatus::Starting { problem: None };
+        assert_eq!(screens.state().share, starting);
         let outcomes = until(&mut screens, &mut reports, failed).await;
         assert!(
             matches!(&outcomes[..], [Outcome::Problem(_)]),
@@ -725,24 +855,28 @@ mod tests {
             }
         );
 
-        screens.start_share(access(), "cai".into()).unwrap();
+        screens
+            .start_share(access(dir.path()), "cai".into())
+            .unwrap();
         until(&mut screens, &mut reports, failed).await;
 
         // Trocar de fonte espera o processo anterior, mesmo que ele trave.
-        screens.start_share(access(), "trava".into()).unwrap();
+        screens
+            .start_share(access(dir.path()), "trava".into())
+            .unwrap();
         until(&mut screens, &mut reports, |s| {
             matches!(s.share, ScreenShareStatus::Live { .. })
         })
         .await;
         screens
-            .start_share(access(), "monitor:DISPLAY1".into())
+            .start_share(access(dir.path()), "monitor:DISPLAY1".into())
             .unwrap();
         until(&mut screens, &mut reports, live).await;
 
         // Sair da chamada para tudo na hora, sem esperar o processo.
-        screens.sync(false, &[]);
+        screens.sync(LocalVoiceState::default(), &[], None);
         assert_eq!(screens.state(), LocalScreenState::default());
-        assert!(screens.start_share(access(), "x".into()).is_err());
+        assert!(screens.start_share(access(dir.path()), "x".into()).is_err());
         timeout(WAIT, screens.shut_down()).await.unwrap();
     }
 
@@ -750,14 +884,20 @@ mod tests {
     async fn watching_follows_the_publisher() {
         let dir = tempfile::tempdir().unwrap();
         let (mut screens, mut reports) = screens(dir.path());
-        assert!(screens.watch(access(), &person("bia", None)).is_err());
-        screens.watch(access(), &person("bia", Some("s1"))).unwrap();
+        assert!(
+            screens
+                .watch(access(dir.path()), &person("bia", None))
+                .is_err()
+        );
+        screens
+            .watch(access(dir.path()), &person("bia", Some("s1")))
+            .unwrap();
         let watching = |s: &LocalScreenState| s.watching.iter().any(|w| w.live);
         until(&mut screens, &mut reports, watching).await;
 
         // O publicador trocou de sessão: volta sozinho, mesmo se o processo
         // tiver desistido no meio.
-        screens.sync(true, &[person("bia", Some("s2"))]);
+        screens.sync(IN_CALL, &[person("bia", Some("s2"))], None);
         assert!(!watching(&screens.state()));
         let before = screens.next_id;
         let outcomes = until(&mut screens, &mut reports, watching).await;
@@ -765,7 +905,7 @@ mod tests {
         assert_eq!(screens.next_id, before + 1);
 
         // Parou de compartilhar: a janela fecha.
-        screens.sync(true, &[person("bia", None)]);
+        screens.sync(IN_CALL, &[person("bia", None)], None);
         assert_eq!(screens.state(), LocalScreenState::default());
         timeout(WAIT, screens.shut_down()).await.unwrap();
     }
@@ -776,11 +916,100 @@ mod tests {
         let (mut screens, _reports) = screens(dir.path());
         // Sem ceder à task, nenhum processo chega a iniciar.
         for user in ["a", "b", "c", "d", "a"] {
-            screens.watch(access(), &person(user, Some("s"))).unwrap();
+            screens
+                .watch(access(dir.path()), &person(user, Some("s")))
+                .unwrap();
         }
-        assert!(screens.watch(access(), &person("e", Some("s"))).is_err());
-        screens.sync(false, &[]);
+        assert!(
+            screens
+                .watch(access(dir.path()), &person("e", Some("s")))
+                .is_err()
+        );
         screens.shut_down().await;
+    }
+
+    /// Servidor que só anota as sessões que pedem para encerrar.
+    async fn stop_server() -> (SfuClient, mpsc::UnboundedReceiver<String>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (sender, stopped) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = Vec::new();
+                while !request.ends_with(b"}") {
+                    if stream.read_buf(&mut request).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                }
+                let request = String::from_utf8(request).unwrap();
+                assert!(request.starts_with("POST /api/screen/stop"));
+                let body = request.split_once("\r\n\r\n").unwrap().1;
+                let body: serde_json::Value = serde_json::from_str(body).unwrap();
+                let _ = sender.send(body["session_id"].as_str().unwrap().to_owned());
+                // Sem resposta: o pedido falha.
+            }
+        });
+        let token = disgracord_net::sfu_client::Secret::new("segredo");
+        (SfuClient::new(&url, Some(token)).unwrap(), stopped)
+    }
+
+    fn own(voice: &str, screen: Option<&str>) -> [ParticipantState; 1] {
+        let mut own = person("ana", screen);
+        own.sfu_session_id = Some(voice.into());
+        [own]
+    }
+
+    #[tokio::test]
+    async fn a_share_whose_process_died_is_stopped_on_the_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut screens, mut reports) = screens(dir.path());
+        let (client, mut stopped) = stop_server().await;
+        let sync = |screens: &mut Screens, voice, screen| {
+            screens.sync(IN_CALL, &own(voice, screen), Some("ana"));
+        };
+        sync(&mut screens, "v1", None);
+        screens
+            .start_share(access(dir.path()), "cai".into())
+            .unwrap();
+        // Enquanto há compartilhamento, a sessão na presença é legítima.
+        sync(&mut screens, "v1", Some("t1"));
+        assert!(screens.ghost_due().is_none());
+        until(&mut screens, &mut reports, |s| {
+            matches!(s.share, ScreenShareStatus::Failed { .. })
+        })
+        .await;
+
+        // Um pedido perdido é repetido enquanto a sala mostrar a tela.
+        for _ in 0..2 {
+            sync(&mut screens, "v1", Some("t1"));
+            while stopped.is_empty() {
+                sleep_until(screens.ghost_due().unwrap()).await;
+                screens.stop_ghost(client.clone());
+                tokio::time::sleep(GHOST_DELAY / 2).await;
+            }
+            assert_eq!(stopped.recv().await.unwrap(), "t1");
+        }
+
+        // Recomeçou, e a presença ainda é a antiga: nada a encerrar.
+        screens
+            .start_share(access(dir.path()), "tela".into())
+            .unwrap();
+        sync(&mut screens, "v1", Some("t1"));
+        assert!(screens.ghost_due().is_none());
+        screens.stop_share();
+
+        // A voz passou para outro computador, que compartilha a tela dele.
+        sync(&mut screens, "outro", Some("t2"));
+        assert!(screens.ghost_due().is_none());
+        // Já uma reconexão nossa troca a sessão de voz e a tela continua nossa.
+        let connecting = LocalVoiceState {
+            connected: false,
+            ..IN_CALL
+        };
+        screens.sync(connecting, &own("v1", Some("t1")), Some("ana"));
+        sync(&mut screens, "v2", Some("t1"));
+        assert!(screens.ghost_due().is_some());
+        timeout(WAIT, screens.shut_down()).await.unwrap();
     }
 
     #[test]
