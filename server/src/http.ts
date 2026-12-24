@@ -1,5 +1,9 @@
 const MAX_JSON_BODY = 64 * 1024;
 
+export function json(data: unknown, status = 200): Response {
+  return Response.json(data, { status });
+}
+
 /** Lê o corpo contando os bytes reais; `null` se passar de `maxBytes`. */
 export async function readBodyLimited(
   request: Request,

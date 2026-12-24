@@ -201,6 +201,21 @@ export interface SfuSecrets {
   SFU_APP_SECRET?: string;
 }
 
+export function requireSfuSecrets(
+  env: SfuSecrets,
+): { appId: string; appSecret: string } | null {
+  if (!env.SFU_APP_ID || !env.SFU_APP_SECRET) return null;
+  return { appId: env.SFU_APP_ID, appSecret: env.SFU_APP_SECRET };
+}
+
+/** Sessão já removida do banco, com os `mid`s que ainda precisam ser fechados no SFU. */
+export interface ClosedSession {
+  sfuSessionId: string;
+  mids: string[];
+}
+
+type CloseReason = "leave" | "ghost" | "replaced" | "revoked" | "rejected";
+
 /**
  * Fecha as tracks (envio e recepção) de uma sessão já descartada pelo servidor.
  *
@@ -211,7 +226,7 @@ export async function closeSessionTracks(
   secrets: SfuSecrets,
   sessionId: string,
   mids: string[],
-  reason: "leave" | "ghost" | "replaced" | "revoked",
+  reason: CloseReason,
 ): Promise<boolean> {
   const { SFU_APP_ID: appId, SFU_APP_SECRET: appSecret } = secrets;
   if (!appId || !appSecret || mids.length === 0) return false;
@@ -242,4 +257,16 @@ export async function closeSessionTracks(
     }
   }
   return allClosed;
+}
+
+/** Fecha várias sessões em paralelo; como `closeSessionTracks`, nunca lança. */
+export async function closeSessions(
+  secrets: SfuSecrets,
+  sessions: ClosedSession[],
+  reason: CloseReason,
+): Promise<boolean> {
+  const results = await Promise.all(
+    sessions.map((s) => closeSessionTracks(secrets, s.sfuSessionId, s.mids, reason)),
+  );
+  return results.every(Boolean);
 }

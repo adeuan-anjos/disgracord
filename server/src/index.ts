@@ -7,7 +7,7 @@ import {
   startLogin,
   withLoginHeaders,
 } from "./desktop.ts";
-import { readJson } from "./http.ts";
+import { json, readJson } from "./http.ts";
 import { downloadImage, uploadAvatar, uploadMedia } from "./media.ts";
 import { parseBio, parseDisplayName } from "./profile.ts";
 import {
@@ -16,13 +16,16 @@ import {
   type ChatInput,
   type Env,
 } from "./room_do.ts";
+import { handleScreen } from "./screen.ts";
 import {
   SfuError,
   closeSessionTracks,
+  closeSessions,
   closeSfuTracks,
   createSfuSession,
   publishLocalTrack,
   renegotiateSfuSession,
+  requireSfuSecrets,
   subscribeRemoteTracks,
   type RemoteTrackInput,
   type SessionDescription,
@@ -51,10 +54,6 @@ function positiveIntParam<T>(url: URL, name: string, fallback: T): number | T | 
   if (raw === null) return fallback;
   const value = Number(raw);
   return /^\d+$/.test(raw) && Number.isSafeInteger(value) && value > 0 ? value : undefined;
-}
-
-function json(data: unknown, status = 200): Response {
-  return Response.json(data, { status });
 }
 
 /** O domínio público atende por HTTPS; em HTTP só o `wrangler dev`. */
@@ -112,11 +111,6 @@ async function handleLogin(request: Request, url: URL, env: Env): Promise<Respon
   }
 }
 
-function requireSfuSecrets(env: Env): { appId: string; appSecret: string } | null {
-  if (!env.SFU_APP_ID || !env.SFU_APP_SECRET) return null;
-  return { appId: env.SFU_APP_ID, appSecret: env.SFU_APP_SECRET };
-}
-
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
@@ -142,7 +136,8 @@ export default {
       // Encerra só esta sessão; as de outros computadores continuam
       if (request.method === "POST" && url.pathname === "/api/logout") {
         await endSession(auth, session.token);
-        await stub.closeSessionSockets(session.id);
+        const screens = await stub.endLoginSession(session.id);
+        ctx.waitUntil(closeSessions(env, screens, "leave"));
         return json({ ok: true });
       }
 
@@ -244,10 +239,12 @@ export default {
         }
 
         // O usuário já foi revogado no DO: falha no SFU não pode falhar a revogação.
-        const sfuClosed = result.sfuSessionId
-          ? await closeSessionTracks(env, result.sfuSessionId, result.mids, "revoked")
-          : false;
-        return json({ ...result, sfu_closed: sfuClosed });
+        const { screens, ...voice } = result;
+        const sessions = voice.sfuSessionId
+          ? [{ sfuSessionId: voice.sfuSessionId, mids: voice.mids }, ...screens]
+          : screens;
+        const sfuClosed = sessions.length > 0 && (await closeSessions(env, sessions, "revoked"));
+        return json({ ...voice, sfu_closed: sfuClosed });
       }
 
       // Admin: restaurar usuário revogado (ele precisa entrar de novo)
@@ -452,6 +449,17 @@ export default {
         );
         return json({ ok: true });
       }
+
+      const screen = await handleScreen(
+        request,
+        url,
+        env,
+        ctx,
+        stub,
+        user.user_id,
+        session.id,
+      );
+      if (screen) return screen;
 
       return json({ error: "not_found" }, 404);
     } catch (err) {

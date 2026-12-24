@@ -122,7 +122,11 @@ Exceto onde indicado, as rotas exigem `Authorization: Bearer <token>`. Erros vê
 | `DELETE /api/messages/{id}` | Apaga uma mensagem (autor ou admin) |
 | `POST /api/media` | Envia uma imagem |
 | `GET /api/media/{id}` | Baixa uma imagem |
-| `POST /api/sfu/publish`, `POST /api/sfu/subscribe`, `PUT /api/sfu/renegotiate`, `PUT /api/sfu/tracks/close` | Proxy do Realtime SFU |
+| `POST /api/sfu/publish`, `POST /api/sfu/subscribe`, `PUT /api/sfu/renegotiate`, `PUT /api/sfu/tracks/close` | Proxy do Realtime SFU (voz) |
+| `POST /api/screen/publish` | Compartilha a tela: `{ mid, offer }` → `{ session_id, track_name, answer }` |
+| `POST /api/screen/watch` | Assiste à tela de `{ user_id }` → `{ session_id, publisher_session_id, offer }` |
+| `PUT /api/screen/renegotiate` | Conclui a recepção com `{ session_id, answer }` |
+| `POST /api/screen/stop` | Encerra o próprio envio ou recepção `{ session_id }` |
 
 ### Login do aplicativo
 
@@ -149,6 +153,14 @@ Responde `201 { media_id, width, height, mime, size_bytes }`. Apagar a última m
 
 Avatares seguem as mesmas regras, com limite de 1 MiB. Trocar ou remover o avatar apaga o anterior do R2.
 
+### Compartilhamento de tela
+
+Só quem está na voz pode compartilhar (409 `not_in_voice`), uma tela por usuário: publicar de novo substitui a anterior. `watch` responde 404 `not_sharing`, 400 `cannot_watch_self` ou 502 `sfu_track_rejected` enquanto o vídeo não chega ao SFU; nesse último caso, tente de novo. Cada usuário assiste a até 4 telas; a mais antiga dá lugar à nova. Usar a sessão de outra pessoa, ou uma já encerrada, responde 403 `session_not_owned`.
+
+Sair da voz, fazer logout, ser revogado ou ficar mais de 45 segundos sem conexão encerra o envio e as recepções do usuário, além de quem assistia a ele. Reconectar a voz não derruba a tela. O campo `screen` (`{ session_id, started_at }` ou `null`) de cada participante, em `presence_snapshot`, mostra quem compartilha.
+
+**Custo:** a 8 Mbps, cada espectador consome cerca de 3,6 GB por hora. O Realtime cobra só o tráfego que sai para os clientes: US$ 0,05 por GB depois de 1.000 GB grátis por mês, franquia que inclui a voz e equivale a cerca de 277 horas de espectador ([preços](https://developers.cloudflare.com/realtime/sfu/pricing/), dezembro de 2026).
+
 ### Backup
 
 Quando o chat muda, o servidor grava o histórico em `backups/messages-latest.json.gz` no bucket, no máximo a cada 6 horas. Cada backup substitui o anterior. Para mudar o intervalo, defina a variável `BACKUP_INTERVAL_MS`. O arquivo não é acessível pela API; para baixá-lo:
@@ -168,8 +180,8 @@ npx wrangler d1 migrations apply AUTH_DB --local
 ```bash
 npm run dev                      # servidor local em http://localhost:8787
 npm run types                    # gera worker-configuration.d.ts (não versionado)
-npm run typecheck                # gera os tipos e roda tsc
-npm test                         # testes do login e do perfil no workerd local, sem rede
+npm run typecheck                # gera os tipos e roda tsc em src e test
+npm test                         # testes de login, perfil e tela no workerd local, sem rede
 npm run auth:schema              # gera o esquema completo do Better Auth (banco novo)
 npx wrangler deploy --dry-run    # valida o bundle e os bindings sem publicar
 ```
