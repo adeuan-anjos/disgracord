@@ -42,6 +42,9 @@ pub struct ParticipantState {
     pub deafened: bool,
     pub sfu_session_id: Option<String>,
     pub track_name: Option<String>,
+    /// Compartilhamento de tela em andamento.
+    #[serde(default)]
+    pub screen: Option<ScreenShare>,
 }
 
 /// Payload SDP trocado com o backend (espelhando a API REST do Realtime SFU).

@@ -435,6 +435,7 @@ mod tests {
             deafened: false,
             sfu_session_id: None,
             track_name: None,
+            screen: None,
         };
         let model = Model {
             participants: vec![

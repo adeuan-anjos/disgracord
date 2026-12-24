@@ -67,6 +67,7 @@ impl State {
                 deafened: false,
                 sfu_session_id: Some(session.clone()),
                 track_name: Some(track.clone()),
+                screen: None,
             })
             .collect()
     }

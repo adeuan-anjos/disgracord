@@ -154,6 +154,20 @@ pub enum IpcCommand {
     AdminRestoreUser {
         user_id: String,
     },
+    /// A resposta é `ScreenSourcesLoaded` ou `ScreenSourcesFailed`.
+    ListScreenSources,
+    /// Exige estar na chamada. Substitui o compartilhamento em andamento.
+    StartScreenShare {
+        source_id: String,
+    },
+    StopScreenShare,
+    /// Abre uma janela com a tela da pessoa. Exige estar na chamada.
+    WatchScreen {
+        user_id: String,
+    },
+    StopWatching {
+        user_id: String,
+    },
     CheckForUpdate,
     ApplyUpdate,
     ShutdownDaemon,
@@ -194,6 +208,12 @@ pub enum IpcEvent {
     },
     DevicesUpdated(AudioDeviceList),
     AdminUsersLoaded(Vec<AdminUser>),
+    /// Só aqui, e não no snapshot: envelhece em segundos e pesa megabytes.
+    ScreenSourcesLoaded(Vec<ScreenSource>),
+    ScreenSourcesFailed {
+        message: String,
+    },
+    ScreenStateChanged(LocalScreenState),
     UpdateStatus(UpdateInfo),
     Toast {
         level: ToastLevel,
@@ -216,6 +236,8 @@ pub struct DaemonSnapshot {
     pub connection: ConnectionState,
     pub participants: Vec<ParticipantState>,
     pub voice: LocalVoiceState,
+    #[serde(default)]
+    pub screen: LocalScreenState,
     pub settings: UserSettings,
     pub devices: AudioDeviceList,
     /// Mensagens mais recentes, da mais antiga para a mais nova.
@@ -264,6 +286,77 @@ pub struct LocalVoiceState {
     pub mic_test: bool,
 }
 
+/// Telas enviadas e recebidas por este computador.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalScreenState {
+    pub share: ScreenShareStatus,
+    pub watching: Vec<WatchedScreen>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ScreenShareStatus {
+    #[default]
+    Stopped,
+    /// Também durante uma reconexão.
+    Starting,
+    Live {
+        fps: u32,
+        kbps: u32,
+    },
+    /// Fica até a próxima tentativa ou até sair da chamada.
+    Failed {
+        message: String,
+    },
+}
+
+impl ScreenShareStatus {
+    pub fn is_active(&self) -> bool {
+        matches!(self, Self::Starting | Self::Live { .. })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchedScreen {
+    pub user_id: String,
+    /// Recebendo imagem; falso enquanto conecta.
+    pub live: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScreenSourceKind {
+    Monitor,
+    Window,
+}
+
+/// Monitor ou janela que pode ser compartilhado.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenSource {
+    pub id: String,
+    pub kind: ScreenSourceKind,
+    pub title: String,
+    /// Nome do programa; vazio para monitores.
+    pub app: String,
+    pub width: u32,
+    pub height: u32,
+    pub primary: bool,
+    /// Só há imagem depois de a janela ser restaurada.
+    pub minimized: bool,
+    /// JPEG em base64.
+    pub thumbnail: Option<String>,
+}
+
+/// O título de uma janela é dado pessoal e não pode chegar a um log.
+impl std::fmt::Debug for ScreenSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScreenSource")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SpeakingLevel {
     pub user_id: String,
@@ -309,7 +402,7 @@ pub struct AudioDevice {
     pub is_likely_bluetooth_handsfree: bool,
 }
 
-/// Identidade dos dois executáveis para o Windows (`AppUserModelID`). O
+/// Identidade dos executáveis para o Windows (`AppUserModelID`). O
 /// instalador põe a mesma nos atalhos.
 pub const APP_ID: &str = "Disgracord.Desktop";
 
@@ -477,6 +570,20 @@ mod tests {
             panic!("variante errada")
         };
         assert_eq!(image_rgba_png.unwrap(), vec![0xAB; MAX_INLINE_PNG]);
+    }
+
+    #[test]
+    fn snapshots_without_screen_still_load() {
+        let mut json = serde_json::to_value(DaemonSnapshot::default()).unwrap();
+        json.as_object_mut().unwrap().remove("screen");
+        json["participants"] = serde_json::json!([{
+            "user_id": "u_1", "display_name": "Ana", "bio": "", "avatar_id": null,
+            "role": "user", "online": true, "in_voice": true, "muted": false,
+            "deafened": false, "sfu_session_id": null, "track_name": null,
+        }]);
+        let snapshot: DaemonSnapshot = serde_json::from_value(json).unwrap();
+        assert_eq!(snapshot.participants[0].screen, None);
+        assert_eq!(snapshot.screen, LocalScreenState::default());
     }
 
     #[test]

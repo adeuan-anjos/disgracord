@@ -18,9 +18,9 @@ use disgracord_net::voice_client::{
 };
 use disgracord_protocol::ipc::{
     AccountInfo, AudioDeviceList, ConnectionState, DaemonDiagnostics, DaemonSnapshot,
-    HotkeySettings, IPC_PROTOCOL_VERSION, IpcCommand, IpcEvent, IpcWelcome, LocalVoiceState,
-    PeerDiagnostics, SpeakingLevel, ToastLevel, UpdateInfo, UpdatePhase, UserSettings,
-    encode_frame,
+    HotkeySettings, IPC_PROTOCOL_VERSION, IpcCommand, IpcEvent, IpcWelcome, LocalScreenState,
+    LocalVoiceState, PeerDiagnostics, SpeakingLevel, ToastLevel, UpdateInfo, UpdatePhase,
+    UserSettings, encode_frame,
 };
 use disgracord_protocol::{
     AdminUser, ChatMessage, MAX_BIO, MAX_DISPLAY_NAME, MessagesPage, ParticipantState, SelfProfile,
@@ -36,6 +36,7 @@ use crate::ipc::{Frame, IpcInput, IpcServer};
 use crate::login::{self, Browser, LoginError};
 use crate::media::{self, CachedMedia, InFlight, MediaCache};
 use crate::notify::{Notice, Notifier};
+use crate::screen::{Access, Launcher, Outcome, Report, Screens};
 use crate::storage::{ChatState, SavedAccount, Storage, StoredCredentials, sanitize};
 use crate::tray::{Tray, TrayCommand, TrayState};
 use crate::updater::{self, UpdateError};
@@ -193,6 +194,7 @@ enum Step {
     Voice(VoiceEvent),
     Net(NetEvent),
     Done(Done),
+    Screen(Report),
     Diagnostics,
     Save,
     CheckUpdate,
@@ -222,6 +224,9 @@ pub struct App {
     connection: ConnectionState,
     participants: Vec<ParticipantState>,
     voice: LocalVoiceState,
+    screens: Screens,
+    /// O último estado de tela enviado à interface.
+    screen: LocalScreenState,
     settings: UserSettings,
     settings_dirty_at: Option<Instant>,
     devices: AudioDeviceList,
@@ -279,6 +284,8 @@ impl App {
             available_version: None,
             phase: UpdatePhase::Idle,
         };
+        let (screen_tx, mut screen_rx) = mpsc::unbounded_channel();
+        let screens = Screens::new(Launcher::installed(storage.root())?, screen_tx);
         let mut app = Self {
             cache: MediaCache::new(storage.media_cache_dir()),
             chat: storage.load_chat_state(),
@@ -299,6 +306,8 @@ impl App {
             connection: ConnectionState::LoggedOut,
             participants: Vec::new(),
             voice: LocalVoiceState::default(),
+            screens,
+            screen: LocalScreenState::default(),
             settings,
             settings_dirty_at: None,
             devices: AudioDeviceList::default(),
@@ -344,6 +353,7 @@ impl App {
                         continue;
                     }
                 },
+                Some(report) = screen_rx.recv() => Step::Screen(report),
                 _ = diagnostics.tick(), if !app.clients.is_empty() => Step::Diagnostics,
                 () = sleep_until(app.settings_dirty_at.unwrap_or_else(Instant::now)),
                     if app.settings_dirty_at.is_some() => Step::Save,
@@ -358,12 +368,14 @@ impl App {
                 Step::Voice(event) => app.on_voice(event),
                 Step::Net(event) => app.on_network(event),
                 Step::Done(done) => app.on_done(done),
+                Step::Screen(report) => app.on_screen(report),
                 Step::Diagnostics => app.send_diagnostics(),
                 Step::Save => app.save_settings(),
                 Step::CheckUpdate => app.check_for_update(),
                 Step::InstallNow => app.clients.clear(),
                 Step::Interrupted => app.exit = Some(Exit::Quit),
             }
+            app.update_screens();
             app.update_tray();
             if app.exit.is_none()
                 && app.clients.is_empty()
@@ -387,12 +399,17 @@ impl App {
         self.hotkeys = None;
         self.tray = None;
         self.notifier = None;
-        if let Some(mut network) = self.network.take() {
-            network.send(VoiceCommand::Leave);
-            if timeout(SHUTDOWN_TIMEOUT, &mut network.task).await.is_err() {
-                network.task.abort();
+        let network = self.network.take();
+        let leave = async {
+            if let Some(mut network) = network {
+                network.send(VoiceCommand::Leave);
+                if timeout(SHUTDOWN_TIMEOUT, &mut network.task).await.is_err() {
+                    network.task.abort();
+                }
             }
-        }
+        };
+        // O instalador precisa do executável de tela livre.
+        tokio::join!(leave, self.screens.shut_down());
     }
 
     // ----- Interface -----
@@ -442,6 +459,7 @@ impl App {
             connection: self.connection.clone(),
             participants: self.participants.clone(),
             voice: self.voice,
+            screen: self.screens.state(),
             settings: self.settings.clone(),
             devices: self.devices.clone(),
             messages: self.messages.clone(),
@@ -626,6 +644,13 @@ impl App {
             IpcCommand::AdminRestoreUser { user_id } => self.with_client(async move |client| {
                 TaskResult::Restored(client.restore_user(&user_id).await.map_err(friendly))
             }),
+            IpcCommand::ListScreenSources => self.screens.list(),
+            IpcCommand::StartScreenShare { source_id } => {
+                self.use_screens(|screens, access| screens.start_share(access, source_id));
+            }
+            IpcCommand::StopScreenShare => self.screens.stop_share(),
+            IpcCommand::WatchScreen { user_id } => self.watch_screen(&user_id),
+            IpcCommand::StopWatching { user_id } => self.screens.stop_watching(&user_id),
             IpcCommand::CheckForUpdate => self.check_for_update(),
             IpcCommand::ApplyUpdate => self.apply_update(),
             IpcCommand::ShutdownDaemon => self.exit = Some(Exit::Quit),
@@ -1099,6 +1124,60 @@ impl App {
             }
             self.voice = voice;
             self.broadcast(&IpcEvent::VoiceStateChanged(voice));
+        }
+    }
+
+    // ----- Tela -----
+
+    /// Chamado a cada passo do laço: qualquer mudança de chamada, conta ou
+    /// presença chega aos processos de tela sem que alguém precise lembrar.
+    fn update_screens(&mut self) {
+        self.screens.sync(self.voice.in_voice, &self.participants);
+        let screen = self.screens.state();
+        if screen != self.screen {
+            self.screen = screen.clone();
+            self.broadcast(&IpcEvent::ScreenStateChanged(screen));
+        }
+    }
+
+    fn use_screens(
+        &mut self,
+        action: impl FnOnce(&mut Screens, Access) -> Result<(), &'static str>,
+    ) {
+        let result = match &self.account {
+            Some(account) => action(
+                &mut self.screens,
+                Access {
+                    server_url: account.server_url.clone(),
+                    token: account.token.clone(),
+                },
+            ),
+            None => Err("Entre em uma conta antes de usar o compartilhamento de tela"),
+        };
+        if let Err(message) = result {
+            self.toast(ToastLevel::Error, message);
+        }
+    }
+
+    fn watch_screen(&mut self, user_id: &str) {
+        let person = self.participants.iter().find(|p| p.user_id == user_id);
+        let Some(person) = person.cloned() else {
+            return self.toast(ToastLevel::Error, "Esta pessoa não está mais na sala");
+        };
+        self.use_screens(|screens, access| screens.watch(access, &person));
+    }
+
+    fn on_screen(&mut self, report: Report) {
+        match self.screens.on_report(report) {
+            None => {}
+            Some(Outcome::Sources(Ok(sources))) => {
+                self.broadcast(&IpcEvent::ScreenSourcesLoaded(sources));
+            }
+            Some(Outcome::Sources(Err(message))) => {
+                self.broadcast(&IpcEvent::ScreenSourcesFailed { message });
+            }
+            Some(Outcome::Info(message)) => self.toast(ToastLevel::Info, message),
+            Some(Outcome::Problem(message)) => self.toast(ToastLevel::Error, message),
         }
     }
 

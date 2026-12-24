@@ -9,6 +9,7 @@ pub mod ipc;
 pub mod login;
 pub mod media;
 pub mod notify;
+pub mod screen;
 pub mod security;
 pub mod storage;
 pub mod tray;
