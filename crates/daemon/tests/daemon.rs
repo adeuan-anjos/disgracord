@@ -347,7 +347,7 @@ async fn access_requests_are_listed_approved_and_refused() {
     let refuse = IpcCommand::AdminRefuseRequest { email };
     send(&mut client, refuse.clone()).await;
     let message = until(&mut client, "recusar", toast).await;
-    assert_eq!(message, "Pedido recusado");
+    assert_eq!(message, "Pedido removido");
     assert_eq!(until(&mut client, "lista", loaded).await.len(), 1);
 
     send(&mut client, refuse).await;

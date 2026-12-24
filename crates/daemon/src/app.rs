@@ -669,7 +669,7 @@ impl App {
             }),
             IpcCommand::AdminRefuseRequest { email } => self.with_client(async move |client| {
                 let result = client.refuse_request(&email).await.map_err(friendly);
-                TaskResult::RequestAnswered(result, "Pedido recusado")
+                TaskResult::RequestAnswered(result, "Pedido removido")
             }),
             IpcCommand::ListScreenSources => self.screens.list(),
             IpcCommand::StartScreenShare { source_id } => {

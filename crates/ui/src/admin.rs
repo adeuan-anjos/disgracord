@@ -15,10 +15,10 @@ use crate::app::Root;
 use crate::model::untrusted_line;
 use crate::widgets::{caption, column, error_line, heading, on_click, person_avatar, row};
 
-/// Letras mostradas do que um desconhecido escreveu; a linha ainda corta o que
-/// não couber.
+/// Letras mostradas do nome que um desconhecido escolheu.
 const MAX_REQUEST_NAME: usize = 40;
-const MAX_REQUEST_EMAIL: usize = 80;
+/// O limite do servidor.
+const MAX_REQUEST_EMAIL: usize = 254;
 
 pub struct Admin {
     dialog: DialogHandle,
@@ -90,9 +90,7 @@ impl Root {
                 .header(
                     DialogHeader::new()
                         .child(DialogTitle::new("Administração"))
-                        .child(DialogDescription::new(
-                            "Quem pediu para entrar e quem já entrou neste servidor com o Google.",
-                        )),
+                        .child(DialogDescription::new("Quem pode entrar neste servidor.")),
                 )
                 .panel(
                     DialogPanel::new("admin-panel")
@@ -141,7 +139,8 @@ fn request_row(root: &Entity<Root>, request: &AccessRequest, cx: &App) -> impl I
         })
     };
     let actions = if approved {
-        row(4.).child(
+        // A largura da ação em `member_row`, para alinhar as duas listas.
+        row(4.).w(px(88.)).justify_end().child(
             button("request-cancel", "Cancelar", "Cancelar a aprovação")
                 .variant(ButtonVariant::Outline)
                 .on_click(refuse),
@@ -172,14 +171,11 @@ fn request_row(root: &Entity<Root>, request: &AccessRequest, cx: &App) -> impl I
                 .flex_1()
                 .min_w_0()
                 .child(heading(name.clone()).truncate())
-                .child(caption(email.clone(), cx).truncate()),
+                // É por ele que se decide: quebra a linha em vez de ser cortado.
+                .child(caption(email.clone(), cx).line_clamp(3).text_ellipsis()),
         )
         .when(approved, |this| {
-            this.child(
-                caption("Aprovado, ainda não entrou", cx)
-                    .w(px(104.))
-                    .flex_shrink_0(),
-            )
+            this.child(caption("Aprovado", cx).w(px(88.)).flex_shrink_0())
         })
         .child(actions.flex_shrink_0())
 }
