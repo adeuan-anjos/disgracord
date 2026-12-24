@@ -1,6 +1,6 @@
 # Disgraçord
 
-Voz de baixa latência e chat de texto e imagens para grupos pequenos de amigos que jogam juntos. É um aplicativo nativo para Windows, feito em **Rust + GPUI**, e cada grupo hospeda o próprio servidor na **Cloudflare** (Workers, Durable Objects, Realtime SFU e R2).
+Voz de baixa latência, compartilhamento de tela e chat de texto e imagens para grupos pequenos de amigos que jogam juntos. É um aplicativo nativo para Windows, feito em **Rust + GPUI**, e cada grupo hospeda o próprio servidor na **Cloudflare** (Workers, Durable Objects, Realtime SFU e R2).
 
 O objetivo é não competir com o jogo por memória, CPU ou GPU.
 
@@ -13,9 +13,16 @@ O objetivo é não competir com o jogo por memória, CPU ou GPU.
 
 Medido com o build de release em um Ryzen 9 9950X3D. A CPU em chamada varia com o processador e com a carga da máquina.
 
+A tabela não inclui o compartilhamento de tela, que usa CPU, GPU, VRAM e rede enquanto está ativo. Ele roda em um processo separado, aberto só para compartilhar ou assistir; ao terminar, o processo fecha e devolve tudo.
+
 ## Instalar
 
-Requer Windows 10 ou 11 de 64 bits.
+Requer Windows 10 ou 11 de 64 bits. Para compartilhar a tela ou assistir a uma, também é preciso:
+
+- Windows 10 versão 1903 ou mais nova;
+- placa de vídeo com driver atualizado e H.264 por hardware (codificação para compartilhar, decodificação para assistir);
+- nas edições N do Windows, o Media Feature Pack;
+- para compartilhar, cerca de 8 Mbps de upload.
 
 1. Em [**Releases**](https://github.com/adeuan-anjos/disgracord/releases/latest), baixe `Disgracord-Setup-v<versão>.exe`.
 2. Execute. Não precisa de administrador: ele instala em `%LOCALAPPDATA%\Programs\Disgraçord` e cria os atalhos no Menu Iniciar e, se você quiser, na área de trabalho.
@@ -33,6 +40,12 @@ Peça o endereço do servidor (`https://...`) a quem o administra, cole-o na tel
 Confira o endereço antes de entrar: quem administra o servidor vê seu nome e seu e-mail do Google. Nome, foto e bio podem ser mudados em **Configurações → Perfil**.
 
 Quem usava um convite de uma versão anterior precisa entrar de novo. O endereço do servidor já aparece preenchido.
+
+### Compartilhar a tela
+
+Na chamada, clique em **Compartilhar tela**, ao lado dos botões de voz, e escolha uma tela ou janela. O vídeo sai em 1080p, com meta de 60 quadros por segundo; se a rede não der conta, a qualidade diminui. O som do computador não é transmitido, e ninguém controla o seu computador.
+
+Para ver a tela de alguém, clique em **Assistir** ao lado do nome. Cada tela abre em uma janela própria, até 4 ao mesmo tempo. Sair da chamada encerra tudo.
 
 ### Atualizações automáticas
 
@@ -52,8 +65,9 @@ O backend fica em [`server/`](server/) e roda na sua conta da Cloudflare. O pass
 | --- | --- |
 | `disgracord-daemon.exe` (`crates/daemon`) | Login, voz, rede, uploads, bandeja, atalhos globais e atualizações. Não usa GPU. |
 | `disgracord.exe` (`crates/ui`) | Interface em GPUI. Só mostra o estado recebido do daemon e encerra depois de um tempo minimizada. |
+| `disgracord-screen.exe` (`crates/screen`) | Compartilhamento de tela: captura, H.264 por hardware e a janela de quem assiste. O daemon o abre sob demanda, um processo por tela. |
 | `crates/audio` | WASAPI, supressão de ruído, Opus 48 kbps com FEC e DTX, jitter buffer e mixer |
-| `crates/net` | WebRTC (`str0m`) com o Cloudflare Realtime SFU e sinalização |
+| `crates/net` | WebRTC (`str0m`) com o Cloudflare Realtime SFU, para voz e tela, e sinalização |
 | `crates/protocol` | Mensagens entre daemon, interface e servidor |
 | `server/` | Worker e Durable Object: login (Better Auth), presença, perfis, chat e proxy do SFU |
 | `installer/` | Instalador por usuário (Inno Setup) |
@@ -67,8 +81,9 @@ O backend fica em [`server/`](server/) e roda na sua conta da Cloudflare. O pass
 - **Atualizações:** manifesto assinado com Ed25519 e instalador conferido por SHA-256. Versões iguais ou mais antigas são recusadas.
 - **Imagens:** o bucket R2 é privado, e o Worker só entrega arquivos a usuários autenticados.
 - **Segredos do servidor:** existem apenas como secrets do Worker. O código que conclui o login vale 60 segundos, serve uma vez e só o hash dele é gravado.
+- **Compartilhamento de tela:** os títulos das janelas só aparecem no seletor; não vão para o servidor nem para os logs.
 
-O áudio é cifrado em trânsito, mas não de ponta a ponta: ele passa pelo SFU da Cloudflare.
+O áudio e o vídeo são cifrados em trânsito, mas não de ponta a ponta: eles passam pelo SFU da Cloudflare.
 
 ### Auditar o código
 
