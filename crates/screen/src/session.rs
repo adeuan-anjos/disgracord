@@ -4,7 +4,7 @@
 //! registra a configuração recebida nem nomes de janelas.
 
 use std::io::{BufRead, Write};
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -116,6 +116,26 @@ async fn stopped(commands: &mut Commands) {
     while !matches!(commands.recv().await, Some(HelperCommand::Stop) | None) {}
 }
 
+/// Espera `stopping` sem perder comandos: `Ok` diz se foi pedida a troca para uma
+/// janela, e `Err`, que é para parar.
+async fn wait_unless_stopped(
+    mut stopping: Pin<&mut impl Future<Output = ()>>,
+    commands: &mut Commands,
+) -> Result<bool, EndReason> {
+    let mut to_window = false;
+    loop {
+        tokio::select! {
+            () = &mut stopping => return Ok(to_window),
+            command = commands.recv() => match command {
+                Some(HelperCommand::Stop) | None => return Err(EndReason::Stopped),
+                Some(HelperCommand::OpenWindow) => to_window = true,
+                // Outra troca de sessão: a conexão seguinte já é com a mais nova.
+                Some(_) => {}
+            },
+        }
+    }
+}
+
 fn failed(message: impl Into<String>) -> EndReason {
     EndReason::Failed {
         message: message.into(),
@@ -154,6 +174,26 @@ fn emit_stats(stats: ScreenStats) {
             kbps: stats.kbps,
         });
     }
+}
+
+type Opened = Result<(Viewer, std::sync::mpsc::Receiver<ViewerNotice>)>;
+
+/// Abre dentro da interface, se `config` pedir; não dando, em uma janela.
+fn open_viewer(config: ViewerConfig) -> Opened {
+    if config.embed.is_some() {
+        match Viewer::open(config.clone()) {
+            Ok(opened) => return Ok(opened),
+            Err(error) => not_embedded(&format!("{error:#}")),
+        }
+    }
+    Viewer::open(ViewerConfig {
+        embed: None,
+        ..config
+    })
+}
+
+fn not_embedded(reason: &str) {
+    tracing::warn!(reason, "sem imagem dentro da interface; abrindo uma janela");
 }
 
 /// Avisos da janela para o laço da sessão.
@@ -195,9 +235,7 @@ impl KeyframePace {
     }
 }
 
-type Opened = Result<(Viewer, std::sync::mpsc::Receiver<ViewerNotice>)>;
-
-/// A própria tela como os outros a veem: a janela recebe os mesmos quadros que
+/// A própria tela como os outros a veem: a prévia recebe os mesmos quadros que
 /// vão para a rede.
 #[derive(Default)]
 struct Preview {
@@ -206,31 +244,48 @@ struct Preview {
     opening: Option<JoinHandle<Opened>>,
     notices: Option<mpsc::UnboundedReceiver<ViewerNotice>>,
     keyframes: KeyframePace,
+    /// Dentro da interface, ou abrindo nela.
+    embedded: bool,
 }
 
 impl Preview {
-    fn open(&mut self) {
+    fn open(&mut self, embed: Option<i64>) {
         if self.opening.is_some() || self.notices.is_some() {
             return;
         }
         let config = ViewerConfig {
             title: "Sua tela (prévia)".into(),
-            adapter: None,
             // Compartilhando a tela inteira, ela apareceria dentro de si mesma.
             hide_from_capture: true,
+            embed,
+            ..Default::default()
         };
-        self.opening = Some(spawn_blocking(move || Viewer::open(config)));
+        self.embedded = embed.is_some();
+        self.opening = Some(spawn_blocking(move || open_viewer(config)));
+    }
+
+    /// Da interface para uma janela.
+    fn open_window(&mut self) {
+        if self.embedded {
+            drop(self.dismiss());
+            self.open(None);
+        }
     }
 
     /// Não espera a janela, que pode estar presa no driver.
     fn close(&mut self, problem: Option<String>) -> JoinHandle<()> {
+        emit(&HelperEvent::Preview {
+            open: false,
+            surface: None,
+            problem,
+        });
+        self.dismiss()
+    }
+
+    fn dismiss(&mut self) -> JoinHandle<()> {
         self.notices = None;
         let opening = self.opening.take();
         let viewer = self.viewer.lock().expect("lock").take();
-        emit(&HelperEvent::Preview {
-            open: false,
-            problem,
-        });
         spawn_blocking(move || drop((opening, viewer)))
     }
 
@@ -243,10 +298,13 @@ impl Preview {
                 self.opening = None;
                 match opened {
                     Ok(Ok((viewer, window))) => {
+                        let surface = viewer.surface().map(str::to_owned);
+                        self.embedded = surface.is_some();
                         *self.viewer.lock().expect("lock") = Some(viewer);
                         self.notices = Some(window_notices(window));
                         emit(&HelperEvent::Preview {
                             open: true,
+                            surface,
                             problem: None,
                         });
                         self.keyframes = KeyframePace::default();
@@ -262,6 +320,10 @@ impl Preview {
                         if self.keyframes.allow(Instant::now()) {
                             return;
                         }
+                    }
+                    Some(ViewerNotice::Failed(message)) if self.embedded => {
+                        not_embedded(&message);
+                        self.open_window();
                     }
                     Some(ViewerNotice::Failed(message)) => drop(self.close(Some(message))),
                     Some(ViewerNotice::Closed) | None => drop(self.close(None)),
@@ -327,7 +389,8 @@ async fn share_until_stopped(setup: ShareSetup, mut commands: Commands) -> EndRe
     let reason = loop {
         tokio::select! {
             command = commands.recv() => match command {
-                Some(HelperCommand::OpenPreview) => preview.open(),
+                Some(HelperCommand::OpenPreview { adapter }) => preview.open(adapter),
+                Some(HelperCommand::OpenWindow) => preview.open_window(),
                 Some(HelperCommand::ClosePreview) => drop(preview.close(None)),
                 Some(HelperCommand::Refresh) => {}
                 Some(HelperCommand::Stop) | None => break Some(EndReason::Stopped),
@@ -409,22 +472,21 @@ async fn watch_until_stopped(setup: WatchSetup, mut commands: Commands) -> EndRe
         token,
         user_id,
         display_name,
+        adapter,
     } = setup;
     let client = match SfuClient::new(&server_url, Some(Secret::new(token))) {
         Ok(client) => client,
         Err(error) => return failed(error.to_string()),
     };
-    let config = ViewerConfig {
+    let mut config = ViewerConfig {
         title: format!("Tela de {display_name}"),
-        adapter: None,
-        hide_from_capture: false,
+        embed: adapter,
+        ..Default::default()
     };
-    let (viewer, window) = match spawn_blocking(move || Viewer::open(config)).await {
-        Ok(Ok(opened)) => opened,
-        Ok(Err(error)) => return failed(format!("{error:#}")),
-        Err(_) => return failed("falha interna ao abrir a janela"),
+    let (mut viewer, mut notices) = match show(&config).await {
+        Ok(shown) => shown,
+        Err(reason) => return reason,
     };
-    let mut notices = window_notices(window);
 
     let mut network = ScreenViewer::start(client.clone(), user_id.clone());
     let mut stats = interval(STATS_INTERVAL);
@@ -432,6 +494,7 @@ async fn watch_until_stopped(setup: WatchSetup, mut commands: Commands) -> EndRe
     let mut last_error = String::new();
     let mut struggle = Struggle::default();
     let reason = loop {
+        let mut to_window = false;
         tokio::select! {
             command = commands.recv() => match command {
                 Some(HelperCommand::Refresh) => {
@@ -440,22 +503,26 @@ async fn watch_until_stopped(setup: WatchSetup, mut commands: Commands) -> EndRe
                     emit(&HelperEvent::Reconnecting { reason: None });
                     // Primeiro a antiga: a nova poderia ser trocada por ela no servidor.
                     let mut stopping = pin!(network.stop());
-                    let stop = tokio::select! {
-                        () = &mut stopping => false,
-                        () = stopped(&mut commands) => true,
-                    };
-                    if stop {
-                        // Um segundo aviso não caberia no prazo do daemon.
-                        close(viewer, stopping).await;
-                        return EndReason::Stopped;
+                    match wait_unless_stopped(stopping.as_mut(), &mut commands).await {
+                        Ok(asked) => to_window = asked && viewer.surface().is_some(),
+                        Err(reason) => {
+                            // Um segundo aviso não caberia no prazo do daemon.
+                            close(viewer, stopping).await;
+                            return reason;
+                        }
                     }
                     network = ScreenViewer::start(client.clone(), user_id.clone());
                 }
-                Some(HelperCommand::OpenPreview | HelperCommand::ClosePreview) => {}
+                Some(HelperCommand::OpenWindow) => to_window = viewer.surface().is_some(),
+                Some(HelperCommand::OpenPreview { .. } | HelperCommand::ClosePreview) => {}
                 Some(HelperCommand::Stop) | None => break EndReason::Stopped,
             },
             notice = notices.recv() => match notice {
                 Some(ViewerNotice::KeyframeNeeded) => network.request_keyframe(),
+                Some(ViewerNotice::Failed(message)) if viewer.surface().is_some() => {
+                    not_embedded(&message);
+                    to_window = true;
+                }
                 Some(ViewerNotice::Failed(message)) => break failed(message),
                 Some(ViewerNotice::Closed) | None => break EndReason::WindowClosed,
             },
@@ -480,9 +547,36 @@ async fn watch_until_stopped(setup: WatchSetup, mut commands: Commands) -> EndRe
                 }
             }
         }
+        if to_window {
+            // A conexão continua: a janela só precisa de um quadro-chave, que ela pede.
+            config.embed = None;
+            let shown = match show(&config).await {
+                Ok(shown) => shown,
+                Err(reason) => break reason,
+            };
+            let embedded = std::mem::replace(&mut viewer, shown.0);
+            notices = shown.1;
+            spawn_blocking(move || drop(embedded));
+        }
     };
     close(viewer, network.stop()).await;
     reason
+}
+
+type Shown = (Viewer, mpsc::UnboundedReceiver<ViewerNotice>);
+
+/// Abre a exibição e informa ao daemon onde ela está.
+async fn show(config: &ViewerConfig) -> Result<Shown, EndReason> {
+    let config = config.clone();
+    match spawn_blocking(move || open_viewer(config)).await {
+        Ok(Ok((viewer, window))) => {
+            let surface = viewer.surface().map(str::to_owned);
+            emit(&HelperEvent::View { surface });
+            Ok((viewer, window_notices(window)))
+        }
+        Ok(Err(error)) => Err(failed(format!("{error:#}"))),
+        Err(_) => Err(failed("falha interna ao abrir a janela")),
+    }
 }
 
 /// A janela some na hora; o aviso ao servidor pode demorar.
@@ -511,6 +605,28 @@ mod tests {
             .filter(|&s| pace.allow(start + Duration::from_secs(s)))
             .collect();
         assert_eq!(asked, [200, 201]);
+    }
+
+    #[tokio::test]
+    async fn a_window_asked_for_while_the_session_changes_is_not_lost() {
+        let (sender, mut commands) = mpsc::unbounded_channel();
+        for (sent, expected) in [
+            (vec![], Ok(false)),
+            (
+                vec![HelperCommand::OpenWindow, HelperCommand::Refresh],
+                Ok(true),
+            ),
+            (
+                vec![HelperCommand::OpenWindow, HelperCommand::Stop],
+                Err(EndReason::Stopped),
+            ),
+        ] {
+            for command in sent {
+                sender.send(command).unwrap();
+            }
+            let stopping = pin!(tokio::time::sleep(Duration::from_millis(30)));
+            assert_eq!(wait_unless_stopped(stopping, &mut commands).await, expected);
+        }
     }
 
     #[test]

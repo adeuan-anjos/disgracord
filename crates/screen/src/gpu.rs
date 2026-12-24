@@ -63,6 +63,10 @@ pub fn adapters() -> Result<Vec<Adapter>> {
     }
 }
 
+pub(crate) fn luid_value(luid: LUID) -> i64 {
+    i64::from(luid.HighPart) << 32 | i64::from(luid.LowPart)
+}
+
 /// Adaptador que alimenta o monitor e se ele está em HDR agora.
 pub(crate) fn monitor_output(adapters: &[Adapter], monitor: HMONITOR) -> Option<(usize, bool)> {
     for (position, adapter) in adapters.iter().enumerate() {
@@ -243,10 +247,21 @@ pub(crate) struct VideoProcessor {
     enumerator: ID3D11VideoProcessorEnumerator,
     processor: ID3D11VideoProcessor,
     pub input: (u32, u32),
-    output: (u32, u32),
+    pub output: (u32, u32),
 }
 
 impl VideoProcessor {
+    /// Do vídeo decodificado para a tela.
+    pub fn for_display(gpu: &Gpu, input: (u32, u32), output: (u32, u32)) -> Result<Self> {
+        Self::new(
+            gpu,
+            input,
+            output,
+            DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+            DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+        )
+    }
+
     pub fn new(
         gpu: &Gpu,
         input: (u32, u32),

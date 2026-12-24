@@ -539,8 +539,10 @@ impl App {
         }
         if self.clients.is_empty() {
             self.engine.handle().set_monitored(false);
-            // Sem janela aberta, ninguém conseguiria desligar o teste.
+            // Sem janela aberta, ninguém conseguiria desligar o teste nem ver a
+            // tela que estava nela.
             self.set_mic_test(false);
+            self.screens.close_embedded();
         }
     }
 
@@ -660,7 +662,9 @@ impl App {
                 self.use_screens(|screens, access| screens.start_share(access, source_id));
             }
             IpcCommand::StopScreenShare => self.screens.stop_share(),
-            IpcCommand::WatchScreen { user_id } => self.watch_screen(&user_id),
+            IpcCommand::WatchScreen { user_id, adapter } => {
+                self.watch_screen(&user_id, adapter);
+            }
             IpcCommand::StopWatching { user_id } => self.screens.stop_watching(&user_id),
             IpcCommand::CheckForUpdate => self.check_for_update(),
             IpcCommand::ApplyUpdate => self.apply_update(),
@@ -1207,12 +1211,12 @@ impl App {
         }
     }
 
-    fn watch_screen(&mut self, user_id: &str) {
+    fn watch_screen(&mut self, user_id: &str, adapter: Option<i64>) {
         let person = self.participants.iter().find(|p| p.user_id == user_id);
         let Some(person) = person.cloned() else {
             return self.toast(ToastLevel::Error, "Esta pessoa não está mais na sala");
         };
-        self.use_screens(|screens, access| screens.watch(access, &person));
+        self.use_screens(|screens, access| screens.watch(access, &person, adapter));
     }
 
     fn on_screen(&mut self, report: Report) {
@@ -1905,6 +1909,47 @@ mod tests {
         };
         app.clients.insert(1, client);
         (app, events)
+    }
+
+    #[tokio::test]
+    async fn the_embedded_screen_closes_with_the_last_interface() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _events) = app(Storage::at(dir.path().join("dados")).unwrap());
+        app.clients.insert(
+            2,
+            Client {
+                pid: 0,
+                frames: mpsc::channel(64).0,
+                focused: false,
+            },
+        );
+        let voice = LocalVoiceState {
+            in_voice: true,
+            ..LocalVoiceState::default()
+        };
+        app.screens.sync(voice, true, &[], None);
+        let person = |id: &str| {
+            serde_json::from_value::<ParticipantState>(serde_json::json!({
+                "user_id": id, "display_name": id, "bio": "", "avatar_id": null,
+                "role": "user", "online": true, "in_voice": true, "muted": false,
+                "deafened": false, "sfu_session_id": null, "track_name": null,
+                "screen": {"session_id": "s", "started_at": 1},
+            }))
+            .unwrap()
+        };
+        for (id, adapter) in [("bia", Some(7)), ("caio", None)] {
+            let access = Access {
+                server_url: String::new(),
+                token: String::new(),
+            };
+            app.screens.watch(access, &person(id), adapter).unwrap();
+        }
+        app.on_ipc(IpcInput::Disconnected { client: 1 });
+        assert_eq!(app.screens.state().watching.len(), 2);
+        app.on_ipc(IpcInput::Disconnected { client: 2 });
+        let watching = app.screens.state().watching;
+        assert_eq!(watching.len(), 1, "a janela separada continua");
+        assert_eq!(watching[0].user_id, "caio");
     }
 
     #[tokio::test]

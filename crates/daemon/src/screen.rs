@@ -18,7 +18,7 @@ use disgracord_protocol::helper::{
     self, EndReason, HelperCommand, HelperEvent, ShareSetup, SourceList, WatchSetup,
 };
 use disgracord_protocol::ipc::{
-    LocalScreenState, LocalVoiceState, MAX_IPC_FRAME, ScreenShareStatus, ScreenSource,
+    LocalScreenState, LocalVoiceState, MAX_IPC_FRAME, ScreenShareStatus, ScreenSource, ScreenView,
     WatchedScreen,
 };
 use disgracord_protocol::{ParticipantState, ScreenShare};
@@ -37,7 +37,7 @@ use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows::core::Owned;
 
 pub const SCREEN_EXE: &str = "disgracord-screen.exe";
-/// Janelas abertas ao mesmo tempo, o mesmo limite do servidor.
+/// Telas abertas ao mesmo tempo, o mesmo limite do servidor.
 const MAX_WATCHED: usize = 4;
 /// Do pedido de parada até encerrar à força. Cobre, com folga, os cerca de 4 s
 /// que a rede tem para fechar e avisar o servidor.
@@ -187,8 +187,20 @@ struct Share {
     absent_since: Option<Instant>,
     revivals: u32,
     launched_at: Instant,
-    /// A janela com a própria tela está aberta, segundo o processo.
-    preview: bool,
+    /// Onde a própria tela aparece, desde o pedido.
+    preview: Option<ScreenView>,
+    /// Pedidos de fechar a prévia ainda sem resposta. Até lá, o que o processo
+    /// conta é sobre uma prévia que já foi dispensada.
+    closing_previews: u32,
+}
+
+impl Share {
+    fn close_preview(&mut self) {
+        if self.preview.take().is_some() {
+            self.closing_previews += 1;
+            let _ = self.helper.commands.send(HelperCommand::ClosePreview);
+        }
+    }
 }
 
 struct Watch {
@@ -200,6 +212,30 @@ struct Watch {
     moved: bool,
     live: bool,
     overloaded: bool,
+    view: ScreenView,
+}
+
+impl Watch {
+    fn embedded(&self) -> bool {
+        self.view != ScreenView::Window
+    }
+}
+
+fn requested_view(adapter: Option<i64>) -> ScreenView {
+    match adapter {
+        Some(_) => ScreenView::Embedded { surface: None },
+        None => ScreenView::Window,
+    }
+}
+
+/// O lugar que o processo informou: sem `surface`, uma janela. Já pedida em uma
+/// janela, a imagem dentro da interface é um aviso atrasado.
+fn reported_view(current: Option<&ScreenView>, surface: Option<String>) -> ScreenView {
+    if surface.is_none() || current == Some(&ScreenView::Window) {
+        ScreenView::Window
+    } else {
+        ScreenView::Embedded { surface }
+    }
 }
 
 /// Compartilhamento que acabou aqui sem o servidor saber: o processo caiu, foi
@@ -280,9 +316,13 @@ impl Screens {
 
     /// A prévia da própria tela aparece em `watching` com o próprio usuário.
     pub fn state(&self) -> LocalScreenState {
-        let preview = self.share.as_ref().is_some_and(|share| share.preview);
+        let preview = self.share.as_ref().and_then(|share| share.preview.clone());
         LocalScreenState {
             share: self.status.clone(),
+            sharing_monitor: self
+                .share
+                .as_ref()
+                .is_some_and(|share| share.setup.source_id.starts_with("monitor:")),
             watching: self
                 .watches
                 .iter()
@@ -290,15 +330,17 @@ impl Screens {
                     user_id: user_id.clone(),
                     live: watch.live,
                     overloaded: watch.overloaded,
+                    view: watch.view.clone(),
                 })
                 .chain(
                     self.own_id
                         .iter()
-                        .filter(|_| preview)
-                        .map(|own| WatchedScreen {
+                        .zip(preview)
+                        .map(|(own, view)| WatchedScreen {
                             user_id: own.clone(),
                             live: true,
                             overloaded: false,
+                            view,
                         }),
                 )
                 .collect(),
@@ -338,7 +380,8 @@ impl Screens {
             absent_since: None,
             revivals,
             launched_at: Instant::now(),
-            preview: false,
+            preview: None,
+            closing_previews: 0,
         });
         self.status = ScreenShareStatus::Starting { problem: None };
     }
@@ -348,49 +391,87 @@ impl Screens {
         self.status = ScreenShareStatus::Stopped;
     }
 
-    /// Repetir para quem já está sendo assistido é inofensivo.
-    pub fn watch(&mut self, access: Access, person: &ParticipantState) -> Result<(), &'static str> {
+    /// `adapter` é a placa da interface, para mostrar a tela dentro dela, no lugar
+    /// da que estiver lá. Sem ele, uma tela já aberta na interface vai para uma
+    /// janela. Fora isso, repetir para quem já está sendo assistido é inofensivo.
+    pub fn watch(
+        &mut self,
+        access: Access,
+        person: &ParticipantState,
+        adapter: Option<i64>,
+    ) -> Result<(), &'static str> {
         if !self.in_voice {
             return Err("Entre na voz antes de assistir a uma tela");
         }
         if self.own_id.as_ref() == Some(&person.user_id) {
-            return self.open_preview();
+            return self.open_preview(adapter);
         }
         let Some(screen) = &person.screen else {
             return Err("Esta pessoa não está compartilhando a tela");
         };
-        if self.watches.contains_key(&person.user_id) {
+        if let Some(watch) = self.watches.get_mut(&person.user_id) {
+            if adapter.is_none() && watch.embedded() {
+                watch.view = ScreenView::Window;
+                watch.setup.adapter = None;
+                let _ = watch.helper.commands.send(HelperCommand::OpenWindow);
+            }
             return Ok(());
         }
-        if self.watches.len() >= MAX_WATCHED {
+        let replaced = |watch: &Watch| adapter.is_some() && watch.embedded();
+        if self.watches.values().filter(|w| !replaced(w)).count() >= MAX_WATCHED {
             return Err("Feche uma das telas abertas antes de assistir a outra");
+        }
+        if adapter.is_some() {
+            self.close_embedded();
         }
         let setup = WatchSetup {
             server_url: access.server_url,
             token: access.token,
             user_id: person.user_id.clone(),
             display_name: person.display_name.clone(),
+            adapter,
         };
         self.start_watch(setup, screen.session_id.clone());
         Ok(())
     }
 
     /// Só do que este computador compartilha: a mesma conta pode estar
-    /// compartilhando de outro. O estado muda quando a janela abre.
-    fn open_preview(&mut self) -> Result<(), &'static str> {
-        match (&self.share, &self.status) {
-            (Some(share), ScreenShareStatus::Live { .. }) => {
-                let _ = share.helper.commands.send(HelperCommand::OpenPreview);
-                Ok(())
-            }
-            (Some(_), _) => Err("A sua tela ainda está conectando"),
-            (None, _) => Err("Este computador não está compartilhando a tela"),
+    /// compartilhando de outro.
+    fn open_preview(&mut self, adapter: Option<i64>) -> Result<(), &'static str> {
+        let Some(share) = &mut self.share else {
+            return Err("Este computador não está compartilhando a tela");
+        };
+        if !matches!(self.status, ScreenShareStatus::Live { .. }) && share.preview.is_none() {
+            return Err("A sua tela ainda está conectando");
+        }
+        let command = match &share.preview {
+            None => HelperCommand::OpenPreview { adapter },
+            Some(ScreenView::Embedded { .. }) if adapter.is_none() => HelperCommand::OpenWindow,
+            Some(_) => return Ok(()),
+        };
+        share.preview = Some(requested_view(adapter));
+        let _ = share.helper.commands.send(command);
+        if adapter.is_some() {
+            self.watches.retain(|_, watch| !watch.embedded());
+        }
+        Ok(())
+    }
+
+    /// Fecha a tela que aparece dentro da interface: outra vai entrar no lugar,
+    /// ou não há mais interface.
+    pub fn close_embedded(&mut self) {
+        self.watches.retain(|_, watch| !watch.embedded());
+        if let Some(share) = &mut self.share
+            && matches!(share.preview, Some(ScreenView::Embedded { .. }))
+        {
+            share.close_preview();
         }
     }
 
     fn start_watch(&mut self, setup: WatchSetup, session_id: String) {
         let lane = Lane::Watch(setup.user_id.clone());
         let helper = self.launch(lane, "watch", &setup);
+        let view = requested_view(setup.adapter);
         self.watches.insert(
             setup.user_id.clone(),
             Watch {
@@ -400,6 +481,7 @@ impl Screens {
                 moved: false,
                 live: false,
                 overloaded: false,
+                view,
             },
         );
     }
@@ -407,8 +489,8 @@ impl Screens {
     pub fn stop_watching(&mut self, user_id: &str) {
         if self.own_id.as_deref() != Some(user_id) {
             self.watches.remove(user_id);
-        } else if let Some(share) = &self.share {
-            let _ = share.helper.commands.send(HelperCommand::ClosePreview);
+        } else if let Some(share) = &mut self.share {
+            share.close_preview();
         }
     }
 
@@ -561,8 +643,20 @@ impl Screens {
 
     fn on_share(&mut self, event: HelperReport) -> Option<Outcome> {
         let reason = match event {
-            HelperReport::Event(HelperEvent::Preview { open, problem }) => {
-                self.share.as_mut()?.preview = open;
+            HelperReport::Event(HelperEvent::Preview {
+                open,
+                surface,
+                problem,
+            }) => {
+                let share = self.share.as_mut()?;
+                if share.closing_previews > 0 {
+                    share.closing_previews -= u32::from(!open);
+                } else if open {
+                    let current = share.preview.take();
+                    share.preview = Some(reported_view(current.as_ref(), surface));
+                } else {
+                    share.preview = None;
+                }
                 return problem.map(|problem| {
                     Outcome::Problem(format!(
                         "Não foi possível mostrar a prévia da sua tela\n{problem}"
@@ -577,6 +671,7 @@ impl Screens {
                         ScreenShareStatus::Starting { problem: reason }
                     }
                     HelperEvent::Overloaded { .. }
+                    | HelperEvent::View { .. }
                     | HelperEvent::Preview { .. }
                     | HelperEvent::Ended { .. } => return None,
                 };
@@ -608,6 +703,13 @@ impl Screens {
                         (watch.live, watch.overloaded) = (false, false);
                     }
                     HelperEvent::Overloaded { active } => watch.overloaded = active,
+                    HelperEvent::View { surface } => {
+                        if surface.is_none() {
+                            // Vale também se ele precisar ser reiniciado.
+                            watch.setup.adapter = None;
+                        }
+                        watch.view = reported_view(Some(&watch.view), surface);
+                    }
                     HelperEvent::Stats { .. }
                     | HelperEvent::Preview { .. }
                     | HelperEvent::Ended { .. } => {}
@@ -888,6 +990,14 @@ mod tests {
                 message: "sem encoder".into(),
             });
         }
+        // A imagem dentro da interface leva o número da placa no nome.
+        let surface = |adapter: Option<i64>| adapter.map(|adapter| format!("imagem-{adapter}"));
+        if setup["user_id"].is_string() {
+            let surface = surface(setup["adapter"].as_i64());
+            // Como em uma placa sem decoder.
+            let surface = surface.filter(|_| mode != Some("sem-placa"));
+            say(&HelperEvent::View { surface });
+        }
         say(&HelperEvent::Connected);
         match mode.unwrap() {
             "cai" => std::process::exit(3),
@@ -898,22 +1008,35 @@ mod tests {
             fps: 60,
             kbps: 8_000,
         });
-        let preview = |open, problem| say(&HelperEvent::Preview { open, problem });
+        let preview = |open, surface, problem| {
+            say(&HelperEvent::Preview {
+                open,
+                surface,
+                problem,
+            });
+        };
+        let received = Path::new(setup["server_url"].as_str().unwrap()).join("comandos");
         for line in lines {
+            let mut log = OpenOptions::new().create(true).append(true).open(&received);
+            writeln!(log.as_mut().unwrap(), "{line}").unwrap();
             match serde_json::from_str(&line).unwrap() {
                 HelperCommand::Stop => return end(EndReason::Stopped),
                 // Desiste, como se o servidor ainda não tivesse a sessão nova.
                 HelperCommand::Refresh => return end(EndReason::NotSharing),
-                HelperCommand::OpenPreview if mode == Some("sem-janela") => {
-                    preview(false, Some("sem janela".into()));
+                HelperCommand::OpenPreview { .. } if mode == Some("sem-janela") => {
+                    preview(false, None, Some("sem janela".into()));
                 }
-                HelperCommand::OpenPreview => {
-                    preview(true, None);
+                HelperCommand::OpenPreview { adapter } => {
+                    preview(true, surface(adapter), None);
                     if mode == Some("fecha-janela") {
-                        preview(false, None);
+                        preview(false, None, None);
                     }
                 }
-                HelperCommand::ClosePreview => preview(false, None),
+                HelperCommand::ClosePreview => preview(false, None, None),
+                HelperCommand::OpenWindow if setup["user_id"].is_string() => {
+                    say(&HelperEvent::View { surface: None });
+                }
+                HelperCommand::OpenWindow => preview(true, None, None),
             }
         }
     }
@@ -1025,11 +1148,11 @@ mod tests {
         let (mut screens, mut reports) = screens(dir.path());
         assert!(
             screens
-                .watch(access(dir.path()), &person("bia", None))
+                .watch(access(dir.path()), &person("bia", None), None)
                 .is_err()
         );
         screens
-            .watch(access(dir.path()), &person("bia", Some("s1")))
+            .watch(access(dir.path()), &person("bia", Some("s1")), None)
             .unwrap();
         let watching = |s: &LocalScreenState| s.watching.iter().any(|w| w.live);
         until(&mut screens, &mut reports, watching).await;
@@ -1056,7 +1179,7 @@ mod tests {
         // A conta compartilha, mas de outro computador.
         let [me] = own("outro", Some("t0"));
         screens.sync(IN_CALL, true, std::slice::from_ref(&me), Some("ana"));
-        assert!(screens.watch(access(dir.path()), &me).is_err());
+        assert!(screens.watch(access(dir.path()), &me, None).is_err());
 
         let open = |s: &LocalScreenState| s.watching.iter().any(|w| w.user_id == "ana" && w.live);
         let closed = |s: &LocalScreenState| s.watching.is_empty();
@@ -1064,18 +1187,21 @@ mod tests {
             screens
                 .start_share(access(dir.path()), source.into())
                 .unwrap();
-            assert!(screens.watch(access(dir.path()), &me).is_err(), "iniciando");
+            assert!(
+                screens.watch(access(dir.path()), &me, None).is_err(),
+                "iniciando"
+            );
         };
         share(&mut screens, "tela");
         until(&mut screens, &mut reports, live).await;
-        screens.watch(access(dir.path()), &me).unwrap();
+        screens.watch(access(dir.path()), &me, None).unwrap();
         until(&mut screens, &mut reports, open).await;
         screens.stop_watching("ana");
         until(&mut screens, &mut reports, closed).await;
         assert!(live(&screens.state()), "o compartilhamento continua");
 
         // Junto com o compartilhamento, a prévia acaba.
-        screens.watch(access(dir.path()), &me).unwrap();
+        screens.watch(access(dir.path()), &me, None).unwrap();
         until(&mut screens, &mut reports, open).await;
         screens.stop_share();
         assert_eq!(screens.state(), LocalScreenState::default());
@@ -1083,21 +1209,21 @@ mod tests {
         // Trocar de fonte também a fecha.
         share(&mut screens, "tela");
         until(&mut screens, &mut reports, live).await;
-        screens.watch(access(dir.path()), &me).unwrap();
+        screens.watch(access(dir.path()), &me, None).unwrap();
         until(&mut screens, &mut reports, open).await;
         share(&mut screens, "fecha-janela");
         assert!(closed(&screens.state()));
 
         // Fechada pela própria janela, sem pedido daqui.
         until(&mut screens, &mut reports, live).await;
-        screens.watch(access(dir.path()), &me).unwrap();
+        screens.watch(access(dir.path()), &me, None).unwrap();
         until(&mut screens, &mut reports, open).await;
         until(&mut screens, &mut reports, closed).await;
         assert!(live(&screens.state()));
 
         share(&mut screens, "sem-janela");
         until(&mut screens, &mut reports, live).await;
-        screens.watch(access(dir.path()), &me).unwrap();
+        screens.watch(access(dir.path()), &me, None).unwrap();
         let outcome = screens.on_report(reports.recv().await.unwrap());
         assert!(matches!(outcome, Some(Outcome::Problem(_))), "{outcome:?}");
         assert!(live(&screens.state()));
@@ -1114,22 +1240,146 @@ mod tests {
             .start_share(access(dir.path()), "tela".into())
             .unwrap();
         until(&mut screens, &mut reports, live).await;
-        screens.watch(access(dir.path()), &me).unwrap();
+        screens.watch(access(dir.path()), &me, None).unwrap();
         until(&mut screens, &mut reports, |s| !s.watching.is_empty()).await;
         // Sem ceder às tasks daqui em diante, nenhum outro processo chega a iniciar.
         for user in ["a", "b", "c", "d", "a"] {
             screens
-                .watch(access(dir.path()), &person(user, Some("s")))
+                .watch(access(dir.path()), &person(user, Some("s")), None)
                 .unwrap();
         }
         assert_eq!(screens.state().watching.len(), 5);
-        screens.watch(access(dir.path()), &me).unwrap();
-        assert!(
+        screens.watch(access(dir.path()), &me, None).unwrap();
+        for adapter in [None, Some(7)] {
+            let result = screens.watch(access(dir.path()), &person("e", Some("s")), adapter);
+            assert!(result.is_err());
+        }
+        assert_eq!(screens.state().watching.len(), 5, "nada foi fechado");
+        // Dentro da interface, a quarta dá lugar a outra.
+        screens.stop_watching("d");
+        for user in ["d", "e"] {
             screens
-                .watch(access(dir.path()), &person("e", Some("s")))
-                .is_err()
-        );
+                .watch(access(dir.path()), &person(user, Some("s")), Some(7))
+                .unwrap();
+        }
+        assert_eq!(embedded(&screens.state()), [("e", None)]);
+        assert_eq!(screens.state().watching.len(), 5);
         screens.shut_down().await;
+    }
+
+    /// Quem aparece dentro da interface, e a imagem.
+    fn embedded(state: &LocalScreenState) -> Vec<(&str, Option<&str>)> {
+        let shown = state.watching.iter().filter_map(|w| match &w.view {
+            ScreenView::Embedded { surface } => Some((w.user_id.as_str(), surface.as_deref())),
+            ScreenView::Window => None,
+        });
+        shown.collect()
+    }
+
+    /// Espera o processo falso receber `command`.
+    async fn received(access: &Access, command: HelperCommand) {
+        let path = Path::new(&access.server_url).join("comandos");
+        let line = json_line(&command);
+        let wait = async {
+            while !std::fs::read_to_string(&path).is_ok_and(|log| log.contains(&line)) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let arrived = timeout(Duration::from_secs(5), wait).await;
+        assert!(arrived.is_ok(), "{command:?} não chegou");
+    }
+
+    #[tokio::test]
+    async fn one_screen_at_a_time_is_shown_inside_the_interface() {
+        const ADAPTER: Option<i64> = Some(7);
+        let dir = tempfile::tempdir().unwrap();
+        // Cada processo falso usa a pasta dele com exclusividade.
+        let [ana, bia, caio] = ["ana", "bia", "caio"].map(|name| {
+            let path = dir.path().join(name);
+            std::fs::create_dir(&path).unwrap();
+            access(&path)
+        });
+        let (mut screens, mut reports) = screens(dir.path());
+        let [me] = own("v1", Some("t1"));
+        let room = [me, person("bia", Some("s1")), person("caio", Some("s1"))];
+        screens.sync(IN_CALL, true, &room, Some("ana"));
+        let [me, b, c] = &room;
+        let shows = |user: &'static str| {
+            move |s: &LocalScreenState| embedded(s) == [(user, Some("imagem-7"))]
+        };
+
+        screens.watch(bia.clone(), b, ADAPTER).unwrap();
+        assert_eq!(embedded(&screens.state()), [("bia", None)], "abrindo");
+        until(&mut screens, &mut reports, shows("bia")).await;
+
+        // Outra pessoa toma o lugar; a primeira deixa de ser assistida.
+        screens.watch(caio.clone(), c, ADAPTER).unwrap();
+        assert_eq!(embedded(&screens.state()), [("caio", None)]);
+        assert_eq!(screens.state().watching.len(), 1);
+        until(&mut screens, &mut reports, shows("caio")).await;
+
+        // Para uma janela, no mesmo processo, e vale também se ele reiniciar.
+        let before = screens.next_id;
+        screens.watch(caio.clone(), c, None).unwrap();
+        assert!(embedded(&screens.state()).is_empty());
+        assert_eq!(screens.state().watching.len(), 1);
+        assert_eq!(screens.next_id, before);
+        assert_eq!(screens.watches["caio"].setup.adapter, None);
+        received(&caio, HelperCommand::OpenWindow).await;
+        // Um aviso atrasado não a traz de volta.
+        screens.on_report(Report::Helper {
+            id: screens.watches["caio"].helper.id,
+            event: HelperReport::Event(HelperEvent::View {
+                surface: Some("imagem-7".into()),
+            }),
+        });
+        assert!(embedded(&screens.state()).is_empty());
+
+        // A prévia da própria tela disputa o mesmo lugar, e a janela não.
+        screens
+            .start_share(ana.clone(), "monitor:DISPLAY1".into())
+            .unwrap();
+        assert!(screens.state().sharing_monitor);
+        until(&mut screens, &mut reports, live).await;
+        screens.watch(bia.clone(), b, ADAPTER).unwrap();
+        until(&mut screens, &mut reports, shows("bia")).await;
+        screens.watch(ana.clone(), me, ADAPTER).unwrap();
+        // Sem um instante vazio, em que a interface mostraria as mensagens.
+        assert_eq!(embedded(&screens.state()), [("ana", None)]);
+        until(&mut screens, &mut reports, shows("ana")).await;
+        assert_eq!(screens.watches.keys().collect::<Vec<_>>(), ["caio"]);
+
+        // A interface fechou: só a janela e o compartilhamento continuam.
+        screens.close_embedded();
+        assert_eq!(screens.state().watching.len(), 1);
+        assert!(live(&screens.state()));
+
+        // Reaberta antes de o processo responder: a resposta é sobre a anterior.
+        screens.watch(ana.clone(), me, ADAPTER).unwrap();
+        while !shows("ana")(&screens.state()) {
+            let report = timeout(WAIT, reports.recv()).await.unwrap().unwrap();
+            screens.on_report(report);
+            assert_eq!(embedded(&screens.state()).len(), 1);
+        }
+        screens.watch(ana.clone(), me, None).unwrap();
+        assert!(embedded(&screens.state()).is_empty());
+        received(&ana, HelperCommand::OpenWindow).await;
+        screens.close_embedded();
+        assert_eq!(screens.state().watching.len(), 2);
+        timeout(WAIT, screens.shut_down()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_screen_that_cannot_be_embedded_opens_a_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut screens, mut reports) = screens(dir.path());
+        let person = person("sem-placa", Some("s"));
+        screens.watch(access(dir.path()), &person, Some(7)).unwrap();
+        assert_eq!(embedded(&screens.state()), [("sem-placa", None)]);
+        until(&mut screens, &mut reports, |s| embedded(s).is_empty()).await;
+        assert_eq!(screens.state().watching.len(), 1);
+        assert_eq!(screens.watches["sem-placa"].setup.adapter, None);
+        timeout(WAIT, screens.shut_down()).await.unwrap();
     }
 
     /// Servidor que só anota as sessões que pedem para encerrar.

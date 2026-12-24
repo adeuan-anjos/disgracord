@@ -242,7 +242,11 @@ async fn screens_stop_when_the_call_ends_here() {
         let source_id = "monitor:DISPLAY1".into();
         send(&mut client, IpcCommand::StartScreenShare { source_id }).await;
         let user_id = "bia".into();
-        send(&mut client, IpcCommand::WatchScreen { user_id }).await;
+        let watch = IpcCommand::WatchScreen {
+            user_id,
+            adapter: None,
+        };
+        send(&mut client, watch).await;
         until(&mut client, "telas ao vivo", |event| {
             screen(event).filter(|s| {
                 matches!(s.share, ScreenShareStatus::Live { .. })

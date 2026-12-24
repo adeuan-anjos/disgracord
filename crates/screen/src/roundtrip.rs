@@ -173,7 +173,7 @@ fn check(adapter: &gpu::Adapter) -> Result<()> {
             adapter.name
         );
     }
-    Ok(())
+    crate::surface::tests::reaches_another_device(&gpu, adapter, &last)
 }
 
 #[test]

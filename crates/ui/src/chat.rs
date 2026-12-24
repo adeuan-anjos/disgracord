@@ -21,8 +21,8 @@ use coss_gpui::{
     ChatMessageActionToolbar, ChatMessageText, ChatReplyReference, ChatRow, ChatSide,
     ChatUnreadDivider, Composer, ComposerActionGroup, ComposerActions, ComposerInput,
     ComposerLayout, ComposerPart, ComposerSubmit, IconName, Kbd, MediaDownload, MediaViewer,
-    MenuItem, Side, SubmitOnEnter, ToastType, Tooltip, ViewerContent, ViewerIntent, ViewerItem,
-    ViewerKind, ViewerLabels, ViewerSender,
+    MenuItem, Side, SubmitOnEnter, Theme, ToastType, Tooltip, ViewerContent, ViewerIntent,
+    ViewerItem, ViewerKind, ViewerLabels, ViewerSender,
 };
 use disgracord_protocol::ChatMessage;
 use disgracord_protocol::ipc::IpcCommand;
@@ -179,6 +179,8 @@ impl Root {
             && window.is_window_active()
             && window.visibility().is_visible()
             && self.restore_scroll.is_none()
+            // Cobertas pela tela de alguém, ninguém as viu.
+            && self.embedded.is_none()
             && self.history.read(cx).scroll().at_bottom()
         {
             self.model.last_read_seq = last;
@@ -345,7 +347,7 @@ impl Root {
         let target = match intent {
             ViewerIntent::Close => {
                 self.viewer = None;
-                self.composer.read(cx).focus_handle(cx).focus(window, cx);
+                self.focus_composer(window, cx);
                 return cx.notify();
             }
             ViewerIntent::Zoom(zoom) => {
@@ -381,6 +383,10 @@ impl Root {
         };
         self.composer
             .update(cx, |composer, cx| composer.set_value(value, window, cx));
+    }
+
+    pub fn focus_composer(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer.read(cx).focus_handle(cx).focus(window, cx);
     }
 
     fn start_reply(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -561,19 +567,12 @@ impl Root {
         self.mark_read(window, cx);
         let theme = *cx.theme();
         let root = cx.entity();
-        let rows = root.clone();
-        let conversation = History::conversation(
-            &self.history,
-            "conversation",
-            "Conversa do squad",
-            JUMP_LABEL,
-            move |message, window, cx| message_row(&rows, message, window, cx),
-        )
-        .surface(wallpaper::edge(&theme))
-        .sticky_date(|message| {
-            day_label(&local_time(message.created_at), &jiff::Zoned::now()).into()
-        })
-        .empty(empty_hint());
+        // Cobertas pelo painel, as mensagens não são desenhadas; a posição da
+        // rolagem fica no histórico.
+        let content = match self.screen_panel(cx) {
+            Some(panel) => panel.into_any_element(),
+            None => self.conversation(&root, &theme).into_any_element(),
+        };
 
         let paste = root.clone();
         column(0.)
@@ -602,7 +601,7 @@ impl Root {
                     .min_h_0()
                     // O indicador de carregamento fica direto sobre a arte.
                     .text_color(wallpaper::on_art())
-                    .child(conversation),
+                    .child(content),
             )
             .child(
                 div()
@@ -614,6 +613,22 @@ impl Root {
                     .bg(panel(&theme))
                     .child(self.composer_bar(&root, cx)),
             )
+    }
+
+    fn conversation(&self, root: &Entity<Self>, theme: &Theme) -> impl IntoElement + use<> {
+        let rows = root.clone();
+        History::conversation(
+            &self.history,
+            "conversation",
+            "Conversa do squad",
+            JUMP_LABEL,
+            move |message, window, cx| message_row(&rows, message, window, cx),
+        )
+        .surface(wallpaper::edge(theme))
+        .sticky_date(|message| {
+            day_label(&local_time(message.created_at), &jiff::Zoned::now()).into()
+        })
+        .empty(empty_hint())
     }
 
     fn composer_bar(

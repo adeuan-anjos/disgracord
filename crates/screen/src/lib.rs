@@ -15,6 +15,7 @@ mod platform;
 mod share;
 mod sources;
 mod stats;
+mod surface;
 mod synthetic;
 mod tonemap;
 mod viewer;

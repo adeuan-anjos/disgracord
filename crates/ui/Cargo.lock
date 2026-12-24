@@ -1364,6 +1364,7 @@ dependencies = [
  "image",
  "jiff 0.2.46",
  "mimalloc",
+ "raw-window-handle",
  "serde",
  "serde_json",
  "sha2 0.11.3",

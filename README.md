@@ -45,7 +45,11 @@ Quem usava um convite de uma versão anterior precisa entrar de novo. O endereç
 
 Na chamada, clique em **Compartilhar tela**, ao lado dos botões de voz, e escolha uma tela ou janela. O vídeo sai em 1080p, com meta de 60 quadros por segundo; se a rede não der conta, a qualidade diminui. O som do computador não é transmitido, e ninguém controla o seu computador.
 
-Para ver a tela de alguém, clique em **Assistir** ao lado do nome. Cada tela abre em uma janela própria, até 4 ao mesmo tempo. Sair da chamada encerra tudo. Enquanto você compartilha, o **Assistir** ao lado do seu próprio nome mostra a sua tela como os outros a veem, sem gastar internet.
+Para ver a tela de alguém, clique em **Assistir** ao lado do nome. Ela abre em um painel sobre as mensagens, uma por vez, e o campo de escrever continua à vista; o painel avisa quando chegam mensagens novas. No alto dele ficam **Abrir em janela** e **Fechar** (ou aperte Esc). Em janelas separadas dá para ver até 4 telas ao mesmo tempo, com tela cheia pelo F11. Se a placa de vídeo não puder mostrar a tela dentro do programa, a janela separada abre sozinha.
+
+Sair da chamada encerra tudo. Fechar o programa, ou deixá-lo minimizado até ele se fechar, também encerra a tela que estava dentro dele, mas não a voz, o seu compartilhamento nem as janelas separadas.
+
+Enquanto você compartilha, o **Assistir** ao lado do seu próprio nome mostra a sua tela como os outros a veem, sem gastar internet. Se você compartilha um monitor inteiro, a janela do Disgraçord fica fora das capturas de tela enquanto a prévia estiver aberta nela, para não aparecer dentro de si mesma.
 
 ### Atualizações automáticas
 
@@ -65,7 +69,7 @@ O backend fica em [`server/`](server/) e roda na sua conta da Cloudflare. O pass
 | --- | --- |
 | `disgracord-daemon.exe` (`crates/daemon`) | Login, voz, rede, uploads, bandeja, atalhos globais e atualizações. Não usa GPU. |
 | `disgracord.exe` (`crates/ui`) | Interface em GPUI. Só mostra o estado recebido do daemon e encerra depois de um tempo minimizada. |
-| `disgracord-screen.exe` (`crates/screen`) | Compartilhamento de tela: captura, H.264 por hardware e a janela de quem assiste. O daemon o abre sob demanda, um processo por tela. |
+| `disgracord-screen.exe` (`crates/screen`) | Compartilhamento de tela: captura, H.264 por hardware e exibição, em texturas compartilhadas com a interface ou em uma janela própria. O daemon o abre sob demanda, um processo por tela. |
 | `crates/audio` | WASAPI, supressão de ruído, Opus 48 kbps com FEC e DTX, jitter buffer e mixer |
 | `crates/net` | WebRTC (`str0m`) com o Cloudflare Realtime SFU, para voz e tela, e sinalização |
 | `crates/protocol` | Mensagens entre daemon, interface e servidor |
@@ -81,7 +85,7 @@ O backend fica em [`server/`](server/) e roda na sua conta da Cloudflare. O pass
 - **Atualizações:** manifesto assinado com Ed25519 e instalador conferido por SHA-256. Versões iguais ou mais antigas são recusadas.
 - **Imagens:** o bucket R2 é privado, e o Worker só entrega arquivos a usuários autenticados.
 - **Segredos do servidor:** existem apenas como secrets do Worker. O código que conclui o login vale 60 segundos, serve uma vez e só o hash dele é gravado.
-- **Compartilhamento de tela:** os títulos das janelas só aparecem no seletor; não vão para o servidor nem para os logs.
+- **Compartilhamento de tela:** os títulos das janelas só aparecem no seletor; não vão para o servidor nem para os logs. A imagem mostrada dentro do programa passa entre os processos por objetos com nome aleatório, abertos só para o seu usuário.
 
 O áudio e o vídeo são cifrados em trânsito, mas não de ponta a ponta: eles passam pelo SFU da Cloudflare.
 

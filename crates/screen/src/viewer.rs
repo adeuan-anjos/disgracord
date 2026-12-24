@@ -13,6 +13,7 @@ use windows::Win32::Graphics::Direct3D11::{ID3D11Texture2D, ID3D11VideoProcessor
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+use windows::Win32::System::Power::{ES_CONTINUOUS, ES_DISPLAY_REQUIRED, SetThreadExecutionState};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
 use windows::core::Interface;
 
@@ -20,6 +21,7 @@ use crate::decoder::{DecodedFrame, Decoder};
 use crate::gpu::{self, Gpu, VideoProcessor};
 use crate::platform::{Event, MediaRuntime, wait_any};
 use crate::stats::{ViewerStats, Window};
+use crate::surface::{Channel, Surface};
 use crate::window::{self, WindowSignals};
 
 /// Intervalo entre pedidos de quadro-chave enquanto nenhum chega.
@@ -29,6 +31,7 @@ const QUEUE_FRAMES: usize = 60;
 /// Meio segundo decodificando sem produzir nada: o decoder perdeu o fio e não avisou.
 const SILENT_LIMIT: u32 = 30;
 const GPU_RETRY: Duration = Duration::from_millis(500);
+const RETRIES: u32 = 20;
 
 #[derive(Debug, Clone, Default)]
 pub struct ViewerConfig {
@@ -37,6 +40,9 @@ pub struct ViewerConfig {
     pub adapter: Option<u32>,
     /// Deixa a janela fora de qualquer captura de tela.
     pub hide_from_capture: bool,
+    /// LUID da placa da interface: em vez de abrir a janela, entrega a imagem a ela
+    /// (ver [`Viewer::surface`]).
+    pub embed: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,10 +73,25 @@ struct Shared {
     signals: Arc<WindowSignals>,
 }
 
-/// Janela de exibição; soltar fecha.
+/// Onde a imagem aparece.
+enum Target {
+    /// `video` é a janela filha que recebe a imagem.
+    Window {
+        adapter: Option<u32>,
+        video: isize,
+    },
+    Interface {
+        luid: i64,
+        channel: Channel,
+    },
+}
+
+/// Exibição em uma janela ou dentro da interface; soltar fecha.
 pub struct Viewer {
     shared: Arc<Shared>,
-    frame: isize,
+    /// A moldura da janela.
+    frame: Option<isize>,
+    surface: Option<String>,
     threads: Vec<JoinHandle<()>>,
 }
 
@@ -87,27 +108,46 @@ impl Viewer {
             stats: Mutex::default(),
             signals: signals.clone(),
         });
-        let (created, handles) = sync_channel(1);
-        let ui = std::thread::Builder::new()
-            .name("screen-window".into())
-            .spawn(move || {
-                window::run(config.title, config.hide_from_capture, signals, &created)
-            })?;
-        let (frame, video) = handles
-            .recv()
-            .map_err(|_| anyhow!("a janela não pôde ser criada"))??;
         let mut viewer = Self {
             shared: shared.clone(),
-            frame,
-            threads: vec![ui],
+            frame: None,
+            surface: None,
+            threads: Vec::new(),
+        };
+        let mut target = if let Some(luid) = config.embed {
+            let channel = Channel::new()?;
+            viewer.surface = Some(channel.name().to_owned());
+            Target::Interface { luid, channel }
+        } else {
+            let (created, handles) = sync_channel(1);
+            viewer.threads.push(
+                std::thread::Builder::new()
+                    .name("screen-window".into())
+                    .spawn(move || {
+                        window::run(config.title, config.hide_from_capture, signals, &created);
+                    })?,
+            );
+            let (frame, video) = handles
+                .recv()
+                .map_err(|_| anyhow!("a janela não pôde ser criada"))??;
+            viewer.frame = Some(frame);
+            Target::Window {
+                adapter: config.adapter,
+                video,
+            }
         };
         let (notices, receiver) = channel();
         viewer.threads.push(
             std::thread::Builder::new()
                 .name("screen-render".into())
-                .spawn(move || render_thread(config.adapter, video, &shared, &notices))?,
+                .spawn(move || render_thread(&mut target, &shared, &notices))?,
         );
         Ok((viewer, receiver))
+    }
+
+    /// Com `embed`, o nome da imagem que a interface deve abrir.
+    pub fn surface(&self) -> Option<&str> {
+        self.surface.as_deref()
     }
 
     /// Entrega uma unidade de acesso em ordem de decodificação. `contiguous` é falso quando
@@ -153,34 +193,36 @@ impl Drop for Viewer {
     fn drop(&mut self) {
         self.shared.signals.closed.store(true, Ordering::Release);
         self.shared.signals.wake.signal();
-        // SAFETY: se a janela já fechou, a mensagem só falha.
-        let _ = unsafe {
-            PostMessageW(
-                Some(HWND(self.frame as *mut _)),
-                WM_CLOSE,
-                WPARAM(0),
-                LPARAM(0),
-            )
-        };
+        if let Some(frame) = self.frame {
+            let frame = HWND(frame as *mut _);
+            // SAFETY: se a janela já fechou, a mensagem só falha.
+            let _ = unsafe { PostMessageW(Some(frame), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        }
         for thread in self.threads.drain(..) {
             let _ = thread.join();
         }
     }
 }
 
-fn render_thread(
-    adapter: Option<u32>,
-    video: isize,
-    shared: &Shared,
-    notices: &Sender<ViewerNotice>,
-) {
+fn render_thread(target: &mut Target, shared: &Shared, notices: &Sender<ViewerNotice>) {
     let end = (|| {
         let _runtime = MediaRuntime::enter()?;
         let _priority = crate::platform::CaptureThread::enter();
+        if let Target::Interface { .. } = target {
+            // Na janela, a thread dela cuida disto. O pedido acaba com a thread.
+            // SAFETY: sem ponteiros.
+            unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED) };
+        }
+        // Dentro da interface há a janela como alternativa: não insiste em uma placa que
+        // nunca funcionou.
+        let mut attempts = match target {
+            Target::Window { .. } => RETRIES,
+            Target::Interface { .. } => 0,
+        };
         let mut failures = 0;
         loop {
             let mut progressed = false;
-            let result = Renderer::new(adapter, HWND(video as *mut _))
+            let result = Renderer::new(target)
                 .and_then(|mut renderer| renderer.run(shared, notices, &mut progressed));
             let Err(error) = result else {
                 return Ok(());
@@ -188,8 +230,11 @@ fn render_thread(
             if shared.signals.closed.load(Ordering::Acquire) {
                 return Ok(());
             }
-            failures = if progressed { 1 } else { failures + 1 };
-            if failures > 20 {
+            if progressed {
+                (failures, attempts) = (0, RETRIES);
+            }
+            failures += 1;
+            if failures > attempts {
                 return Err(error);
             }
             // GPU reiniciada ou driver trocado: recria tudo e pede um quadro-chave.
@@ -203,43 +248,70 @@ fn render_thread(
     });
 }
 
-struct Renderer {
-    presenter: Option<Presenter>,
+/// Para onde a imagem vai, em uma placa.
+enum Output<'a> {
+    Window {
+        presenter: Option<Presenter>,
+        factory: IDXGIFactory2,
+        hwnd: HWND,
+    },
+    Interface {
+        surface: Surface,
+        channel: &'a Channel,
+    },
+}
+
+struct Renderer<'a> {
+    output: Output<'a>,
     last: Option<DecodedFrame>,
     decoder: Decoder,
     gpu: Gpu,
-    factory: IDXGIFactory2,
-    hwnd: HWND,
 }
 
-impl Renderer {
-    fn new(adapter: Option<u32>, hwnd: HWND) -> Result<Self> {
+impl<'a> Renderer<'a> {
+    fn new(target: &'a mut Target) -> Result<Self> {
         let adapters = gpu::adapters()?;
-        let chosen = match adapter {
-            Some(index) => adapters.iter().find(|a| a.index == index),
-            None => {
+        let chosen = match target {
+            Target::Window {
+                adapter: Some(index),
+                ..
+            } => adapters.iter().find(|a| a.index == *index),
+            Target::Window { video, .. } => {
+                let hwnd = HWND(*video as *mut _);
                 // A placa do monitor evita copiar cada quadro entre placas.
                 // SAFETY: consulta que tolera uma janela já fechada.
                 let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
                 let home = gpu::monitor_output(&adapters, monitor).map_or(0, |(i, _)| i);
                 adapters.get(home)
             }
+            // Texturas só são abertas na placa em que foram criadas.
+            Target::Interface { luid, .. } => {
+                adapters.iter().find(|a| gpu::luid_value(a.luid) == *luid)
+            }
         };
         let gpu = Gpu::new(chosen.context("nenhuma placa de vídeo compatível foi encontrada")?)?;
-        // SAFETY: interfaces vivas; o dispositivo sabe de qual fábrica veio.
-        let factory = unsafe {
-            gpu.device
-                .cast::<IDXGIDevice>()?
-                .GetAdapter()?
-                .GetParent()?
+        let output = match target {
+            Target::Window { video, .. } => Output::Window {
+                presenter: None,
+                // SAFETY: interfaces vivas; o dispositivo sabe de qual fábrica veio.
+                factory: unsafe {
+                    gpu.device
+                        .cast::<IDXGIDevice>()?
+                        .GetAdapter()?
+                        .GetParent()?
+                },
+                hwnd: HWND(*video as *mut _),
+            },
+            Target::Interface { channel, .. } => Output::Interface {
+                surface: Surface::new(&gpu, channel)?,
+                channel,
+            },
         };
         Ok(Self {
-            presenter: None,
+            output,
             last: None,
             decoder: Decoder::new(&gpu)?,
             gpu,
-            factory,
-            hwnd,
         })
     }
 
@@ -347,13 +419,23 @@ impl Renderer {
         let Some(frame) = &self.last else {
             return Ok(());
         };
-        let size = window::client_size(self.hwnd);
+        let (presenter, factory, hwnd) = match &mut self.output {
+            Output::Interface { surface, channel } => {
+                return surface.present(&self.gpu, channel, frame);
+            }
+            Output::Window {
+                presenter,
+                factory,
+                hwnd,
+            } => (presenter, factory, *hwnd),
+        };
+        let size = window::client_size(hwnd);
         // Minimizada: continua decodificando, sem desenhar.
         if size.0 == 0 || size.1 == 0 {
             return Ok(());
         }
         let input = gpu::texture_size(&frame.texture);
-        let presenter = match &mut self.presenter {
+        let presenter = match presenter {
             Some(presenter) => {
                 presenter.adapt(&self.gpu, input, size)?;
                 presenter
@@ -361,13 +443,7 @@ impl Renderer {
             // Só agora: até o primeiro quadro a área mostra o texto de espera.
             none => {
                 signals.showing.store(true, Ordering::Release);
-                none.insert(Presenter::new(
-                    &self.gpu,
-                    &self.factory,
-                    self.hwnd,
-                    input,
-                    size,
-                )?)
+                none.insert(Presenter::new(&self.gpu, factory, hwnd, input, size)?)
             }
         };
         presenter.present(&self.gpu, frame)
@@ -414,21 +490,11 @@ impl Presenter {
         };
         Ok(Self {
             swapchain,
-            processor: Self::processor(gpu, input, size)?,
+            processor: VideoProcessor::for_display(gpu, input, size)?,
             view: None,
             input,
             size,
         })
-    }
-
-    fn processor(gpu: &Gpu, input: (u32, u32), size: (u32, u32)) -> Result<VideoProcessor> {
-        VideoProcessor::new(
-            gpu,
-            input,
-            size,
-            DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
-            DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
-        )
     }
 
     fn adapt(&mut self, gpu: &Gpu, input: (u32, u32), size: (u32, u32)) -> Result<()> {
@@ -451,7 +517,7 @@ impl Presenter {
                     .context("redimensionamento da janela de vídeo")?;
             }
         }
-        self.processor = Self::processor(gpu, input, size)?;
+        self.processor = VideoProcessor::for_display(gpu, input, size)?;
         (self.input, self.size) = (input, size);
         Ok(())
     }

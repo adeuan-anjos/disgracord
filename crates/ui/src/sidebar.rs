@@ -246,15 +246,23 @@ impl Root {
             .when(watch.is_some(), |this| this.pr(px(8.)))
             .child(person_popover(root, person, name, label, content))
             .children(watch);
+        let inside = self
+            .model
+            .embedded()
+            .is_some_and(|(id, _)| id == person.user_id);
         column(0.)
             .child(line)
-            .when(self.model.is_overloaded(&person.user_id), |this| {
-                this.child(
-                    caption("Sua conexão não está comportando o vídeo", cx)
-                        .px(px(8.))
-                        .pb(px(8.)),
-                )
-            })
+            // O painel já mostra o aviso da tela que está nele.
+            .when(
+                self.model.is_overloaded(&person.user_id) && !inside,
+                |this| {
+                    this.child(
+                        caption("Sua conexão não está comportando o vídeo", cx)
+                            .px(px(8.))
+                            .pb(px(8.)),
+                    )
+                },
+            )
             .into_any_element()
     }
 
