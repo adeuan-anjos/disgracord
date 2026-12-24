@@ -1,9 +1,18 @@
-import { sha256Hex, timingSafeEqualStrings } from "./crypto.ts";
-import { downloadMedia, readBodyLimited, uploadMedia } from "./media.ts";
+import { bearerSession, createAuth, endSession, endUserSessions } from "./auth.ts";
+import {
+  completeLogin,
+  exchangeCode,
+  failurePage,
+  loginRateLimited,
+  startLogin,
+  withLoginHeaders,
+} from "./desktop.ts";
+import { readJson } from "./http.ts";
+import { downloadImage, uploadAvatar, uploadMedia } from "./media.ts";
+import { parseBio, parseDisplayName } from "./profile.ts";
 import {
   PROTOCOL_VERSION,
   RoomDurableObject,
-  type AuthUser,
   type ChatInput,
   type Env,
 } from "./room_do.ts";
@@ -22,7 +31,6 @@ import {
 export { RoomDurableObject };
 
 const ROOM_NAME = "squad-v1";
-const MAX_JSON_BODY = 64 * 1024;
 const DEFAULT_PAGE_SIZE = 50;
 const MAX_PAGE_SIZE = 100;
 
@@ -49,30 +57,59 @@ function json(data: unknown, status = 200): Response {
   return Response.json(data, { status });
 }
 
-async function readJson<T>(request: Request): Promise<T | null> {
-  try {
-    const bytes = await readBodyLimited(request, MAX_JSON_BODY);
-    return bytes && (JSON.parse(new TextDecoder().decode(bytes)) as T);
-  } catch {
-    return null;
+/** O domínio público atende por HTTPS; em HTTP só o `wrangler dev`. */
+function isInsecure(url: URL): boolean {
+  return url.protocol === "http:" && !["localhost", "127.0.0.1"].includes(url.hostname);
+}
+
+/**
+ * Rotas públicas do login. São as únicas que chegam ao Better Auth: cadastro por e-mail,
+ * edição de usuário e o restante das rotas dele respondem 404.
+ */
+async function handleLogin(request: Request, url: URL, env: Env): Promise<Response | null> {
+  const route = `${request.method} ${url.pathname}`;
+  const isBrowserPage = route !== "POST /desktop/token";
+  switch (route) {
+    case "GET /desktop/login":
+    case "GET /desktop/complete":
+    case "GET /api/auth/callback/google":
+    case "POST /desktop/token":
+      break;
+    default:
+      return /^\/(api\/auth|desktop)(\/|$)/.test(url.pathname) ? json({ error: "not_found" }, 404) : null;
   }
-}
 
-function extractBearer(request: Request): string | null {
-  const auth = request.headers.get("Authorization");
-  if (!auth) return null;
-  const prefix = "Bearer ";
-  if (!auth.startsWith(prefix)) return null;
-  const token = auth.slice(prefix.length).trim();
-  return token.length > 0 ? token : null;
-}
+  if (isInsecure(url)) {
+    // Sem HTTPS o navegador descartaria os cookies `Secure` do login.
+    if (!isBrowserPage) return json({ error: "https_required" }, 400);
+    url.protocol = "https:";
+    return Response.redirect(url.href, 302);
+  }
+  if (await loginRateLimited(request, url, env)) return json({ error: "rate_limited" }, 429);
+  const auth = createAuth(env, url.origin);
+  if (!auth) return json({ error: "auth_not_configured" }, 503);
 
-async function requireAuth(request: Request, env: Env): Promise<AuthUser | null> {
-  const token = extractBearer(request);
-  if (!token) return null;
-  const tokenHash = await sha256Hex(token);
-  const stub = env.ROOM_DO.getByName(ROOM_NAME);
-  return stub.authenticateByHash(tokenHash);
+  const room = env.ROOM_DO.getByName(ROOM_NAME);
+  try {
+    switch (route) {
+      case "GET /desktop/login":
+        return await startLogin(url, auth);
+      case "GET /desktop/complete":
+        return await completeLogin(request, url, auth, room);
+      case "GET /api/auth/callback/google": {
+        const response = await auth.handler(request);
+        // O callback sempre redireciona; qualquer outra coisa é falha interna.
+        return response.status === 302 ? response : failurePage(500);
+      }
+      default:
+        return await exchangeCode(request, auth, room);
+    }
+  } catch (err) {
+    if (!isBrowserPage) throw err;
+    const name = err instanceof Error ? err.name : "unknown";
+    console.error(JSON.stringify({ event: "login_failed", name }));
+    return failurePage(500);
+  }
 }
 
 function requireSfuSecrets(env: Env): { appId: string; appSecret: string } | null {
@@ -91,62 +128,62 @@ export default {
         return json({ ok: true, protocol_version: PROTOCOL_VERSION });
       }
 
-      // Bootstrap único do primeiro admin
-      if (request.method === "POST" && url.pathname === "/api/bootstrap") {
-        if (!env.BOOTSTRAP_SECRET) {
-          return json({ error: "bootstrap_disabled" }, 403);
-        }
-        const provided = request.headers.get("X-Bootstrap-Secret") ?? "";
-        if (!(await timingSafeEqualStrings(provided, env.BOOTSTRAP_SECRET))) {
-          return json({ error: "unauthorized" }, 401);
-        }
-        const body = await readJson<{ display_name?: string }>(request);
-        const displayName = body?.display_name?.trim();
-        if (!displayName || displayName.length > 32) {
-          return json({ error: "invalid_display_name" }, 400);
-        }
-        const res = await stub.bootstrapAdmin(displayName);
-        if ("error" in res) return json(res, 409);
-        return json(res, 201);
+      const login = await handleLogin(request, url, env);
+      if (login) return withLoginHeaders(login);
+
+      // Todas as rotas abaixo exigem uma sessão válida de um membro não revogado
+      const auth = createAuth(env, url.origin);
+      if (!auth) return json({ error: "auth_not_configured" }, 503);
+      const session = await bearerSession(auth, request);
+      const user = session && (await stub.getProfile(session.userId));
+      if (!session || !user) return json({ error: "unauthorized" }, 401);
+      const isAdmin = user.role === "admin";
+
+      // Encerra só esta sessão; as de outros computadores continuam
+      if (request.method === "POST" && url.pathname === "/api/logout") {
+        await endSession(auth, session.token);
+        await stub.closeSessionSockets(session.id);
+        return json({ ok: true });
       }
 
-      // Resgate de convite de uso único
-      if (request.method === "POST" && url.pathname === "/api/invites/redeem") {
-        const body = await readJson<{ code?: string; display_name?: string }>(request);
-        const code = body?.code?.trim();
-        const displayName = body?.display_name?.trim();
-        if (!code || !displayName || displayName.length > 32) {
-          return json({ error: "invalid_request" }, 400);
+      // Perfil próprio
+      if (url.pathname === "/api/me") {
+        if (request.method === "GET") return json(user);
+        if (request.method === "PATCH") {
+          const body = await readJson<{ display_name?: unknown; bio?: unknown }>(request);
+          if (body === null || typeof body !== "object") return json({ error: "invalid_request" }, 400);
+          const displayName =
+            body.display_name === undefined ? undefined : parseDisplayName(body.display_name);
+          if (displayName === null) return json({ error: "invalid_display_name" }, 400);
+          const bio = body.bio === undefined ? undefined : parseBio(body.bio);
+          if (bio === null) return json({ error: "invalid_bio" }, 400);
+          const updated = await stub.updateProfile(user.user_id, { displayName, bio });
+          return updated ? json(updated) : json({ error: "unauthorized" }, 401);
         }
-        const codeHash = await sha256Hex(code);
-        const res = await stub.redeemInvite(codeHash, displayName);
-        if ("error" in res) return json(res, 400);
-        return json(res, 201);
       }
-
-      // Todas as rotas abaixo exigem Bearer token válido
-      const user = await requireAuth(request, env);
-      if (!user) {
-        return json({ error: "unauthorized" }, 401);
+      if (url.pathname === "/api/me/avatar") {
+        if (request.method === "PUT") {
+          const result = await uploadAvatar(request, url, env, (avatarId) =>
+            stub.setAvatar(user.user_id, avatarId),
+          );
+          return result instanceof Response ? result : json(result);
+        }
+        if (request.method === "DELETE") {
+          const updated = await stub.setAvatar(user.user_id, null);
+          return updated ? json(updated) : json({ error: "unauthorized" }, 401);
+        }
+      }
+      if (request.method === "GET" && url.pathname.startsWith("/api/avatars/")) {
+        return downloadImage("avatars", url.pathname.slice("/api/avatars/".length), env);
       }
 
       // WebSocket de presença e sinalização
       if (request.method === "GET" && url.pathname === "/api/ws") {
         const headers = new Headers(request.headers);
-        headers.set("X-Disgracord-User-Id", user.userId);
-        headers.set("X-Disgracord-Display-Name", encodeURIComponent(user.displayName));
+        headers.delete("Authorization"); // o DO não precisa do token
+        headers.set("X-Disgracord-User-Id", user.user_id);
+        headers.set("X-Disgracord-Session-Id", session.id);
         return stub.fetch(new Request(request, { headers }));
-      }
-
-      // Admin: criar convite de uso único (validade padrão 24h)
-      if (request.method === "POST" && url.pathname === "/api/invites") {
-        if (!user.isAdmin) return json({ error: "forbidden" }, 403);
-        const body = await readJson<{ ttl_seconds?: number }>(request);
-        const requestedTtl = body?.ttl_seconds ?? 86_400;
-        if (!Number.isFinite(requestedTtl)) return json({ error: "invalid_ttl" }, 400);
-        const ttl = Math.min(Math.max(requestedTtl, 60), 7 * 86_400);
-        const invite = await stub.createInvite(user.userId, ttl);
-        return json(invite, 201);
       }
 
       // Chat: histórico paginado (da mais antiga para a mais nova dentro da página)
@@ -162,7 +199,7 @@ export default {
       if (request.method === "POST" && url.pathname === "/api/messages") {
         const body = await readJson<ChatInput>(request);
         if (!body) return json({ error: "invalid_request" }, 400);
-        const res = await stub.postMessage(user.userId, {
+        const res = await stub.postMessage(user.user_id, {
           body: body.body,
           reply_to: body.reply_to,
           media_id: body.media_id,
@@ -173,36 +210,55 @@ export default {
       // Chat: deletar mensagem (autor ou admin)
       if (request.method === "DELETE" && url.pathname.startsWith("/api/messages/")) {
         const id = url.pathname.slice("/api/messages/".length);
-        const res = await stub.deleteMessage(user.userId, id);
+        const res = await stub.deleteMessage(user.user_id, id);
         return "error" in res ? chatError(res.error) : json(res);
       }
 
       // Mídia privada no R2
       if (request.method === "POST" && url.pathname === "/api/media") {
-        return uploadMedia(request, url, env, (media) => stub.registerMedia(user.userId, media));
+        return uploadMedia(request, url, env, (media) => stub.registerMedia(user.user_id, media));
       }
       if (request.method === "GET" && url.pathname.startsWith("/api/media/")) {
-        return downloadMedia(url.pathname.slice("/api/media/".length), env);
+        return downloadImage("media", url.pathname.slice("/api/media/".length), env);
       }
 
       // Admin: listar usuários
       if (request.method === "GET" && url.pathname === "/api/admin/users") {
-        if (!user.isAdmin) return json({ error: "forbidden" }, 403);
+        if (!isAdmin) return json({ error: "forbidden" }, 403);
         return json({ users: await stub.listUsers() });
       }
 
       // Admin: revogar usuário
       if (request.method === "POST" && url.pathname === "/api/admin/revoke") {
-        if (!user.isAdmin) return json({ error: "forbidden" }, 403);
+        if (!isAdmin) return json({ error: "forbidden" }, 403);
         const body = await readJson<{ user_id?: string }>(request);
-        if (!body?.user_id) return json({ error: "missing_user_id" }, 400);
+        if (typeof body?.user_id !== "string") return json({ error: "missing_user_id" }, 400);
         const result = await stub.revokeUser(body.user_id);
+        if ("error" in result) return json(result, result.error === "user_not_found" ? 404 : 400);
+
+        // O DO já nega o acesso a cada requisição: falha aqui também não desfaz a revogação.
+        try {
+          await endUserSessions(auth, body.user_id);
+        } catch {
+          console.error(JSON.stringify({ event: "revoke_sessions_failed" }));
+        }
 
         // O usuário já foi revogado no DO: falha no SFU não pode falhar a revogação.
         const sfuClosed = result.sfuSessionId
           ? await closeSessionTracks(env, result.sfuSessionId, result.mids, "revoked")
           : false;
         return json({ ...result, sfu_closed: sfuClosed });
+      }
+
+      // Admin: restaurar usuário revogado (ele precisa entrar de novo)
+      if (request.method === "POST" && url.pathname === "/api/admin/restore") {
+        if (!isAdmin) return json({ error: "forbidden" }, 403);
+        const body = await readJson<{ user_id?: string }>(request);
+        if (typeof body?.user_id !== "string") return json({ error: "missing_user_id" }, 400);
+        // Antes de liberar: nenhuma sessão de antes da revogação pode voltar a valer.
+        await endUserSessions(auth, body.user_id);
+        const result = await stub.restoreUser(body.user_id);
+        return json(result, "error" in result ? 404 : 200);
       }
 
       // SFU: criar sessão + publicar track local de áudio
@@ -248,8 +304,7 @@ export default {
         }
 
         const { accepted, replaced } = await stub.registerVoiceSession(
-          user.userId,
-          user.displayName,
+          user.user_id,
           session.sessionId,
           body.track_name,
           body.mid,
@@ -288,7 +343,7 @@ export default {
         if (!body?.session_id || !Array.isArray(body.tracks) || body.tracks.length === 0) {
           return json({ error: "invalid_subscribe_payload" }, 400);
         }
-        if (!(await stub.ownsSfuSession(user.userId, body.session_id))) {
+        if (!(await stub.ownsSfuSession(user.user_id, body.session_id))) {
           return json({ error: "session_not_owned" }, 403);
         }
 
@@ -310,7 +365,7 @@ export default {
               ]
             : [],
         );
-        if (!(await stub.recordSubscriptions(user.userId, body.session_id, subscribed))) {
+        if (!(await stub.recordSubscriptions(user.user_id, body.session_id, subscribed))) {
           // Revogado ou sessão substituída durante a chamada ao SFU: não deixa a recepção ativa.
           await closeSessionTracks(
             env,
@@ -347,7 +402,7 @@ export default {
         if (!body?.session_id || !body?.answer?.sdp || body.answer.type !== "answer") {
           return json({ error: "invalid_renegotiate_payload" }, 400);
         }
-        if (!(await stub.ownsSfuSession(user.userId, body.session_id))) {
+        if (!(await stub.ownsSfuSession(user.user_id, body.session_id))) {
           return json({ error: "session_not_owned" }, 403);
         }
 
@@ -369,7 +424,7 @@ export default {
         if (!body?.session_id || !Array.isArray(body.mids) || body.mids.length === 0 || !body.mids.every((mid) => typeof mid === "string")) {
           return json({ error: "invalid_close_payload" }, 400);
         }
-        if (!(await stub.ownsSfuSession(user.userId, body.session_id))) {
+        if (!(await stub.ownsSfuSession(user.user_id, body.session_id))) {
           return json({ error: "session_not_owned" }, 403);
         }
 
@@ -391,7 +446,7 @@ export default {
         }
         // Um `mid` que o SFU não fechou continua registrado para a limpeza da sessão.
         await stub.removeSubscriptions(
-          user.userId,
+          user.user_id,
           body.session_id,
           body.mids.filter((mid) => !failedMids.has(mid)),
         );

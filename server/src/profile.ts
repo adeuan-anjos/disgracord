@@ -1,0 +1,42 @@
+import type { Env } from "./room_do.ts";
+
+const MAX_DISPLAY_NAME = 32;
+const MAX_BIO = 190;
+const FALLBACK_NAME = "Usuário";
+
+/** Controles e marcas de direção de texto permitiriam forjar ou esconder nomes na interface. */
+const UNSAFE_CHARS = /[\p{Cc}\u2028\u2029\u202A-\u202E\u2066-\u2069]/u;
+const UNSAFE_CHARS_ALL = new RegExp(UNSAFE_CHARS, "gu");
+
+/** Nome sem espaços nas pontas, ou `null` se for inválido. Tamanhos em unidades UTF-16. */
+export function parseDisplayName(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const name = value.trim();
+  const valid =
+    name.length >= 1 && name.length <= MAX_DISPLAY_NAME && name.isWellFormed() && !UNSAFE_CHARS.test(name);
+  return valid ? name : null;
+}
+
+/** Bio com quebras de linha permitidas, ou `null` se for inválida. */
+export function parseBio(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const bio = value.replace(/\r\n?/g, "\n").trim();
+  const valid =
+    bio.length <= MAX_BIO && bio.isWellFormed() && !UNSAFE_CHARS.test(bio.replaceAll("\n", ""));
+  return valid ? bio : null;
+}
+
+/** Nome inicial a partir da conta Google, sempre válido. */
+export function initialDisplayName(googleName: string): string {
+  const clean = googleName.toWellFormed().replace(UNSAFE_CHARS_ALL, "").trim();
+  // O corte pode separar um par substituto no meio: descarta a metade que sobrar.
+  const cut = clean.slice(0, MAX_DISPLAY_NAME).replace(/[\uD800-\uDBFF]$/, "").trim();
+  return cut || FALLBACK_NAME;
+}
+
+/** `ADMIN_EMAILS` só vale para e-mail verificado pelo Google. */
+export function isAdminEmail(env: Env, email: string, verified: boolean): boolean {
+  if (!verified) return false;
+  const admins = (env.ADMIN_EMAILS ?? "").split(",").map((entry) => entry.trim().toLowerCase());
+  return email !== "" && admins.includes(email.toLowerCase());
+}

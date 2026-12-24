@@ -1,8 +1,8 @@
 {
   "$schema": "./node_modules/wrangler/config-schema.json",
   // Configuração genérica (self-hostable). Nunca versione account_id, domínio
-  // pessoal ou segredo aqui; SFU_APP_ID, SFU_APP_SECRET e BOOTSTRAP_SECRET são
-  // enviados com `wrangler secret put`.
+  // pessoal, database_id ou segredo aqui; os secrets (lista no README) são enviados
+  // com `wrangler secret put`.
   "name": "disgracord-server",
   "main": "src/index.ts",
   "compatibility_date": "2026-12-23",
@@ -18,5 +18,17 @@
     "bindings": [{ "name": "ROOM_DO", "class_name": "RoomDurableObject" }]
   },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["RoomDurableObject"] }],
-  "r2_buckets": [{ "binding": "MEDIA_BUCKET", "bucket_name": "disgracord-media" }]
+  "r2_buckets": [{ "binding": "MEDIA_BUCKET", "bucket_name": "disgracord-media" }],
+  // Sem database_id: o Wrangler encontra o banco pelo nome.
+  "d1_databases": [
+    { "binding": "AUTH_DB", "database_name": "disgracord-auth", "migrations_dir": "migrations" }
+  ],
+  // Por IP e rota, só nas rotas de login (as únicas que gravam sem autenticação).
+  "ratelimits": [
+    {
+      "name": "AUTH_RATE_LIMIT",
+      "namespace_id": "4801",
+      "simple": { "limit": 20, "period": 60 }
+    }
+  ]
 }
