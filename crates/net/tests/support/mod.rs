@@ -1,7 +1,7 @@
 //! Worker + SFU falsos, com HTTP, WebSocket e UDP de verdade. Também usado pelos
 //! testes do daemon.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -50,6 +50,8 @@ pub struct State {
     pub leaves: Vec<String>,
     /// Simula um `voice_replaced` que se perdeu.
     pub lose_replaced: bool,
+    /// Logins sem rede, sem que nenhuma conexão deles seja fechada.
+    pub offline: HashSet<String>,
     /// usuário → sessão da tela que ele compartilha
     pub screens: HashMap<String, String>,
     pub overlaps: u32,
@@ -166,6 +168,10 @@ impl Mock {
         (mock, url)
     }
 
+    fn is_offline(&self, login: &str) -> bool {
+        self.state.lock().unwrap().offline.contains(login)
+    }
+
     async fn serve(self, mut stream: TcpStream) {
         let mut peek = [0; 16];
         let n = stream.peek(&mut peek).await.unwrap_or(0);
@@ -192,6 +198,9 @@ impl Mock {
         let user = header(&head, "authorization")
             .and_then(|v| v.strip_prefix("Bearer "))
             .unwrap_or_default();
+        if self.is_offline(user) {
+            return;
+        }
         let (status, reply) = self.route(&path, user, &body).await;
         // Só o começo do login redireciona, como o Worker faz pelo navegador.
         let location = reply["location"]
@@ -237,7 +246,7 @@ impl Mock {
             "/api/sfu/publish" => {
                 let req: PublishTrackRequest = serde_json::from_str(body).unwrap();
                 let id = format!("sess{}", self.state.lock().unwrap().id());
-                let (answer, commands) = self.spawn_session(id.clone(), &req.offer.sdp).await;
+                let (answer, commands) = self.spawn_session(id.clone(), user, &req.offer.sdp).await;
                 let mut state = self.state.lock().unwrap();
                 let user = user.to_owned();
                 state.sessions.insert(
@@ -327,6 +336,9 @@ impl Mock {
         let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(stream, callback).await else {
             return;
         };
+        if self.is_offline(&user) {
+            return;
+        }
         let (tx, mut rx) = mpsc::unbounded_channel();
         let id = {
             let mut state = self.state.lock().unwrap();
@@ -337,6 +349,9 @@ impl Mock {
         loop {
             let message = tokio::select! {
                 Some(text) = rx.recv() => {
+                    if self.is_offline(&user) {
+                        continue;
+                    }
                     let _ = ws.send(Message::text(text)).await;
                     continue;
                 }
@@ -345,6 +360,9 @@ impl Mock {
             let Some(Ok(Message::Text(text))) = message else {
                 break;
             };
+            if self.is_offline(&user) {
+                continue;
+            }
             let mut state = self.state.lock().unwrap();
             match serde_json::from_str(text.as_str()) {
                 Ok(ClientWsMessage::Hello { .. }) => {
@@ -355,8 +373,14 @@ impl Mock {
                         self_display_name: user_of(&user).to_owned(),
                         participants: state.participants(),
                     };
-                    let text = serde_json::to_string(&welcome).unwrap();
-                    let _ = state.sockets[&id].1.send(text);
+                    // Como o Worker: a presença chega antes do `Welcome`.
+                    let presence = ServerWsMessage::PresenceSnapshot {
+                        participants: state.participants(),
+                    };
+                    for message in [presence, welcome] {
+                        let text = serde_json::to_string(&message).unwrap();
+                        let _ = state.sockets[&id].1.send(text);
+                    }
                 }
                 Ok(ClientWsMessage::VoiceState { muted, .. }) => {
                     if state.owns_voice(&user)
@@ -403,6 +427,7 @@ impl Mock {
     async fn spawn_session(
         &self,
         id: String,
+        login: &str,
         offer: &str,
     ) -> (String, mpsc::UnboundedSender<SfuCommand>) {
         let socket = UdpSocket::bind((discover_local_ip().unwrap(), 0))
@@ -419,6 +444,8 @@ impl Mock {
         let (commands, command_rx) = mpsc::unbounded_channel();
         let peer = SfuPeer {
             id,
+            login: login.to_owned(),
+            mock: self.clone(),
             rtc,
             socket,
             local,
@@ -440,6 +467,8 @@ fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
 
 struct SfuPeer {
     id: String,
+    login: String,
+    mock: Mock,
     rtc: Rtc,
     socket: UdpSocket,
     local: SocketAddr,
@@ -461,7 +490,9 @@ impl SfuPeer {
                 match self.rtc.poll_output().unwrap() {
                     Output::Timeout(at) => break at,
                     Output::Transmit(t) => {
-                        let _ = self.socket.send_to(&t.contents, t.destination).await;
+                        if !self.mock.is_offline(&self.login) {
+                            let _ = self.socket.send_to(&t.contents, t.destination).await;
+                        }
                     }
                     Output::Event(Event::RtpPacket(p)) => {
                         let packet = (self.id.clone(), *p.seq_no, p.header.timestamp, p.payload);
@@ -477,6 +508,7 @@ impl SfuPeer {
                 () = tokio::time::sleep_until(timeout.into()) => {}
                 received = self.socket.recv_from(&mut buffer) => {
                     if let Ok((n, source)) = received
+                        && !self.mock.is_offline(&self.login)
                         && let Ok(r) = Receive::new(Protocol::Udp, source, self.local, &buffer[..n])
                     {
                         self.rtc.handle_input(Input::Receive(Instant::now(), r)).unwrap();

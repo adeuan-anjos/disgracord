@@ -241,6 +241,8 @@ pub struct App {
     chat: ChatState,
     update: UpdateInfo,
     auto_update: bool,
+    /// O download em andamento começou sozinho, sem o botão.
+    unattended: bool,
     /// Instalador pronto e até quando esperar a interface fechar.
     installer: Option<(PathBuf, Instant)>,
     in_flight: InFlight,
@@ -320,6 +322,7 @@ impl App {
             next_before_seq: None,
             update,
             auto_update,
+            unattended: false,
             installer: None,
             in_flight: InFlight::new(),
             peer_stats: Vec::new(),
@@ -1158,6 +1161,8 @@ impl App {
             }
             self.voice = voice;
             self.broadcast(&IpcEvent::VoiceStateChanged(voice));
+            // Uma atualização pode ter esperado o fim da chamada.
+            self.auto_apply_update();
         }
     }
 
@@ -1536,6 +1541,7 @@ impl App {
         if self.login.is_some() {
             return self.error("conclua ou cancele o login antes de atualizar");
         }
+        self.unattended = false;
         self.set_update_phase(UpdatePhase::Downloading);
         let (repo, version) = (self.settings.update_repo.clone(), self.version.clone());
         self.spawn(async move {
@@ -1582,6 +1588,7 @@ impl App {
             && self.storage.update_attempt() != self.update.available_version
         {
             self.apply_update();
+            self.unattended = true;
         }
     }
 
@@ -1590,6 +1597,11 @@ impl App {
             Ok(None) => self.up_to_date(),
             Ok(Some((version, installer))) => {
                 let version = version.to_string();
+                if self.unattended && self.voice.in_voice {
+                    // A chamada começou durante o download: fica para a saída dela.
+                    self.update.available_version = Some(version);
+                    return self.set_update_phase(UpdatePhase::Available);
+                }
                 if let Err(error) = self.storage.save_update_attempt(&version) {
                     return self.update_failed(&error.into());
                 }
@@ -1828,4 +1840,96 @@ fn friendly(error: ApiError) -> String {
         _ => return error.to_string(),
     }
     .to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::voice_bridge::AudioSettings;
+
+    /// Sem rede, sem som e com uma interface conectada.
+    fn app(storage: Storage) -> (App, mpsc::Receiver<Frame>) {
+        let (voice_tx, _) = mpsc::unbounded_channel();
+        let settings = AudioSettings::from(&UserSettings::default());
+        let engine = AudioEngine::start(AudioBackend::Null, settings, voice_tx.clone()).unwrap();
+        let launcher = Launcher::installed(storage.root()).unwrap();
+        let screens = Screens::new(launcher, mpsc::unbounded_channel().0);
+        let mut app = App {
+            cache: MediaCache::new(storage.media_cache_dir()),
+            chat: storage.load_chat_state(),
+            storage,
+            version: Version::new(1, 0, 0),
+            engine,
+            voice_tx,
+            hotkeys: None,
+            tray: None,
+            notifier: None,
+            clients: HashMap::new(),
+            network: None,
+            account: None,
+            epoch: 0,
+            login: None,
+            login_attempts: 0,
+            browser: |_| Ok(()),
+            connection: ConnectionState::LoggedOut,
+            participants: Vec::new(),
+            voice: LocalVoiceState::default(),
+            screens,
+            screen: LocalScreenState::default(),
+            settings: UserSettings {
+                update_repo: String::new(),
+                ..UserSettings::default()
+            },
+            settings_dirty_at: None,
+            devices: AudioDeviceList::default(),
+            messages: Vec::new(),
+            has_more: false,
+            next_before_seq: None,
+            update: UpdateInfo::default(),
+            auto_update: true,
+            unattended: false,
+            installer: None,
+            in_flight: InFlight::new(),
+            peer_stats: Vec::new(),
+            meter: ResourceMeter::new().unwrap(),
+            last_tx: (Instant::now(), 0),
+            ui_launched_at: None,
+            tasks: JoinSet::new(),
+            exit: None,
+        };
+        let (frames, events) = mpsc::channel(64);
+        let client = Client {
+            pid: 0,
+            frames,
+            focused: false,
+        };
+        app.clients.insert(1, client);
+        (app, events)
+    }
+
+    #[tokio::test]
+    async fn an_unattended_update_waits_for_the_call_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _events) = app(Storage::at(dir.path().join("dados")).unwrap());
+        let downloaded = || Ok(Some((Version::new(2, 0, 0), PathBuf::from("setup.exe"))));
+        app.on_update_checked(Ok(Some(Version::new(2, 0, 0))));
+        assert_eq!(app.update.phase, UpdatePhase::Downloading);
+
+        app.voice.in_voice = true;
+        app.on_update_downloaded(downloaded());
+        assert_eq!(app.update.phase, UpdatePhase::Available);
+        assert!(app.installer.is_none());
+
+        // Sem rede, o estado recalculado é fora da chamada.
+        app.refresh_voice_state();
+        assert_eq!(app.update.phase, UpdatePhase::Downloading);
+
+        // Pelo botão, a chamada não segura nada.
+        app.update.phase = UpdatePhase::Available;
+        app.voice.in_voice = true;
+        app.apply_update();
+        app.on_update_downloaded(downloaded());
+        assert_eq!(app.update.phase, UpdatePhase::Restarting);
+        assert!(app.installer.is_some());
+    }
 }

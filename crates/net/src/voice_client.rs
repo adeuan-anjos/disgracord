@@ -117,6 +117,8 @@ struct VoiceClient {
     own_sessions: HashSet<String>,
     /// Sessão que a pessoa quis substituir ao entrar por aqui.
     taking_over: Option<String>,
+    /// Entrou sem presença em dia: `taking_over` sai do próximo `Welcome`.
+    adopt_owner: bool,
     /// Uma publicação sem resposta pode ter valido no servidor.
     unconfirmed: bool,
     /// Última sessão que pedimos para o servidor soltar.
@@ -171,6 +173,7 @@ pub async fn run_with(
         greeted: false,
         own_sessions: HashSet::new(),
         taking_over: None,
+        adopt_owner: options.join_voice,
         unconfirmed: false,
         released: None,
         connected_at: None,
@@ -270,6 +273,7 @@ impl VoiceClient {
                     self.status.in_voice = true;
                     self.attempt = 0;
                     self.taking_over.clone_from(&self.owner);
+                    self.adopt_owner = !self.presence_fresh;
                     self.start_connecting();
                 }
             }
@@ -435,7 +439,12 @@ impl VoiceClient {
         // Sobra de uma saída offline, de uma publicação cancelada no meio ou de um
         // processo que caiu: sem isto a sala nos veria na voz para sempre. Se for
         // de outro computador, não é sobra (e o servidor ignora o pedido).
-        let first = !std::mem::replace(&mut self.greeted, true);
+        // O servidor manda uma presença antes do primeiro `Welcome`, quando ainda
+        // não se sabe quem somos: ela não conta.
+        let first = self.self_user_id.is_some() && !std::mem::replace(&mut self.greeted, true);
+        if self.presence_fresh && std::mem::take(&mut self.adopt_owner) {
+            self.taking_over.clone_from(&self.owner);
+        }
         if !self.status.in_voice
             && let Some(id) = &self.owner
             && (first || self.unconfirmed || self.own_sessions.contains(id))
@@ -497,6 +506,15 @@ impl VoiceClient {
                 tracing::info!("sessão SFU conectada");
                 self.connected_at = Some(Instant::now());
                 self.announce();
+            }
+            Some(SessionEvent::IceDisconnected) => {
+                tracing::warn!("ICE desconectado; recriando sessão SFU");
+                // O WebSocket caiu junto e pode levar quase um minuto para notar.
+                // Até um novo `Welcome`, outro computador pode ter a voz.
+                self.presence_fresh = false;
+                self.signaling.reconnect_now();
+                self.destroy_session().await;
+                self.schedule_retry();
             }
             Some(SessionEvent::NeedsReconnect(reason)) => {
                 tracing::warn!(reason, "recriando sessão SFU");

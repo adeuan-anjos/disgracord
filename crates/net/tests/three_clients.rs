@@ -74,9 +74,18 @@ impl Client {
     }
 
     async fn until(&mut self, what: &str, condition: impl Fn(&VoiceStatus) -> bool) -> VoiceStatus {
+        self.until_within(15, what, condition).await
+    }
+
+    async fn until_within(
+        &mut self,
+        seconds: u64,
+        what: &str,
+        condition: impl Fn(&VoiceStatus) -> bool,
+    ) -> VoiceStatus {
         let last = self.status.clone();
         let wait = self.status.wait_for(|s| condition(s));
-        match tokio::time::timeout(Duration::from_secs(15), wait).await {
+        match tokio::time::timeout(Duration::from_secs(seconds), wait).await {
             Ok(status) => status.unwrap().clone(),
             Err(_) => panic!("não ocorreu: {what}; último: {:?}", last.borrow()),
         }
@@ -252,6 +261,51 @@ async fn voice_taken_by_another_login_is_not_taken_back() {
     assert_eq!(state.publishes.len(), 4);
     assert!(state.voices.contains_key("ana"));
     assert!(first.status.borrow().in_voice);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_left_by_a_crash_is_cleaned_up_on_restart() {
+    let (mock, url) = Mock::start().await;
+    let mut crashed = Client::join(&url, "ana", false);
+    crashed.until("entrar", |s| s.stats.ice_connected).await;
+    crashed.task.abort();
+    let (mut restarted, ..) = Client::online(&url, "ana");
+    restarted
+        .until("ficar online", |s| s.ws_state == WsState::Connected)
+        .await;
+    let cleaned = async {
+        while mock.state.lock().unwrap().voices.contains_key("ana") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), cleaned)
+        .await
+        .expect("ficou em chamada");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_network_outage_does_not_take_the_voice_back() {
+    let (mock, url) = Mock::start().await;
+    let mut first = Client::join(&url, "ana", false);
+    first.until("entrar", |s| s.stats.ice_connected).await;
+    let offline = |on| {
+        let mut state = mock.state.lock().unwrap();
+        if on {
+            state.offline.insert("ana".into());
+        } else {
+            state.offline.clear();
+        }
+    };
+    offline(true);
+    let mut second = Client::join(&url, "ana+2", false);
+    second.until("assumir", |s| s.stats.ice_connected).await;
+    first
+        .until_within(60, "notar a queda", |s| !s.stats.ice_connected)
+        .await;
+    offline(false);
+    first.until("sair", |s| !s.in_voice).await;
+    assert_eq!(mock.state.lock().unwrap().publishes, ["ana", "ana+2"]);
+    assert!(second.status.borrow().in_voice);
 }
 
 #[tokio::test]

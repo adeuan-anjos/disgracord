@@ -470,6 +470,8 @@ pub enum SessionEvent {
     Connected,
     /// A sessão não se recupera sozinha: destrua e crie outra.
     NeedsReconnect(String),
+    /// A rede caiu; a sessão precisa ser recriada.
+    IceDisconnected,
 }
 
 pub struct RtcSession {
@@ -632,7 +634,7 @@ impl RtcSession {
                 .ice_down_since
                 .is_some_and(|since| now >= since + DISCONNECT_GRACE)
             {
-                return Some(SessionEvent::NeedsReconnect("ICE desconectado".into()));
+                return Some(SessionEvent::IceDisconnected);
             }
         } else if now >= self.connect_deadline {
             return Some(SessionEvent::NeedsReconnect(
