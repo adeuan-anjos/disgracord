@@ -692,3 +692,38 @@ impl Pipeline {
             .is_some_and(|(_, hdr)| (hdr || self.force_hdr) != self.hdr)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn after_a_dropped_frame_only_a_keyframe_goes_out() {
+        let (frames, output) = sync_channel(1);
+        let mut outlet = Outlet {
+            frames,
+            broken: false,
+            disconnected: false,
+        };
+        let mut send = |keyframe| {
+            let now = Instant::now();
+            let frame = VideoFrame {
+                data: Vec::new(),
+                captured_at: now,
+                keyframe,
+            };
+            let encoded = Encoded {
+                frame,
+                submitted: now,
+            };
+            outlet.send(encoded, &mut Recorder::default())
+        };
+        assert!(!send(true));
+        assert!(send(false), "canal cheio: pede um quadro-chave");
+        assert!(output.recv().unwrap().keyframe);
+        assert!(!send(false));
+        assert!(output.try_recv().is_err());
+        send(true);
+        assert!(output.recv().unwrap().keyframe);
+    }
+}

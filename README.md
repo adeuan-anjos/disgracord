@@ -45,7 +45,7 @@ Quem usava um convite de uma versão anterior precisa entrar de novo. O endereç
 
 Na chamada, clique em **Compartilhar tela**, ao lado dos botões de voz, e escolha uma tela ou janela. O vídeo sai em 1080p, com meta de 60 quadros por segundo; se a rede não der conta, a qualidade diminui. O som do computador não é transmitido, e ninguém controla o seu computador.
 
-Para ver a tela de alguém, clique em **Assistir** ao lado do nome. Cada tela abre em uma janela própria, até 4 ao mesmo tempo. Sair da chamada encerra tudo.
+Para ver a tela de alguém, clique em **Assistir** ao lado do nome. Cada tela abre em uma janela própria, até 4 ao mesmo tempo. Sair da chamada encerra tudo. Enquanto você compartilha, o **Assistir** ao lado do seu próprio nome mostra a sua tela como os outros a veem, sem gastar internet.
 
 ### Atualizações automáticas
 

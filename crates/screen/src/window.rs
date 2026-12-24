@@ -57,6 +57,7 @@ pub(crate) struct WindowSignals {
 
 struct State {
     title: String,
+    hide_from_capture: bool,
     signals: Arc<WindowSignals>,
     video: Cell<HWND>,
     fullscreen: Cell<bool>,
@@ -71,19 +72,11 @@ struct State {
 /// moldura e do vídeo.
 pub(crate) fn run(
     title: String,
+    hide_from_capture: bool,
     signals: Arc<WindowSignals>,
     created: &SyncSender<Result<(isize, isize)>>,
 ) {
-    let state = Box::new(State {
-        title,
-        signals: signals.clone(),
-        video: Cell::default(),
-        fullscreen: Cell::new(false),
-        saved: Cell::default(),
-        active: Cell::new(true),
-        hover: Cell::new(0),
-        pressed: Cell::new(0),
-    });
+    let state = Box::new(State::new(title, hide_from_capture, signals.clone()));
     match create(&state) {
         Ok(frame) => {
             let handles = (frame.0 as isize, state.video.get().0 as isize);
@@ -91,6 +84,7 @@ pub(crate) fn run(
             // SAFETY: laço de mensagens padrão; `state` vive até o fim dele, quando as
             // janelas já foram destruídas. O pedido de tela acesa acaba com a thread.
             unsafe {
+                let _ = ShowWindow(frame, SW_SHOW);
                 SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED);
                 let mut msg = MSG::default();
                 while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
@@ -106,6 +100,7 @@ pub(crate) fn run(
     signals.wake.signal();
 }
 
+/// A janela nasce escondida.
 fn create(state: &State) -> Result<HWND> {
     // SAFETY: classes e janelas criadas na thread que processa as mensagens; o ponteiro de
     // `state` guardado nelas vale até a destruição (ver `run`).
@@ -147,6 +142,13 @@ fn create(state: &State) -> Result<HWND> {
             Some(instance),
             None,
         )?;
+        // Antes de aparecer. No Windows anterior ao 10 2004, a captura mostra um
+        // retângulo preto no lugar da janela.
+        if state.hide_from_capture
+            && let Err(error) = SetWindowDisplayAffinity(frame, WDA_EXCLUDEFROMCAPTURE)
+        {
+            tracing::warn!(%error, "a janela vai aparecer em capturas de tela");
+        }
         let dark = BOOL(1);
         let _ = DwmSetWindowAttribute(
             frame,
@@ -193,7 +195,6 @@ fn create(state: &State) -> Result<HWND> {
             height,
             SWP_NOZORDER | SWP_FRAMECHANGED,
         )?;
-        let _ = ShowWindow(frame, SW_SHOW);
         Ok(frame)
     }
 }
@@ -243,6 +244,20 @@ fn zoomed(hwnd: HWND) -> bool {
 }
 
 impl State {
+    fn new(title: String, hide_from_capture: bool, signals: Arc<WindowSignals>) -> Self {
+        Self {
+            title,
+            hide_from_capture,
+            signals,
+            video: Cell::default(),
+            fullscreen: Cell::new(false),
+            saved: Cell::default(),
+            active: Cell::new(true),
+            hover: Cell::new(0),
+            pressed: Cell::new(0),
+        }
+    }
+
     fn bar_height(&self, hwnd: HWND) -> i32 {
         if self.fullscreen.get() {
             0
@@ -654,4 +669,31 @@ unsafe extern "system" fn video_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         _ => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }
     LRESULT(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_preview_is_hidden_from_capture() {
+        for (hide, expected) in [(true, WDA_EXCLUDEFROMCAPTURE), (false, WDA_NONE)] {
+            let signals = Arc::new(WindowSignals {
+                closed: AtomicBool::new(false),
+                resized: AtomicBool::new(false),
+                showing: AtomicBool::new(false),
+                wake: Arc::new(Event::new().unwrap()),
+            });
+            let state = State::new("teste".into(), hide, signals);
+            let frame = create(&state).unwrap();
+            let mut affinity = 0;
+            // SAFETY: janela desta thread, nunca mostrada e destruída antes de `state`.
+            unsafe {
+                GetWindowDisplayAffinity(frame, &mut affinity).unwrap();
+                assert!(!IsWindowVisible(frame).as_bool());
+                DestroyWindow(frame).unwrap();
+            }
+            assert_eq!(affinity, expected.0);
+        }
+    }
 }

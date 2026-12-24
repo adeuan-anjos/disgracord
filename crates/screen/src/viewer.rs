@@ -32,10 +32,11 @@ const GPU_RETRY: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, Default)]
 pub struct ViewerConfig {
-    /// Nome de quem transmite, mostrado como "Tela de <nome>".
-    pub name: String,
+    pub title: String,
     /// Índice em [`crate::adapters`]; `None` usa a placa do monitor da janela.
     pub adapter: Option<u32>,
+    /// Deixa a janela fora de qualquer captura de tela.
+    pub hide_from_capture: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,11 +87,12 @@ impl Viewer {
             stats: Mutex::default(),
             signals: signals.clone(),
         });
-        let title = format!("Tela de {}", config.name);
         let (created, handles) = sync_channel(1);
         let ui = std::thread::Builder::new()
             .name("screen-window".into())
-            .spawn(move || window::run(title, signals, &created))?;
+            .spawn(move || {
+                window::run(config.title, config.hide_from_capture, signals, &created)
+            })?;
         let (frame, video) = handles
             .recv()
             .map_err(|_| anyhow!("a janela não pôde ser criada"))??;

@@ -122,8 +122,9 @@ pub fn run(config: &BenchConfig) -> Result<BenchReport> {
     share.record_latencies();
     let mut sink = if config.show {
         let (viewer, notices) = Viewer::open(ViewerConfig {
-            name: "teste".into(),
+            title: "Tela de teste".into(),
             adapter: config.share.adapter,
+            hide_from_capture: false,
         })?;
         Sink::Window { viewer, notices }
     } else {
