@@ -78,7 +78,7 @@ export async function handleScreen(
       return json({ error: "invalid_publish_payload" }, 400);
     }
     // Antes de gastar uma sessão no SFU; `registerScreenShare` confere de novo.
-    if (!(await room.isInVoice(userId))) return json({ error: "not_in_voice" }, 409);
+    if (!(await room.canShareScreen(userId, authSessionId))) return json({ error: "not_in_voice" }, 409);
 
     const { sessionId } = await createSfuSession(sfu.appId, sfu.appSecret);
     const published = await publishLocalTrack(
@@ -169,6 +169,6 @@ export async function handleScreen(
   if (typeof sessionId !== "string") return json({ error: "missing_session_id" }, 400);
   const closed = await room.stopScreenSession(userId, sessionId);
   if (!closed) return json({ error: "session_not_owned" }, 403);
-  await closeSessions(env, closed, "leave");
+  ctx.waitUntil(closeSessions(env, closed, "leave"));
   return json({ ok: true });
 }

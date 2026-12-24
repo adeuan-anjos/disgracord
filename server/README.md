@@ -93,6 +93,16 @@ Os secrets valem imediatamente e são mantidos nos próximos deploys. Para troca
 
 O papel é calculado a cada requisição: quem está em `ADMIN_EMAILS`, com o e-mail verificado pelo Google, é `admin`; os demais são `user`. Um admin não pode ser revogado; tire o e-mail da lista antes.
 
+### Conta Google recriada ou e-mail trocado
+
+A identidade é a conta Google, não o e-mail. Se a pessoa apagou a conta e criou outra com o mesmo e-mail, ou passou a usar um e-mail que já era de outro usuário, o login termina com `login_failed`. Confirme com ela e apague a conta antiga, o que também remove as sessões dela:
+
+```bash
+npx wrangler d1 execute disgracord-auth --remote --command "DELETE FROM user WHERE email = 'pessoa@example.com'"
+```
+
+No próximo login ela entra como um usuário novo, com perfil em branco; o antigo continua na lista de usuários. Atenção: uma revogação vale para o usuário antigo e não passa para o novo.
+
 ### Atualizando da versão com convites
 
 O primeiro acesso após o deploy apaga os usuários, tokens e convites antigos, sem volta. Mensagens, imagens e backup continuam, com o nome gravado em cada mensagem. Todos entram de novo com o Google, e só um admin pode apagar as mensagens antigas. O secret `BOOTSTRAP_SECRET` não é mais usado: `npx wrangler secret delete BOOTSTRAP_SECRET`.
@@ -108,9 +118,9 @@ Exceto onde indicado, as rotas exigem `Authorization: Bearer <token>`. Erros vê
 | `GET /api/auth/callback/google` | Retorno do Google (sem autenticação). As demais rotas `/api/auth/*` respondem 404 |
 | `GET /desktop/complete` | Fim do login no navegador; volta para o aplicativo |
 | `POST /desktop/token` | Troca `{ code, verifier }` por `{ token, user }` (sem autenticação) |
-| `POST /api/logout` | Encerra a sessão atual |
+| `POST /api/logout` | Encerra a sessão atual, com a voz e as telas abertas por ela |
 | `GET /api/me` | Perfil próprio: `{ user_id, display_name, bio, avatar_id, role }` |
-| `PATCH /api/me` | Muda `display_name` (1 a 32) ou `bio` (até 190) |
+| `PATCH /api/me` | Muda `display_name` (1 a 32, com ao menos um caractere visível) ou `bio` (até 190) |
 | `PUT /api/me/avatar`, `DELETE /api/me/avatar` | Troca ou remove o avatar |
 | `GET /api/avatars/{id}` | Baixa um avatar |
 | `GET /api/admin/users` | Lista usuários em `{ users }`, com e-mail (admin) |
@@ -132,7 +142,7 @@ Exceto onde indicado, as rotas exigem `Authorization: Bearer <token>`. Erros vê
 
 Segue a RFC 8252, com PKCE. O aplicativo abre um listener em `127.0.0.1:<port>` e o navegador em `/desktop/login`, com `state` e `challenge` (S256) de 43 caracteres. Depois do Google, o navegador volta para `http://127.0.0.1:<port>/callback` com `code` e `state`, ou com `error` (`access_denied`, `revoked` ou `login_failed`) e `state`.
 
-O código vale 60 segundos e uma única tentativa: um `verifier` errado também o gasta. `/desktop/token` responde 400 `invalid_code` ou 403 `revoked`. A sessão dura 90 dias e é renovada com o uso. As rotas de login aceitam cerca de 20 requisições por minuto por IP em cada rota (429 `rate_limited`).
+O código vale 60 segundos e uma única tentativa: um `verifier` errado também o gasta. Revogar o usuário apaga os códigos pendentes dele. `/desktop/token` responde 400 `invalid_code` em todos esses casos. A sessão dura 90 dias e é renovada com o uso. As rotas de login aceitam cerca de 20 requisições por minuto por IP em cada rota (429 `rate_limited`).
 
 ### Chat
 
@@ -151,13 +161,17 @@ Pelo WebSocket, `{ "type": "chat_send", body, reply_to?, media_id? }` faz o mesm
 
 Responde `201 { media_id, width, height, mime, size_bytes }`. Apagar a última mensagem que usa uma imagem também a apaga do R2.
 
-Avatares seguem as mesmas regras, com limite de 1 MiB. Trocar ou remover o avatar apaga o anterior do R2.
+Avatares seguem as mesmas regras, com limite de 1 MiB e 1024x1024. Trocar ou remover o avatar apaga o anterior do R2.
+
+### Mesma conta em dois computadores
+
+A voz pertence ao login que entrou nela. Eventos de voz de outro login da mesma conta são ignorados, e só a queda do login dono expira a sessão. Se o outro login entrar na chamada, ele assume a voz: as telas do primeiro são encerradas e ele recebe pelo WebSocket `{ "type": "error", "code": "voice_replaced", "message" }`; deve sair da chamada sem reconectar.
 
 ### Compartilhamento de tela
 
-Só quem está na voz pode compartilhar (409 `not_in_voice`), uma tela por usuário: publicar de novo substitui a anterior. `watch` responde 404 `not_sharing`, 400 `cannot_watch_self` ou 502 `sfu_track_rejected` enquanto o vídeo não chega ao SFU; nesse último caso, tente de novo. Cada usuário assiste a até 4 telas; a mais antiga dá lugar à nova. Usar a sessão de outra pessoa, ou uma já encerrada, responde 403 `session_not_owned`.
+Só o login que está na voz pode compartilhar (409 `not_in_voice`), uma tela por usuário: publicar de novo substitui a anterior. `watch` responde 404 `not_sharing`, 400 `cannot_watch_self` ou 502 `sfu_track_rejected` enquanto o vídeo não chega ao SFU; nesse último caso, tente de novo. Cada usuário assiste a até 4 telas; a mais antiga dá lugar à nova. Usar a sessão de outra pessoa, ou uma já encerrada, responde 403 `session_not_owned`.
 
-Sair da voz, fazer logout, ser revogado ou ficar mais de 45 segundos sem conexão encerra o envio e as recepções do usuário, além de quem assistia a ele. Reconectar a voz não derruba a tela. O campo `screen` (`{ session_id, started_at }` ou `null`) de cada participante, em `presence_snapshot`, mostra quem compartilha.
+Sair da voz, fazer logout, ser revogado ou ficar mais de 45 segundos sem conexão encerra o envio e as recepções daquele login, além de quem assistia a ele. Reconectar a voz não derruba a tela. O campo `screen` (`{ session_id, started_at }` ou `null`) de cada participante, em `presence_snapshot`, mostra quem compartilha.
 
 **Custo:** a 8 Mbps, cada espectador consome cerca de 3,6 GB por hora. O Realtime cobra só o tráfego que sai para os clientes: US$ 0,05 por GB depois de 1.000 GB grátis por mês, franquia que inclui a voz e equivale a cerca de 277 horas de espectador ([preços](https://developers.cloudflare.com/realtime/sfu/pricing/), dezembro de 2026).
 
