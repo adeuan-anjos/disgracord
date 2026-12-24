@@ -57,9 +57,9 @@ Para desenvolvimento local, adicione também `http://localhost:8787/api/auth/cal
 
 ### Quem consegue entrar
 
-**Qualquer pessoa com uma conta Google e a URL do servidor consegue entrar como `user`** quando o app OAuth está em produção (**Audience → Publish app**). Não há convite nem aprovação: um admin só pode revogar o acesso depois.
+Só entra quem tem o e-mail verificado pelo Google e listado em `ALLOWED_EMAILS` ou `ADMIN_EMAILS` (passo 5). Sem `ALLOWED_EMAILS`, só os admins entram.
 
-**O modo "Testing" não é uma lista de acesso confiável.** Em geral, ele limita o login aos e-mails cadastrados como *test users* (até 100). Mas a [documentação do Google](https://support.google.com/cloud/answer/15549945) abre uma exceção para apps que pedem apenas nome, e-mail e perfil, que é o caso deste servidor: os usuários não precisam estar na lista. Considere o servidor aberto nos dois modos.
+O modo "Testing" do Google não substitui essa lista: a [documentação](https://support.google.com/cloud/answer/15549945) abre uma exceção para apps que pedem apenas nome, e-mail e perfil, que é o caso deste servidor. Com a lista configurada, o app pode ficar em produção (**Audience → Publish app**).
 
 ## 5. Configurar os secrets
 
@@ -68,7 +68,8 @@ Para desenvolvimento local, adicione também `http://localhost:8787/api/auth/cal
 | `BETTER_AUTH_SECRET` | Valor aleatório longo, criado por você. Trocá-lo encerra todas as sessões |
 | `GOOGLE_CLIENT_ID` | Client ID do passo anterior |
 | `GOOGLE_CLIENT_SECRET` | Client Secret do passo anterior |
-| `ADMIN_EMAILS` | E-mails Google dos admins, separados por vírgula |
+| `ADMIN_EMAILS` | E-mails Google dos admins, separados por vírgula ou quebra de linha |
+| `ALLOWED_EMAILS` | E-mails Google de quem mais pode entrar, no mesmo formato |
 | `SFU_APP_ID` | App ID do Realtime SFU |
 | `SFU_APP_SECRET` | App Secret do Realtime SFU |
 
@@ -85,23 +86,42 @@ npx wrangler secret put BETTER_AUTH_SECRET
 npx wrangler secret put GOOGLE_CLIENT_ID
 npx wrangler secret put GOOGLE_CLIENT_SECRET
 npx wrangler secret put ADMIN_EMAILS
+npx wrangler secret put ALLOWED_EMAILS
 npx wrangler secret put SFU_APP_ID
 npx wrangler secret put SFU_APP_SECRET
 ```
 
-Os secrets valem imediatamente e são mantidos nos próximos deploys. Para trocar um valor, rode o mesmo comando de novo.
+Os secrets são mantidos nos próximos deploys. Para trocar um valor, rode o mesmo comando de novo.
 
 O papel é calculado a cada requisição: quem está em `ADMIN_EMAILS`, com o e-mail verificado pelo Google, é `admin`; os demais são `user`. Um admin não pode ser revogado; tire o e-mail da lista antes.
 
+### Liberar ou retirar alguém
+
+O `secret put` **substitui a lista inteira**, e o valor antigo não pode ser lido de volta. Guarde a lista em um arquivo fora do repositório, que é público, com um e-mail por linha, exatamente como aparece na conta Google da pessoa. Para liberar ou retirar alguém, edite o arquivo e envie-o de novo:
+
+```bash
+cat <caminho-do-arquivo> | npx wrangler secret put ALLOWED_EMAILS
+```
+
+Se o `cat` não encontrar o arquivo, a lista é trocada por uma vazia: corrija o caminho e rode de novo. No prompt interativo do Wrangler, separe os e-mails por vírgula; um por linha só funciona pelo arquivo.
+
+A mudança costuma valer em até 5 minutos, inclusive para quem está em uma chamada; no pior caso, leva cerca de 10. Parte da espera vem de como a Cloudflare [atualiza Durable Objects em uso](https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/). Para cortar na hora, um admin usa **Revogar** no painel e depois tira o e-mail da lista; para voltar, a pessoa precisa de **Restaurar** e de estar na lista.
+
+Quem sai da lista perde o acesso mesmo com sessão aberta e recupera a mesma sessão se voltar, a menos que tenha saído da conta ou sido revogado. O painel de admin não mostra quem está fora da lista: a pessoa continua aparecendo como ativa.
+
 ### Conta Google recriada ou e-mail trocado
 
-A identidade é a conta Google, não o e-mail. Se a pessoa apagou a conta e criou outra com o mesmo e-mail, ou passou a usar um e-mail que já era de outro usuário, o login termina com `login_failed`. Confirme com ela e apague a conta antiga, o que também remove as sessões dela:
+A identidade é a conta Google, não o e-mail. Se a pessoa apagou a conta e criou outra com o mesmo e-mail, ou trocou o e-mail da conta por um da lista que já era de outro usuário, o login termina com `login_failed`. Confirme com ela e apague a conta antiga, o que também remove as sessões dela:
 
 ```bash
 npx wrangler d1 execute disgracord-auth --remote --command "DELETE FROM user WHERE email = 'pessoa@example.com'"
 ```
 
-No próximo login ela entra como um usuário novo, com perfil em branco; o antigo continua na lista de usuários. Atenção: uma revogação vale para o usuário antigo e não passa para o novo.
+No próximo login ela entra como um usuário novo, com perfil em branco; o antigo continua na lista de usuários. Atenção: uma revogação vale para o usuário antigo e não passa para o novo; para barrar a pessoa, tire também o e-mail da lista.
+
+### Atualizando de uma versão sem `ALLOWED_EMAILS`
+
+Envie o secret antes do deploy. Sem ele, todos os que não são admins perdem o acesso até a lista existir.
 
 ### Atualizando da versão com convites
 
@@ -140,7 +160,7 @@ Exceto onde indicado, as rotas exigem `Authorization: Bearer <token>`. Erros vê
 
 ### Login do aplicativo
 
-Segue a RFC 8252, com PKCE. O aplicativo abre um listener em `127.0.0.1:<port>` e o navegador em `/desktop/login`, com `state` e `challenge` (S256) de 43 caracteres. Depois do Google, o navegador volta para `http://127.0.0.1:<port>/callback` com `code` e `state`, ou com `error` (`access_denied`, `revoked` ou `login_failed`) e `state`.
+Segue a RFC 8252, com PKCE. O aplicativo abre um listener em `127.0.0.1:<port>` e o navegador em `/desktop/login`, com `state` e `challenge` (S256) de 43 caracteres. Depois do Google, o navegador volta para `http://127.0.0.1:<port>/callback` com `code` e `state`, ou com `error` (`access_denied`, `not_allowed`, `revoked` ou `login_failed`) e `state`.
 
 O código vale 60 segundos e uma única tentativa: um `verifier` errado também o gasta. Revogar o usuário apaga os códigos pendentes dele. `/desktop/token` responde 400 `invalid_code` em todos esses casos. A sessão dura 90 dias e é renovada com o uso. As rotas de login aceitam cerca de 20 requisições por minuto por IP em cada rota (429 `rate_limited`).
 

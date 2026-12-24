@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
+import { isAllowedEmail } from "../src/profile.ts";
 import {
   ADMIN_EMAIL,
   ORIGIN,
@@ -10,6 +11,7 @@ import {
   exchange,
   get,
   login,
+  mockSfu,
   person,
   random,
   room,
@@ -42,11 +44,120 @@ test("migração do banco antigo", async () => {
   assert.fail("sessão de voz antiga não foi removida");
 });
 
-test("papel, revogação e restauração", async () => {
-  // Mesmo e-mail do admin, mas não verificado: não ganha o papel.
-  const fake = await login(person("fake", { email: "outra@example.com", email_verified: false }));
-  assert.equal(fake.user.role, "user");
+test("sair da lista de e-mails corta o acesso", async () => {
+  const closed: string[] = [];
+  mockSfu((_method, path, body) => {
+    for (const { mid } of body.tracks) closed.push(`${path} ${mid}`);
+    return Response.json({ tracks: body.tracks });
+  });
+  const [bia, biaOther, eva] = [
+    await login(person("bia")),
+    await login(person("bia")),
+    await login(person("eva")),
+  ];
+  const storage = await worker.getDurableObjectStorage("ROOM_DO", { name: "squad-v1" });
+  const { AUTH_DB } = await worker.getEnv();
+  const { id: evaLogin } = await AUTH_DB.prepare(
+    "SELECT id FROM session WHERE userId = ? ORDER BY createdAt DESC LIMIT 1",
+  ).bind(eva.user.user_id).first();
+  const old = await connect(bia.token);
+  const evaOld = await connect(eva.token);
+  const setEmail = (email: string) =>
+    storage.exec(`UPDATE members SET email = '${email}' WHERE display_name = 'bia'`);
+  await storage.exec(
+    `INSERT INTO voice_sessions (user_id, auth_session_id, sfu_session_id, track_name, mid, updated_at)
+     VALUES ('${bia.user.user_id}', 'b', 'voz-bia', 't', '1', 0),
+            ('${eva.user.user_id}', '${evaLogin}', 'voz-eva', 't', '1', 0)`,
+  );
+  // A tela da eva é de um login que caiu sem `webSocketClose`.
+  await storage.exec(
+    `INSERT INTO screen_views
+       (sfu_session_id, user_id, auth_session_id, publisher_session_id, mid, created_at)
+     VALUES ('tela-bia', '${bia.user.user_id}', 'b', 'p', '2', 0),
+            ('tela-eva', '${eva.user.user_id}', 'caiu', 'p', '2', 0)`,
+  );
+  const wake = async () => {
+    await worker.evictDurableObject("ROOM_DO", { name: "squad-v1", webSockets: "hibernate" });
+    assert.equal((await api(eva.token, "GET", "/api/messages")).status, 200);
+  };
+  const droppedAt = () =>
+    storage.exec("SELECT disconnected_at FROM screen_views WHERE sfu_session_id = 'tela-eva'");
+  await wake();
+  const firstDrop = await droppedAt();
 
+  await setEmail("fora@example.com");
+  assert.equal((await api(bia.token, "GET", "/api/messages")).status, 401);
+  // Mudar o secret recria o DO, que então fecha o WebSocket, a voz e a tela de quem saiu.
+  await wake();
+  assert.deepEqual(await droppedAt(), firstDrop, "a carência não recomeça quando o DO acorda");
+  await old.next((m) => m.code === "revoked");
+  assert.equal(old.ws.readyState, WebSocket.CLOSING);
+  for (let i = 0; i < 100 && closed.length < 2; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.deepEqual(closed.sort(), ["/sessions/tela-bia/tracks/close 2", "/sessions/voz-bia/tracks/close 1"]);
+
+  // Quem ficou não perde nada: só o login sem socket entra na carência.
+  const left = await storage.exec(
+    `SELECT sfu_session_id AS id, disconnected_at > 0 AS dropped FROM voice_sessions
+     UNION ALL SELECT sfu_session_id, disconnected_at > 0 FROM screen_views`,
+  );
+  assert.deepEqual(left, [{ id: "voz-eva", dropped: null }, { id: "tela-eva", dropped: 1 }]);
+  const { ws, next } = await connect(eva.token);
+  const { participants } = await next((m) => m.type === "presence_snapshot");
+  assert.deepEqual(participants.map((p: any) => p.display_name), ["eva"]);
+  ws.close();
+  evaOld.ws.close();
+
+  // O logout vale mesmo fora da lista: a sessão não volta se a pessoa for liberada de novo.
+  assert.equal((await api(bia.token, "POST", "/api/logout")).status, 200);
+  await setEmail("bia@example.com");
+  assert.equal((await api(biaOther.token, "GET", "/api/me")).status, 200);
+  assert.equal((await api(bia.token, "GET", "/api/me")).status, 401);
+  assert.equal((await api(eva.token, "POST", "/api/logout")).status, 200);
+  await storage.exec("DELETE FROM screen_views");
+});
+
+test("só entra quem está na lista, com e-mail verificado", async () => {
+  const { AUTH_DB } = await worker.getEnv();
+  const storage = await worker.getDurableObjectStorage("ROOM_DO", { name: "squad-v1" });
+  const rows = async () => [
+    await AUTH_DB.prepare(
+      `SELECT (SELECT count(*) FROM user) AS users, (SELECT count(*) FROM account) AS accounts,
+         (SELECT count(*) FROM session) AS sessions`,
+    ).first(),
+    await storage.exec("SELECT user_id, email FROM members ORDER BY user_id"),
+  ];
+
+  const before = await rows();
+  for (const refused of [
+    person("estranho"),
+    person("ana", { email_verified: false }),
+    person("admin", { email_verified: false }),
+    // Já tem conta, mas o e-mail dela no Google mudou para um fora da lista.
+    person("bia", { email: "fora@example.com" }),
+  ]) {
+    assert.equal((await browserLogin(refused)).error, "not_allowed");
+  }
+  // A lista também vale no DO, caso mude entre o callback do Google e o fim do login.
+  const direct = await (await room()).beginSession(
+    { userId: "y", name: "y", email: "fora@example.com", emailVerified: true },
+    { codeHash: "h", challenge: "c", expiresAt: Date.now() + 60_000 },
+  );
+  assert.equal(direct.error, "not_allowed");
+  assert.deepEqual(await rows(), before, "nada é gravado");
+
+  // Sem a lista, só os admins.
+  for (const ALLOWED_EMAILS of [undefined, "", " ,\n"]) {
+    const lists = { ADMIN_EMAILS: ADMIN_EMAIL, ALLOWED_EMAILS };
+    assert.equal(isAllowedEmail(lists, ADMIN_EMAIL, true), true);
+    assert.equal(isAllowedEmail(lists, ADMIN_EMAIL, false), false);
+    assert.equal(isAllowedEmail(lists, "ana@example.com", true), false);
+    assert.equal(isAllowedEmail(lists, "", true), false);
+  }
+});
+
+test("papel, revogação e restauração", async () => {
   const admin = await login(person("admin"));
   assert.equal(admin.user.role, "admin");
   const ana = await login(person("ana", { name: `${"a".repeat(31)}😀` }));
@@ -77,8 +188,8 @@ test("papel, revogação e restauração", async () => {
 
   const list = (await (await api(admin.token, "GET", "/api/admin/users")).json()) as any;
   assert.deepEqual(
-    list.users.filter((u: any) => u.display_name !== "eva").map((u: any) => [u.email, u.role, u.revoked_at]),
-    [["outra@example.com", "user", null], [ADMIN_EMAIL, "admin", null], ["ana@example.com", "user", null]],
+    list.users.filter((u: any) => !["eva", "bia"].includes(u.display_name)).map((u: any) => [u.email, u.role, u.revoked_at]),
+    [[ADMIN_EMAIL, "admin", null], ["ana@example.com", "user", null]],
   );
   assert.equal((await api(back.token, "POST", "/api/logout")).status, 200);
   assert.equal((await api(back.token, "GET", "/api/me")).status, 401);

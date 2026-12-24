@@ -11,6 +11,8 @@ import { createTestHarness } from "wrangler";
 export const ORIGIN = "http://localhost:8787";
 export const ADMIN_EMAIL = "admin@example.com";
 
+const ALLOWED = ["ana", "bia", "caio", "duda", "enzo", "eva", "fabi", "gabi", "hugo"];
+
 interface GoogleUser {
   sub: string;
   email: string;
@@ -31,6 +33,7 @@ export const server = createTestHarness({
         GOOGLE_CLIENT_SECRET: random(),
         SFU_APP_ID: "test-app",
         SFU_APP_SECRET: random(),
+        ALLOWED_EMAILS: ` ${ALLOWED.join("@example.com\r\n").toUpperCase()}@example.com, x@example.com,`,
         ADMIN_EMAILS: ` Outra@example.com, ${ADMIN_EMAIL.toUpperCase()} `,
       },
     },
@@ -148,7 +151,7 @@ export const person = (id: string, over: Partial<GoogleUser> = {}): GoogleUser =
   ...over,
 });
 
-/** Abre o WebSocket; `next` espera (ou acha entre as já recebidas) uma mensagem. */
+/** Abre o WebSocket; `next` espera até 5 s (ou acha entre as já recebidas) uma mensagem. */
 export async function connect(token: string) {
   // O WebSocket nativo do Node aceita cabeçalhos por esta opção.
   const { url } = await server.listen();
@@ -162,10 +165,18 @@ export async function connect(token: string) {
     waiting.splice(0).forEach((wake) => wake());
   };
   const next = async (match: (message: any) => boolean) => {
+    const deadline = Date.now() + 5_000;
     for (;;) {
       const found = received.find(match);
       if (found) return found;
-      await new Promise<void>((resolve) => waiting.push(resolve));
+      if (Date.now() >= deadline) throw new Error(`mensagem não recebida: ${match}`);
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, deadline - Date.now());
+        waiting.push(() => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
     }
   };
   await new Promise((resolve, reject) => {

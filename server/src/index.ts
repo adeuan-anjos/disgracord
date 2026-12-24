@@ -125,21 +125,24 @@ export default {
       const login = await handleLogin(request, url, env);
       if (login) return withLoginHeaders(login);
 
-      // Todas as rotas abaixo exigem uma sessão válida de um membro não revogado
+      // Todas as rotas abaixo exigem uma sessão válida e, menos o logout, um membro com acesso
       const auth = createAuth(env, url.origin);
       if (!auth) return json({ error: "auth_not_configured" }, 503);
       const session = await bearerSession(auth, request);
-      const user = session && (await stub.getProfile(session.userId));
-      if (!session || !user) return json({ error: "unauthorized" }, 401);
-      const isAdmin = user.role === "admin";
+      if (!session) return json({ error: "unauthorized" }, 401);
 
-      // Encerra só esta sessão; as de outros computadores continuam
+      // Encerra só esta sessão; as de outros computadores continuam. Vale também para quem
+      // perdeu o acesso: a sessão não pode voltar a valer se a pessoa for liberada de novo.
       if (request.method === "POST" && url.pathname === "/api/logout") {
         await endSession(auth, session.token);
-        const closed = await stub.endLoginSession(user.user_id, session.id);
+        const closed = await stub.endLoginSession(session.userId, session.id);
         ctx.waitUntil(closeSessions(env, closed, "leave"));
         return json({ ok: true });
       }
+
+      const user = await stub.getProfile(session.userId);
+      if (!user) return json({ error: "unauthorized" }, 401);
+      const isAdmin = user.role === "admin";
 
       // Perfil próprio
       if (url.pathname === "/api/me") {
