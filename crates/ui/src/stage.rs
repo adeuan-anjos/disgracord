@@ -3,11 +3,12 @@
 //!
 //! O contrato com o outro processo está em [`disgracord_protocol::surface`]. O
 //! GPUI não conhece o mutex das texturas compartilhadas e pode redesenhar um
-//! quadro a qualquer momento: por isso a cópia, para texturas só daqui.
+//! quadro a qualquer momento: por isso a cópia, para uma textura só daqui.
 
 use std::ffi::c_void;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
@@ -37,8 +38,6 @@ use windows::core::{HRESULT, HSTRING, Interface as _};
 
 use crate::lifecycle::hwnd;
 
-/// Texturas daqui: a que está na tela e a próxima.
-const FRAMES: usize = 2;
 /// Com a placa reiniciada, o outro processo leva um instante para recriar as
 /// texturas dele.
 const RECOVERY: Duration = Duration::from_secs(3);
@@ -83,8 +82,8 @@ pub fn waiting(cx: &App) -> Div {
 /// Não há como mostrar a imagem aqui.
 pub struct Broken;
 
-/// O vídeo. Um quadro novo refaz também a raiz da janela, que contém esta view, mas
-/// não o histórico, que fica desmontado enquanto o painel o cobre.
+/// O vídeo. Um quadro novo só reapresenta a última cena da janela; ela é refeita
+/// quando a imagem muda de tamanho ou de textura.
 pub struct Stage {
     link: Arc<Link>,
     textures: Option<Textures>,
@@ -101,7 +100,7 @@ struct Shown {
 impl EventEmitter<Broken> for Stage {}
 
 impl Stage {
-    pub fn open(name: &str, cx: &mut App) -> Result<Entity<Self>> {
+    pub fn open(name: &str, window: &Window, cx: &mut App) -> Result<Entity<Self>> {
         let link = Arc::new(Link::open(name)?);
         let (sender, frames) = async_channel::bounded(1);
         let waiting = link.clone();
@@ -117,9 +116,9 @@ impl Stage {
                 }
             })?;
         Ok(cx.new(|cx| {
-            cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            cx.spawn_in(window, async move |this: WeakEntity<Self>, cx| {
                 while frames.recv().await.is_ok() {
-                    if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    if this.update_in(cx, Self::next_frame).is_err() {
                         break;
                     }
                 }
@@ -134,11 +133,31 @@ impl Stage {
         }))
     }
 
-    /// Traz o quadro mais novo, se houver.
-    fn update(&mut self, device: Option<ExternalTextureDevice>) -> Result<()> {
+    /// Mostra o quadro mais novo, refazendo a janela só quando é preciso.
+    fn next_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let content = |stage: &Self| stage.shown.as_ref().map(|s| s.texture.content_size());
+        let before = content(self);
+        let done = match self.update(window.external_texture_device()) {
+            // Quem trata as falhas, e o fim delas, é o `render`.
+            _ if self.failing.is_some() => false,
+            Ok(false) => true,
+            Ok(true) => {
+                content(self) == before
+                    && (self.shown.as_ref())
+                        .is_some_and(|s| window.refresh_external_texture(&s.texture))
+            }
+            Err(_) => false,
+        };
+        if !done {
+            cx.notify();
+        }
+    }
+
+    /// Traz o quadro mais novo. `false` se não havia um.
+    fn update(&mut self, device: Option<ExternalTextureDevice>) -> Result<bool> {
         let header = self.link.header();
         let Some(latest) = header.latest() else {
-            return Ok(());
+            return Ok(false);
         };
         let device = device.context("a janela não aceita vídeo")?;
         let current = |t: &Textures| (t.epoch, t.generation) == (latest.epoch, device.generation);
@@ -146,13 +165,14 @@ impl Stage {
             self.textures = None;
             self.textures = Some(Textures::open(&self.link.name, latest.epoch, &device)?);
         } else if self.shown.as_ref().is_some_and(|s| s.frame == latest) {
-            return Ok(());
+            return Ok(false);
         }
-        let textures = self.textures.as_mut().expect("aberto acima");
-        if let Some(shown) = textures.copy_latest(header)? {
-            self.shown = Some(shown);
-        }
-        Ok(())
+        let textures = self.textures.as_ref().expect("aberto acima");
+        let Some(shown) = textures.copy_latest(header)? else {
+            return Ok(false);
+        };
+        self.shown = Some(shown);
+        Ok(true)
     }
 }
 
@@ -165,7 +185,7 @@ impl Drop for Stage {
 impl Render for Stage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         match self.update(window.external_texture_device()) {
-            Ok(()) => self.failing = None,
+            Ok(_) => self.failing = None,
             Err(_) => {
                 let since = *self.failing.get_or_insert_with(Instant::now);
                 if self.shown.is_none() || since.elapsed() > RECOVERY {
@@ -281,10 +301,13 @@ impl Drop for Link {
     }
 }
 
-/// Um quadro só deste processo.
+/// A textura só deste processo, reescrita a cada quadro mesmo estando na cena: a
+/// cópia passa pelo contexto imediato da janela, que executa na ordem de envio, e o
+/// desenho anterior termina de lê-la antes.
 struct Frame {
     texture: ID3D11Texture2D,
-    content: (u32, u32),
+    /// Largura e altura da imagem.
+    content: [AtomicU32; 2],
 }
 
 // SAFETY: o GPUI protege o dispositivo para várias threads, e a textura só é
@@ -304,7 +327,11 @@ unsafe impl ExternalTextureSource for Frame {
     }
 
     fn content_size(&self) -> Size<DevicePixels> {
-        device_size(self.content)
+        let [width, height] = &self.content;
+        device_size((
+            width.load(Ordering::Relaxed),
+            height.load(Ordering::Relaxed),
+        ))
     }
 }
 
@@ -312,13 +339,13 @@ fn device_size((width, height): (u32, u32)) -> Size<DevicePixels> {
     size(DevicePixels(width as i32), DevicePixels(height as i32))
 }
 
-/// As texturas do outro processo e as daqui, no dispositivo da janela.
+/// As texturas do outro processo e a daqui, no dispositivo da janela.
 struct Textures {
     epoch: u32,
     generation: u64,
     context: ID3D11DeviceContext,
     shared: Vec<(ID3D11Texture2D, IDXGIKeyedMutex)>,
-    frames: Vec<Arc<Frame>>,
+    frame: Arc<Frame>,
 }
 
 impl Textures {
@@ -357,32 +384,23 @@ impl Textures {
                     Ok((texture, mutex))
                 })
                 .collect::<Result<_>>()?;
-            let frames = (0..FRAMES)
-                .map(|_| {
-                    let mut texture = None;
-                    native.CreateTexture2D(&desc, None, Some(&mut texture))?;
-                    Ok(Arc::new(Frame {
-                        texture: texture.context("textura nula")?,
-                        content: (0, 0),
-                    }))
-                })
-                .collect::<Result<_>>()?;
+            let mut texture = None;
+            native.CreateTexture2D(&desc, None, Some(&mut texture))?;
             Ok(Self {
                 epoch,
                 generation: device.generation,
                 context: native.GetImmediateContext()?,
                 shared,
-                frames,
+                frame: Arc::new(Frame {
+                    texture: texture.context("textura nula")?,
+                    content: Default::default(),
+                }),
             })
         }
     }
 
     /// `None`: nada a mostrar agora; um próximo quadro já vem.
-    fn copy_latest(&mut self, header: &Header) -> Result<Option<Shown>> {
-        // Uma textura ainda na cena não pode mudar.
-        let Some(target) = self.frames.iter_mut().find(|f| Arc::strong_count(f) == 1) else {
-            return Ok(None);
-        };
+    fn copy_latest(&self, header: &Header) -> Result<Option<Shown>> {
         // Ocupada só se o outro processo publicou outra e já voltou a esta.
         for _ in 0..BUFFERS {
             let Some(frame) = header.latest().filter(|f| f.epoch == self.epoch) else {
@@ -403,7 +421,7 @@ impl Textures {
                 // SAFETY: texturas do mesmo dispositivo e tamanho, que contém `area`.
                 unsafe {
                     self.context.CopySubresourceRegion(
-                        &target.texture,
+                        &self.frame.texture,
                         0,
                         0,
                         0,
@@ -413,13 +431,16 @@ impl Textures {
                         Some(&area),
                     );
                 }
+                self.frame.content[0].store(width, Ordering::Relaxed);
+                self.frame.content[1].store(height, Ordering::Relaxed);
             }
             // SAFETY: mutex adquirido acima.
             unsafe { mutex.ReleaseSync(0)? };
-            let Some(content) = content else { break };
-            Arc::get_mut(target).expect("sem outros donos").content = content;
+            if content.is_none() {
+                break;
+            }
             return Ok(Some(Shown {
-                texture: ExternalTexture::new(target.clone()),
+                texture: ExternalTexture::new(self.frame.clone()),
                 frame,
             }));
         }
@@ -444,6 +465,10 @@ fn acquire(mutex: &IDXGIKeyedMutex) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use gpui::TestAppContext;
     use windows::Win32::Foundation::{HMODULE, INVALID_HANDLE_VALUE};
     use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
     use windows::Win32::Graphics::Dxgi::{DXGI_SHARED_RESOURCE_WRITE, IDXGIResource1};
@@ -603,7 +628,7 @@ mod tests {
     const BLUE: [f32; 4] = [0., 0., 1., 1.];
 
     #[test]
-    fn frames_cross_devices_and_stay_put_while_drawn() {
+    fn frames_cross_devices_into_one_texture() {
         let (Some(mut writer), Some((device, context))) = (Writer::new(), device()) else {
             eprintln!("pulado: sem placa de vídeo");
             return;
@@ -648,49 +673,48 @@ mod tests {
             failing: None,
         };
         let shown = |stage: &Stage| stage.shown.as_ref().unwrap().texture.clone();
-        stage.update(window).unwrap();
+        assert!(!stage.update(window).unwrap());
         assert!(stage.shown.is_none(), "ainda sem quadro");
 
         writer.recreate();
         writer.show(&link, 0, RED, (800, 450));
         assert!(link.wait());
-        stage.update(window).unwrap();
+        assert!(stage.update(window).unwrap());
         let first = shown(&stage);
         assert_eq!(look(&first), (red, (800, 450)));
+        assert!(!stage.update(window).unwrap(), "o mesmo quadro");
 
         // Ocupado, não espera: fica o que já estava.
         writer.show(&link, 1, GREEN, (1920, 1080));
         assert!(acquire(&writer.textures[1].1).unwrap());
         let start = Instant::now();
-        stage.update(window).unwrap();
+        assert!(!stage.update(window).unwrap());
         assert!(start.elapsed() < Duration::from_millis(500));
-        assert!(shown(&stage) == first);
+        assert_eq!(look(&first), (red, (800, 450)));
         // SAFETY: adquirido acima.
         unsafe { writer.textures[1].1.ReleaseSync(0) }.unwrap();
 
-        // O quadro ainda na cena não muda quando chega outro.
-        stage.update(window).unwrap();
-        let second = shown(&stage);
-        assert_eq!(look(&second), (green, (1920, 1080)));
-        assert_eq!(look(&first).0, red);
+        // A textura que está na cena recebe os quadros seguintes.
+        assert!(stage.update(window).unwrap());
+        assert_eq!(look(&first), (green, (1920, 1080)));
         writer.show(&link, 0, BLUE, (640, 360));
-        stage.update(window).unwrap();
-        assert!(shown(&stage) == second, "as duas texturas estão em uso");
-        drop(first);
-        stage.update(window).unwrap();
-        assert_eq!(look(&shown(&stage)), (blue, (640, 360)));
-        assert_eq!(look(&second).0, green);
+        assert!(stage.update(window).unwrap());
+        assert_eq!(look(&first), (blue, (640, 360)));
+        assert!(shown(&stage) == first);
 
         // Placa reiniciada no outro processo, e depois na janela.
         writer.recreate();
         writer.show(&link, 2, RED, (320, 180));
-        stage.update(window).unwrap();
-        assert_eq!(look(&shown(&stage)), (red, (320, 180)));
+        assert!(stage.update(window).unwrap());
+        let second = shown(&stage);
+        assert!(second != first);
+        assert_eq!(look(&second), (red, (320, 180)));
         let recovered = window.map(|device| ExternalTextureDevice {
             generation: 2,
             ..device
         });
-        stage.update(recovered).unwrap();
+        assert!(stage.update(recovered).unwrap());
+        assert!(shown(&stage) != second);
         assert_eq!(stage.textures.as_ref().unwrap().generation, 2);
         assert_eq!(look(&shown(&stage)).0, red);
 
@@ -705,6 +729,71 @@ mod tests {
         assert!(stage.update(None).is_err());
         drop(stage);
         assert!(!link.wait(), "a thread do quadro termina");
+    }
+
+    struct Fake;
+
+    // SAFETY: nulo; o renderizador de teste não abre a textura.
+    unsafe impl ExternalTextureSource for Fake {
+        fn native_texture(&self) -> *mut c_void {
+            std::ptr::null_mut()
+        }
+
+        fn size(&self) -> Size<DevicePixels> {
+            device_size(SIZE)
+        }
+    }
+
+    struct Video {
+        texture: ExternalTexture,
+        renders: Rc<Cell<usize>>,
+    }
+
+    impl Render for Video {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            let texture = self.texture.clone();
+            canvas(
+                |_, _, _| {},
+                move |area, (), window, _| {
+                    // Durante o desenho, não.
+                    assert!(!window.refresh_external_texture(&texture));
+                    window.paint_external_texture(area, Corners::default(), texture);
+                },
+            )
+            .size_full()
+        }
+    }
+
+    /// O teste do GPUI não deixa ver a apresentação em si, só que ela foi aceita e
+    /// que a janela não é refeita.
+    #[gpui::test]
+    fn a_new_frame_does_not_redraw_the_window(cx: &mut TestAppContext) {
+        let texture = ExternalTexture::new(Arc::new(Fake));
+        let renders = Rc::new(Cell::new(0));
+        let (video, cx) = cx.add_window_view(|_, _| Video {
+            texture: texture.clone(),
+            renders: renders.clone(),
+        });
+        cx.run_until_parked();
+        let drawn = renders.get();
+        assert!(drawn > 0);
+
+        assert!(cx.update(|window, _| window.refresh_external_texture(&texture)));
+        cx.run_until_parked();
+        assert_eq!(renders.get(), drawn);
+
+        // Fora da cena, quem chamou tem de refazer a janela.
+        let other = ExternalTexture::new(Arc::new(Fake));
+        assert!(!cx.update(|window, _| window.refresh_external_texture(&other)));
+        video.update(cx, |video, cx| {
+            video.texture = other.clone();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(renders.get(), drawn + 1);
+        assert!(cx.update(|window, _| window.refresh_external_texture(&other)));
+        assert!(!cx.update(|window, _| window.refresh_external_texture(&texture)));
     }
 
     #[test]

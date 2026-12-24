@@ -291,7 +291,7 @@ impl Root {
         self.embedded = wanted.map(|(user_id, surface)| Embedded {
             user_id: user_id.to_owned(),
             surface: surface.map(str::to_owned),
-            stage: surface.and_then(|name| match Stage::open(name, cx) {
+            stage: surface.and_then(|name| match Stage::open(name, window, cx) {
                 Ok(stage) => {
                     cx.subscribe(&stage, |root, _, _: &Broken, _| root.open_in_window())
                         .detach();
