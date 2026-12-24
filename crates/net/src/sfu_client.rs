@@ -318,7 +318,7 @@ impl SfuClient {
         self.http.request(method, self.endpoint(path))
     }
 
-    fn authorized(&self, method: Method, path: &str) -> RequestBuilder {
+    pub(crate) fn authorized(&self, method: Method, path: &str) -> RequestBuilder {
         self.authorize(self.request(method, path))
     }
 
@@ -360,7 +360,7 @@ fn parse_server(server: &str) -> Result<Url, ApiError> {
     Ok(url)
 }
 
-async fn execute(request: RequestBuilder) -> Result<reqwest::Response, ApiError> {
+pub(crate) async fn execute(request: RequestBuilder) -> Result<reqwest::Response, ApiError> {
     let response = request.send().await.map_err(ApiError::Transport)?;
     let status = response.status();
     if status.is_success() {
@@ -381,7 +381,7 @@ async fn execute(request: RequestBuilder) -> Result<reqwest::Response, ApiError>
     })
 }
 
-async fn send<T: DeserializeOwned>(request: RequestBuilder) -> Result<T, ApiError> {
+pub(crate) async fn send<T: DeserializeOwned>(request: RequestBuilder) -> Result<T, ApiError> {
     execute(request)
         .await?
         .json()

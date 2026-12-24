@@ -8,9 +8,11 @@ use serde::{Deserialize, Serialize};
 mod chat;
 mod invite;
 pub mod ipc;
+mod screen;
 
 pub use chat::*;
 pub use invite::*;
+pub use screen::*;
 
 /// Versão atual do protocolo cliente ↔ servidor.
 pub const PROTOCOL_VERSION: u32 = 1;
