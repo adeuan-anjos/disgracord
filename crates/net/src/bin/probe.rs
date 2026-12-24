@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
-use disgracord_net::sfu_client::{Credentials, Secret, SfuClient};
+use disgracord_net::sfu_client::{Secret, SfuClient};
 use disgracord_net::voice_client::{self, VoiceCommand, VoiceStatus, WsState};
 use disgracord_protocol::PROTOCOL_VERSION;
 use tokio::sync::{mpsc, watch};
@@ -25,48 +25,18 @@ struct Cli {
 }
 
 #[derive(Args)]
-struct Server {
+struct Auth {
     /// URL do Worker (https, ou http em localhost)
     #[arg(long, env = "DISGRACORD_SERVER")]
     server: String,
-}
-
-#[derive(Args)]
-struct Auth {
-    #[command(flatten)]
-    server: Server,
-    /// Prefira a variável de ambiente: argumentos ficam no histórico do shell
+    /// Token de sessão. Prefira a variável de ambiente: argumentos ficam no
+    /// histórico do shell
     #[arg(long, env = "DISGRACORD_TOKEN", hide_env_values = true)]
     token: String,
 }
 
 #[derive(Subcommand)]
 enum Command {
-    /// Cria o primeiro admin e imprime `user_id` e `token`
-    Bootstrap {
-        #[command(flatten)]
-        server: Server,
-        #[arg(long, env = "DISGRACORD_BOOTSTRAP_SECRET", hide_env_values = true)]
-        secret: String,
-        #[arg(long)]
-        name: String,
-    },
-    /// Gera um convite de uso único (admin)
-    Invite {
-        #[command(flatten)]
-        auth: Auth,
-        #[arg(long, default_value_t = 86_400)]
-        ttl_seconds: u64,
-    },
-    /// Resgata um convite e imprime `user_id` e `token`
-    Redeem {
-        #[command(flatten)]
-        server: Server,
-        #[arg(long)]
-        code: String,
-        #[arg(long)]
-        name: String,
-    },
     /// Entra na sala de voz e reporta métricas a cada 2 segundos
     Join(JoinArgs),
 }
@@ -97,27 +67,8 @@ struct JoinArgs {
 async fn main() -> Result<()> {
     init_logging();
 
-    match Cli::parse().command {
-        Command::Bootstrap {
-            server,
-            secret,
-            name,
-        } => {
-            let client = SfuClient::new(&server.server, None)?;
-            print_credentials(&client.bootstrap(&Secret::new(secret), &name).await?);
-        }
-        Command::Invite { auth, ttl_seconds } => {
-            let invite = auth.client()?.create_invite(ttl_seconds).await?;
-            println!("code={}", invite.code.expose());
-            println!("expires_at={}", invite.expires_at);
-        }
-        Command::Redeem { server, code, name } => {
-            let client = SfuClient::new(&server.server, None)?;
-            print_credentials(&client.redeem_invite(&Secret::new(code), &name).await?);
-        }
-        Command::Join(args) => join(args).await?,
-    }
-    Ok(())
+    let Command::Join(args) = Cli::parse().command;
+    join(args).await
 }
 
 /// `RUST_LOG` controla o nível, mas dependências param em `INFO`: em `TRACE` o
@@ -136,16 +87,8 @@ fn init_logging() {
 
 impl Auth {
     fn client(self) -> Result<SfuClient> {
-        Ok(SfuClient::new(
-            &self.server.server,
-            Some(Secret::new(self.token)),
-        )?)
+        Ok(SfuClient::new(&self.server, Some(Secret::new(self.token)))?)
     }
-}
-
-fn print_credentials(credentials: &Credentials) {
-    println!("user_id={}", credentials.user_id);
-    println!("token={}", credentials.token.expose());
 }
 
 /// Ações agendadas, em ordem cronológica.
@@ -272,9 +215,7 @@ mod tests {
             "--drop-ws-at",
             "10",
         ]);
-        let Command::Join(args) = cli.command else {
-            panic!("subcomando errado")
-        };
+        let Command::Join(args) = cli.command;
         let order: Vec<_> = schedule(&args).into_iter().map(|(_, c)| c).collect();
         assert_eq!(
             order,

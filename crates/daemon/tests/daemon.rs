@@ -1,26 +1,28 @@
 //! O executável real, controlado pelo Named Pipe como a interface fará.
-//!
-//! Por padrão usa um Worker falso. Para conferir o contrato com o Worker de
-//! verdade, suba `wrangler dev` com um banco vazio e defina
-//! `DISGRACORD_TEST_SERVER` e `DISGRACORD_TEST_BOOTSTRAP`.
 
 mod harness;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use disgracord_protocol::ipc::{ConnectionState, DaemonSnapshot, IpcCommand, IpcEvent, UiState};
-use disgracord_protocol::{ChatMessage, PROTOCOL_VERSION, ServerWsMessage};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use disgracord_daemon::storage::{ChatState, Storage, protect};
+use disgracord_protocol::ipc::{ConnectionState, IpcCommand, IpcEvent, UiState};
+use disgracord_protocol::{ChatMessage, PROTOCOL_VERSION, Role, ServerWsMessage};
 use futures_util::{SinkExt, StreamExt};
 use harness::{Daemon, send, until};
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use tokio_tungstenite::tungstenite::Message;
 
-const SECRET: &str = "segredo-de-teste";
+const TOKEN: &str = "token-da-ana";
+const CODE: &str = "codigo-de-uso-unico";
 const MEDIA_ID: &str = "midia-de-teste-0001";
+const AVATAR_ID: &str = "avatar-de-teste-0001";
 
 fn error_text(event: IpcEvent) -> Option<String> {
     match event {
@@ -39,7 +41,7 @@ fn message(event: IpcEvent) -> Option<ChatMessage> {
 #[tokio::test]
 async fn single_instance_settings_and_clean_shutdown() {
     let home = tempfile::tempdir().unwrap();
-    let mut daemon = Daemon::start(home.path(), "basic");
+    let mut daemon = Daemon::start(home.path(), "basic", false);
     let (mut client, welcome) = daemon.connect().await;
     assert_eq!(welcome.snapshot.account, None);
     assert_eq!(welcome.snapshot.connection, ConnectionState::LoggedOut);
@@ -60,13 +62,12 @@ async fn single_instance_settings_and_clean_shutdown() {
     );
     send(
         &mut client,
-        IpcCommand::RedeemInvite {
-            invite_token: "DG1-lixo".to_owned().into(),
-            display_name: "Ana".into(),
+        IpcCommand::LoginWithGoogle {
+            server_url: "http://voz.example".into(),
         },
     )
     .await;
-    until(&mut client, "convite inválido", error_text).await;
+    until(&mut client, "servidor sem https", error_text).await;
 
     send(&mut client, IpcCommand::SetInputGain(1.5)).await;
     send(&mut client, IpcCommand::SetWindowFocused(true)).await;
@@ -90,7 +91,7 @@ async fn single_instance_settings_and_clean_shutdown() {
     send(&mut client, IpcCommand::ShutdownDaemon).await;
     assert!(daemon.exit().await.success());
 
-    let daemon = Daemon::start(home.path(), "basic");
+    let daemon = Daemon::start(home.path(), "basic", false);
     let settings = daemon.connect().await.1.snapshot.settings;
     assert_eq!((settings.input_gain, settings.vad_threshold), (1.5, 1.0));
     assert_eq!(settings.user_volumes["u_1"], 0.25);
@@ -108,29 +109,58 @@ fn png(width: u32, height: u32) -> Vec<u8> {
 
 #[tokio::test]
 async fn login_chat_image_and_session_survive_a_restart() {
-    let (url, secret) = match std::env::var("DISGRACORD_TEST_SERVER") {
-        Ok(url) => (url, std::env::var("DISGRACORD_TEST_BOOTSTRAP").unwrap()),
-        Err(_) => (Mock::start().await, SECRET.to_owned()),
-    };
+    let (mock, url) = Mock::start().await;
     let home = tempfile::tempdir().unwrap();
-    let mut daemon = Daemon::start(home.path(), "chat");
+    let mut daemon = Daemon::start(home.path(), "chat", false);
     let (mut client, _) = daemon.connect().await;
 
-    let bootstrap = |secret: &str| IpcCommand::Bootstrap {
-        server_url: url.clone(),
-        bootstrap_secret: secret.to_owned().into(),
-        display_name: "Ana".into(),
-    };
-    send(&mut client, bootstrap("errado")).await;
-    until(&mut client, "segredo recusado", error_text).await;
-    send(&mut client, bootstrap(&secret)).await;
-    let snapshot: DaemonSnapshot = until(&mut client, "conectar", |event| match event {
-        IpcEvent::Snapshot(s) if s.connection == ConnectionState::Connected => Some(*s),
+    // Um login cancelado fecha a porta, e o seguinte funciona.
+    let server_url = url.clone();
+    send(&mut client, IpcCommand::LoginWithGoogle { server_url }).await;
+    let abandoned = daemon.login_url().await;
+    send(&mut client, IpcCommand::CancelLogin).await;
+    until(&mut client, "cancelar", |event| match event {
+        IpcEvent::Snapshot(s) if !s.login_in_progress => Some(()),
         _ => None,
     })
     .await;
+    assert!(reqwest::get(abandoned).await.is_err());
+    let snapshot = daemon.sign_in(&mut client, &url).await;
+    assert_eq!(snapshot.settings.last_server.as_ref(), Some(&url));
     let account = snapshot.account.unwrap();
-    assert!(account.is_admin);
+    assert_eq!((&*account.display_name, account.role), ("Ana", Role::Admin));
+
+    // Perfil: nome, bio e foto, com a foto de volta pelo cache.
+    let edit = IpcCommand::UpdateProfile {
+        display_name: " Ana Clara ".into(),
+        bio: "oi".into(),
+    };
+    send(&mut client, edit).await;
+    let photo = home.path().join("foto.png");
+    std::fs::write(&photo, png(900, 600)).unwrap();
+    let image_path = photo.to_string_lossy().into_owned();
+    send(&mut client, IpcCommand::SetAvatar { image_path }).await;
+    let account = until(&mut client, "perfil", |event| match event {
+        IpcEvent::Snapshot(s) => s
+            .account
+            .filter(|a| a.avatar_id.is_some() && !a.bio.is_empty()),
+        _ => None,
+    })
+    .await;
+    assert_eq!((&*account.display_name, &*account.bio), ("Ana Clara", "oi"));
+    let avatar_id = account.avatar_id.clone().unwrap();
+    send(&mut client, IpcCommand::FetchAvatar { avatar_id }).await;
+    let size = until(&mut client, "avatar", |event| match event {
+        IpcEvent::MediaReady {
+            media_id,
+            width,
+            height,
+            ..
+        } if media_id == AVATAR_ID => Some((width, height)),
+        _ => None,
+    })
+    .await;
+    assert_eq!(size, (512, 512));
 
     // Texto, resposta com imagem colada, e a imagem de volta pelo cache.
     send(
@@ -227,11 +257,13 @@ async fn login_chat_image_and_session_survive_a_restart() {
         .path()
         .join(format!("Disgracord-it-chat-{}", std::process::id()));
     let log = std::fs::read_to_string(data.join("daemon.log")).unwrap();
-    assert!(!log.contains(&secret) && !log.contains("Bearer"), "{log}");
+    for secret in [TOKEN, CODE, "Bearer", "verifier", "state="] {
+        assert!(!log.contains(secret), "vazou {secret}: {log}");
+    }
     assert!(data.join("credentials.dpapi").exists());
 
     // Reinicia já conectado, com rascunho e histórico.
-    let mut daemon = Daemon::start(home.path(), "chat");
+    let mut daemon = Daemon::start(home.path(), "chat", false);
     let (mut client, welcome) = daemon.connect().await;
     assert_eq!(welcome.snapshot.account, Some(account));
     assert_eq!(welcome.snapshot.ui_state, ui_state);
@@ -256,8 +288,77 @@ async fn login_chat_image_and_session_survive_a_restart() {
     .await;
     assert!(snapshot.messages.is_empty() && snapshot.ui_state == UiState::default());
     assert!(!data.join("credentials.dpapi").exists());
+    // Em segundo plano, para não prender quem sai.
+    let mut logged_out = mock.logged_out.subscribe();
+    let ended = logged_out.wait_for(|ended| *ended);
+    tokio::time::timeout(std::time::Duration::from_secs(5), ended)
+        .await
+        .expect("a sessão não foi encerrada no servidor")
+        .unwrap();
     send(&mut client, IpcCommand::ShutdownDaemon).await;
     assert!(daemon.exit().await.success());
+}
+
+#[tokio::test]
+async fn a_failed_login_is_still_explained_when_the_window_reopens() {
+    let (_mock, url) = Mock::start().await;
+    let home = tempfile::tempdir().unwrap();
+    let mut daemon = Daemon::start(home.path(), "failed", false);
+    let (mut client, _) = daemon.connect().await;
+    let server_url = url.clone();
+    send(&mut client, IpcCommand::LoginWithGoogle { server_url }).await;
+    let login = reqwest::Url::parse(&daemon.login_url().await).unwrap();
+    drop(client);
+
+    let query = |name: &str| login.query_pairs().find(|(k, _)| k == name).unwrap().1;
+    let (port, state) = (query("port"), query("state"));
+    // Um cancelamento: as outras falhas abririam a interface.
+    let back = format!("http://127.0.0.1:{port}/callback?error=access_denied&state={state}");
+    reqwest::get(back).await.unwrap();
+
+    let (mut client, welcome) = daemon.connect().await;
+    let mut snapshot = welcome.snapshot;
+    if snapshot.login_in_progress {
+        snapshot = until(&mut client, "fim do login", |event| match event {
+            IpcEvent::Snapshot(s) if !s.login_in_progress => Some(*s),
+            _ => None,
+        })
+        .await;
+    }
+    let reason = "login cancelado".to_owned();
+    assert_eq!(snapshot.connection, ConnectionState::Rejected { reason });
+}
+
+#[tokio::test]
+async fn invite_era_account_leads_to_a_clean_sign_in_screen() {
+    let home = tempfile::tempdir().unwrap();
+    let folder = format!("Disgracord-it-old-{}", std::process::id());
+    let storage = Storage::at(home.path().join(folder)).unwrap();
+    let old = br#"{"server_url":"https://voz.example","user_id":"u_1","display_name":"Ana",
+        "is_admin":true,"token":"antigo"}"#;
+    let credentials = storage.root().join("credentials.dpapi");
+    std::fs::write(&credentials, protect(old).unwrap()).unwrap();
+    let chat = ChatState {
+        ui: UiState {
+            draft_text: "rascunho".into(),
+            ..UiState::default()
+        },
+        last_read_seq: 9,
+    };
+    storage.save_chat_state(&chat).unwrap();
+
+    let daemon = Daemon::start(home.path(), "old", false);
+    let snapshot = daemon.connect().await.1.snapshot;
+    assert_eq!(snapshot.account, None);
+    assert_eq!(snapshot.connection, ConnectionState::LoggedOut);
+    let server = snapshot.settings.last_server.as_deref();
+    assert_eq!(server, Some("https://voz.example"));
+    assert_eq!(
+        (snapshot.ui_state, snapshot.last_read_seq),
+        (UiState::default(), 0)
+    );
+    assert_eq!(storage.load_chat_state(), ChatState::default());
+    assert!(!credentials.exists());
 }
 
 /// O mínimo do Worker: conta única, chat e uma mídia.
@@ -265,24 +366,36 @@ async fn login_chat_image_and_session_survive_a_restart() {
 struct Mock {
     messages: Arc<Mutex<Vec<ChatMessage>>>,
     media: Arc<Mutex<(Vec<u8>, u32, u32)>>,
+    profile: Arc<Mutex<Value>>,
+    avatar: Arc<Mutex<Vec<u8>>>,
+    challenge: Arc<Mutex<String>>,
+    logged_out: Arc<watch::Sender<bool>>,
     events: broadcast::Sender<String>,
 }
 
 impl Mock {
-    async fn start() -> String {
+    async fn start() -> (Self, String) {
         let mock = Self {
             messages: Arc::default(),
             media: Arc::default(),
+            profile: Arc::new(Mutex::new(json!({
+                "user_id": "u_ana", "display_name": "Ana", "bio": "", "avatar_id": null,
+                "role": "admin",
+            }))),
+            avatar: Arc::default(),
+            challenge: Arc::default(),
+            logged_out: Arc::default(),
             events: broadcast::channel(64).0,
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = mock.clone();
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
-                tokio::spawn(mock.clone().serve(stream));
+                tokio::spawn(server.clone().serve(stream));
             }
         });
-        url
+        (mock, url)
     }
 
     async fn serve(self, mut stream: TcpStream) {
@@ -311,32 +424,83 @@ impl Mock {
         let (method, path) = (line.next().unwrap(), line.next().unwrap());
         let (status, mime, reply) = if path.starts_with("/api/media/") {
             (200, "image/jpeg", self.media.lock().unwrap().0.clone())
+        } else if path == format!("/api/avatars/{AVATAR_ID}") {
+            (200, "image/jpeg", self.avatar.lock().unwrap().clone())
         } else {
             let (status, reply) = self.route(method, path, &head, body);
             (status, "application/json", reply.to_string().into_bytes())
         };
+        let location = if path.starts_with("/desktop/login?") {
+            format!("location: {}\r\n", self.browser_login(path))
+        } else {
+            String::new()
+        };
         let response = format!(
-            "HTTP/1.1 {status} X\r\ncontent-type: {mime}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            "HTTP/1.1 {status} X\r\n{location}content-type: {mime}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
             reply.len()
         );
         let _ = stream.write_all(response.as_bytes()).await;
         let _ = stream.write_all(&reply).await;
     }
 
+    /// O Google aprovou: de volta ao daemon com o código.
+    fn browser_login(&self, path: &str) -> String {
+        let query = |name: &str| {
+            let (_, value) = path.split_once(&format!("{name}=")).unwrap();
+            value.split('&').next().unwrap().to_owned()
+        };
+        *self.challenge.lock().unwrap() = query("challenge");
+        let (port, state) = (query("port"), query("state"));
+        format!("http://127.0.0.1:{port}/callback?code={CODE}&state={state}")
+    }
+
     fn route(&self, method: &str, path: &str, head: &str, body: Vec<u8>) -> (u16, Value) {
         let route = path.split('?').next().unwrap();
-        if (method, route) == ("POST", "/api/bootstrap") {
-            return if header(head, "x-bootstrap-secret") == Some(SECRET) {
-                (201, json!({"user_id": "u_ana", "token": "token-da-ana"}))
-            } else {
-                (401, json!({"error": "unauthorized"}))
-            };
+        match (method, route) {
+            ("GET", "/health") => {
+                return (
+                    200,
+                    json!({"ok": true, "protocol_version": PROTOCOL_VERSION}),
+                );
+            }
+            ("GET", "/desktop/login") => return (302, json!({})),
+            ("POST", "/desktop/token") => {
+                let request: Value = serde_json::from_slice(&body).unwrap();
+                let verifier = request["verifier"].as_str().unwrap();
+                let proof = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier));
+                return if request["code"] == CODE && proof == *self.challenge.lock().unwrap() {
+                    let user = self.profile.lock().unwrap().clone();
+                    (200, json!({"token": TOKEN, "user": user}))
+                } else {
+                    (400, json!({"error": "invalid_code"}))
+                };
+            }
+            _ => {}
         }
-        if header(head, "authorization") != Some("Bearer token-da-ana") {
+        if header(head, "authorization") != Some(&format!("Bearer {TOKEN}")) {
             return (401, json!({"error": "unauthorized"}));
         }
+        let mut profile = self.profile.lock().unwrap();
         let mut messages = self.messages.lock().unwrap();
         match (method, route) {
+            ("GET", "/api/me") => (200, profile.clone()),
+            ("PATCH", "/api/me") => {
+                let change: Value = serde_json::from_slice(&body).unwrap();
+                for field in ["display_name", "bio"] {
+                    profile[field] = change[field].clone();
+                }
+                (200, profile.clone())
+            }
+            ("PUT", "/api/me/avatar") => {
+                assert_eq!(header(head, "x-media-width"), Some("512"));
+                *self.avatar.lock().unwrap() = body;
+                profile["avatar_id"] = AVATAR_ID.into();
+                (200, profile.clone())
+            }
+            ("POST", "/api/logout") => {
+                self.logged_out.send_replace(true);
+                (200, json!({"ok": true}))
+            }
             ("GET", "/api/messages") => {
                 let before = path.split("before_seq=").nth(1).map(|v| v.parse().unwrap());
                 let page: Vec<_> = messages
@@ -389,7 +553,8 @@ impl Mock {
             }
             ("GET", "/api/admin/users") => (
                 200,
-                json!({"users": [{"user_id": "u_ana", "display_name": "Ana", "is_admin": true,
+                json!({"users": [{"user_id": "u_ana", "display_name": "Ana",
+                       "email": "ana@example.com", "role": "admin", "avatar_id": null,
                        "created_at": 1, "revoked_at": null, "in_voice": false}]}),
             ),
             _ => (404, json!({"error": "not_found"})),

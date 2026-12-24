@@ -1,13 +1,13 @@
 //! Cliente HTTP do Worker Disgraçord.
 //!
-//! Token, bootstrap secret e SDP nunca entram em logs, `Debug` ou erros.
+//! Token, código de login e SDP nunca entram em logs, `Debug` ou erros.
 
 use std::fmt;
 use std::time::Duration;
 
 use disgracord_protocol::{
     AdminUser, AdminUsersResponse, ChatMessage, CloseTracksRequest, MessagesPage,
-    PublishTrackRequest, PublishTrackResponse, RenegotiateRequest, SendMessageRequest,
+    PublishTrackRequest, PublishTrackResponse, RenegotiateRequest, SelfProfile, SendMessageRequest,
     SendMessageResponse, SubscribeTracksRequest, SubscribeTracksResponse, UploadedMedia,
 };
 use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE};
@@ -20,6 +20,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const MEDIA_TIMEOUT: Duration = Duration::from_secs(120);
 /// Mesmo limite do Worker.
 pub const MAX_MEDIA_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_AVATAR_BYTES: usize = 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Texto sensível cujo `Debug` é censurado.
@@ -75,17 +76,11 @@ pub struct Health {
     pub protocol_version: u32,
 }
 
+/// Sessão criada por `POST /desktop/token`.
 #[derive(Clone, Debug, Deserialize)]
-pub struct Credentials {
-    pub user_id: String,
+pub struct DesktopSession {
     pub token: Secret,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub struct Invite {
-    pub code: Secret,
-    /// Epoch em milissegundos.
-    pub expires_at: u64,
+    pub user: SelfProfile,
 }
 
 /// Bytes de uma mídia, ainda não validados.
@@ -96,24 +91,20 @@ pub struct DownloadedMedia {
 }
 
 #[derive(Serialize)]
-struct RevokeBody<'a> {
+struct UserBody<'a> {
     user_id: &'a str,
 }
 
 #[derive(Serialize)]
-struct DisplayNameBody<'a> {
+struct ProfileBody<'a> {
     display_name: &'a str,
+    bio: &'a str,
 }
 
 #[derive(Serialize)]
-struct InviteBody {
-    ttl_seconds: u64,
-}
-
-#[derive(Serialize)]
-struct RedeemBody<'a> {
+struct TokenBody<'a> {
     code: &'a str,
-    display_name: &'a str,
+    verifier: &'a str,
 }
 
 #[derive(Deserialize)]
@@ -130,12 +121,12 @@ pub struct SfuClient {
 }
 
 impl SfuClient {
-    /// `token` só é dispensável para `health`, `bootstrap` e `redeem_invite`.
+    /// `token` só é dispensável para `health` e para o login.
     pub fn new(server: &str, token: Option<Secret>) -> Result<Self, ApiError> {
         let http = reqwest::Client::builder()
             .timeout(REQUEST_TIMEOUT)
             .connect_timeout(CONNECT_TIMEOUT)
-            // Um redirect poderia reenviar o bootstrap secret a outro host.
+            // Um redirect poderia reenviar o código de login a outro host.
             .redirect(redirect::Policy::none())
             .build()
             .map_err(ApiError::Transport)?;
@@ -162,34 +153,65 @@ impl SfuClient {
         send(self.request(Method::GET, "/health")).await
     }
 
-    pub async fn bootstrap(
-        &self,
-        secret: &Secret,
-        display_name: &str,
-    ) -> Result<Credentials, ApiError> {
-        let request = self
-            .request(Method::POST, "/api/bootstrap")
-            .header("X-Bootstrap-Secret", secret.expose())
-            .json(&DisplayNameBody { display_name });
-        send(request).await
+    /// Página que inicia o login no navegador (RFC 8252).
+    pub fn login_url(&self, port: u16, state: &str, challenge: &str) -> String {
+        let mut url = self.endpoint("/desktop/login");
+        url.query_pairs_mut()
+            .append_pair("port", &port.to_string())
+            .append_pair("state", state)
+            .append_pair("challenge", challenge);
+        url.into()
     }
 
-    pub async fn create_invite(&self, ttl_seconds: u64) -> Result<Invite, ApiError> {
-        let request = self.authorized(Method::POST, "/api/invites");
-        send(request.json(&InviteBody { ttl_seconds })).await
-    }
-
-    pub async fn redeem_invite(
+    /// Troca o código de uso único pela sessão.
+    pub async fn redeem_login(
         &self,
         code: &Secret,
-        display_name: &str,
-    ) -> Result<Credentials, ApiError> {
-        let request = self.request(Method::POST, "/api/invites/redeem");
-        let body = RedeemBody {
+        verifier: &Secret,
+    ) -> Result<DesktopSession, ApiError> {
+        let body = TokenBody {
             code: code.expose(),
-            display_name,
+            verifier: verifier.expose(),
         };
-        send(request.json(&body)).await
+        send(self.request(Method::POST, "/desktop/token").json(&body)).await
+    }
+
+    pub async fn logout(&self) -> Result<(), ApiError> {
+        execute(self.authorized(Method::POST, "/api/logout"))
+            .await
+            .map(drop)
+    }
+
+    pub async fn profile(&self) -> Result<SelfProfile, ApiError> {
+        send(self.authorized(Method::GET, "/api/me")).await
+    }
+
+    pub async fn update_profile(
+        &self,
+        display_name: &str,
+        bio: &str,
+    ) -> Result<SelfProfile, ApiError> {
+        let body = ProfileBody { display_name, bio };
+        send(self.authorized(Method::PATCH, "/api/me").json(&body)).await
+    }
+
+    pub async fn upload_avatar(
+        &self,
+        bytes: Vec<u8>,
+        mime: &str,
+        width: u32,
+        height: u32,
+    ) -> Result<SelfProfile, ApiError> {
+        let request = self.authorized(Method::PUT, "/api/me/avatar");
+        send(with_image(request, bytes, mime, width, height)).await
+    }
+
+    pub async fn delete_avatar(&self) -> Result<SelfProfile, ApiError> {
+        send(self.authorized(Method::DELETE, "/api/me/avatar")).await
+    }
+
+    pub async fn download_avatar(&self, avatar_id: &str) -> Result<DownloadedMedia, ApiError> {
+        self.download("/api/avatars", avatar_id).await
     }
 
     pub async fn publish_track(
@@ -259,19 +281,17 @@ impl SfuClient {
         if bytes.len() > MAX_MEDIA_BYTES {
             return Err(ApiError::MediaTooLarge);
         }
-        let request = self
-            .authorized(Method::POST, "/api/media")
-            .timeout(MEDIA_TIMEOUT)
-            .header(CONTENT_TYPE, mime)
-            .header("X-Media-Width", width)
-            .header("X-Media-Height", height)
-            .body(bytes);
-        send(request).await
+        let request = self.authorized(Method::POST, "/api/media");
+        send(with_image(request, bytes, mime, width, height)).await
     }
 
     pub async fn download_media(&self, media_id: &str) -> Result<DownloadedMedia, ApiError> {
+        self.download("/api/media", media_id).await
+    }
+
+    async fn download(&self, path: &str, id: &str) -> Result<DownloadedMedia, ApiError> {
         let request = self
-            .authorized_item(Method::GET, "/api/media", media_id)
+            .authorized_item(Method::GET, path, id)
             .timeout(MEDIA_TIMEOUT);
         let mut response = execute(request).await?;
         let header = |name| response.headers().get(name)?.to_str().ok();
@@ -300,9 +320,13 @@ impl SfuClient {
 
     pub async fn revoke_user(&self, user_id: &str) -> Result<(), ApiError> {
         let request = self.authorized(Method::POST, "/api/admin/revoke");
-        execute(request.json(&RevokeBody { user_id }))
-            .await
-            .map(drop)
+        execute(request.json(&UserBody { user_id })).await.map(drop)
+    }
+
+    /// Devolve o acesso a quem foi revogado.
+    pub async fn restore_user(&self, user_id: &str) -> Result<(), ApiError> {
+        let request = self.authorized(Method::POST, "/api/admin/restore");
+        execute(request.json(&UserBody { user_id })).await.map(drop)
     }
 
     fn endpoint(&self, path: &str) -> Url {
@@ -318,7 +342,7 @@ impl SfuClient {
         self.http.request(method, self.endpoint(path))
     }
 
-    fn authorized(&self, method: Method, path: &str) -> RequestBuilder {
+    pub(crate) fn authorized(&self, method: Method, path: &str) -> RequestBuilder {
         self.authorize(self.request(method, path))
     }
 
@@ -337,6 +361,21 @@ impl SfuClient {
             None => request,
         }
     }
+}
+
+fn with_image(
+    request: RequestBuilder,
+    bytes: Vec<u8>,
+    mime: &str,
+    width: u32,
+    height: u32,
+) -> RequestBuilder {
+    request
+        .timeout(MEDIA_TIMEOUT)
+        .header(CONTENT_TYPE, mime)
+        .header("X-Media-Width", width)
+        .header("X-Media-Height", height)
+        .body(bytes)
 }
 
 fn parse_server(server: &str) -> Result<Url, ApiError> {
@@ -360,7 +399,7 @@ fn parse_server(server: &str) -> Result<Url, ApiError> {
     Ok(url)
 }
 
-async fn execute(request: RequestBuilder) -> Result<reqwest::Response, ApiError> {
+pub(crate) async fn execute(request: RequestBuilder) -> Result<reqwest::Response, ApiError> {
     let response = request.send().await.map_err(ApiError::Transport)?;
     let status = response.status();
     if status.is_success() {
@@ -381,7 +420,7 @@ async fn execute(request: RequestBuilder) -> Result<reqwest::Response, ApiError>
     })
 }
 
-async fn send<T: DeserializeOwned>(request: RequestBuilder) -> Result<T, ApiError> {
+pub(crate) async fn send<T: DeserializeOwned>(request: RequestBuilder) -> Result<T, ApiError> {
     execute(request)
         .await?
         .json()
@@ -409,6 +448,11 @@ mod tests {
             "wss://voz.example/base/api/ws"
         );
         assert_eq!(url("http://localhost:8787"), "ws://localhost:8787/api/ws");
+        let client = SfuClient::new("https://voz.example/base", None).unwrap();
+        assert_eq!(
+            client.login_url(5000, "s", "c"),
+            "https://voz.example/base/desktop/login?port=5000&state=s&challenge=c"
+        );
     }
 
     #[test]

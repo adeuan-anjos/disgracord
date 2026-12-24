@@ -1,6 +1,6 @@
 ﻿; Instalador por usuário, sem administrador. Compilado por scripts/release.ps1,
-; que passa AppVersion, DaemonExe, UiExe e OutputDir.
-#if !Defined(AppVersion) || !Defined(DaemonExe) || !Defined(UiExe) || !Defined(OutputDir)
+; que passa AppVersion, DaemonExe, UiExe, ScreenExe e OutputDir.
+#if !Defined(AppVersion) || !Defined(DaemonExe) || !Defined(UiExe) || !Defined(ScreenExe) || !Defined(OutputDir)
   #error Use scripts/release.ps1
 #endif
 
@@ -38,6 +38,7 @@ Name: "desktopicon"; Description: "Criar atalho na área de trabalho"
 [Files]
 Source: "{#UiExe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#DaemonExe}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#ScreenExe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
@@ -66,7 +67,7 @@ var
   Code: Integer;
 begin
   Exec(ExpandConstant('{sys}\taskkill.exe'),
-    '/F /IM disgracord.exe /IM disgracord-daemon.exe', '', SW_HIDE,
+    '/F /IM disgracord.exe /IM disgracord-daemon.exe /IM disgracord-screen.exe', '', SW_HIDE,
     ewWaitUntilTerminated, Code);
 end;
 

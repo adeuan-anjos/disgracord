@@ -3,14 +3,21 @@
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
-use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+use windows::Win32::System::Threading::{
+    CreateMutexW, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW, WaitForSingleObject,
+};
 use windows::Win32::UI::Shell::{
     QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, SW_RESTORE, SetForegroundWindow, ShowWindowAsync,
+    FindWindowW, GetForegroundWindow, GetWindowThreadProcessId, SW_RESTORE, SetForegroundWindow,
+    ShowWindowAsync,
 };
-use windows::core::{HSTRING, PCWSTR};
+use windows::core::{HSTRING, Owned, PCWSTR, PWSTR};
+
+/// Mostra a tela dos outros; o mesmo nome de `crates/daemon/src/screen.rs`.
+const SCREEN_EXE: &str = "disgracord-screen.exe";
 
 /// Prazo para encerrar depois de minimizar.
 #[derive(Debug, Default)]
@@ -37,6 +44,26 @@ pub fn fullscreen_app_running() -> bool {
     // SAFETY: consulta sem argumentos.
     unsafe { SHQueryUserNotificationState() }
         .is_ok_and(|state| state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_BUSY)
+        && !watching_in_front()
+}
+
+/// A tela de alguém em tela cheia não é um jogo: a interface continua aberta.
+fn watching_in_front() -> bool {
+    let mut path = [0u16; 1024];
+    let mut length = path.len() as u32;
+    let mut pid = 0;
+    // SAFETY: ponteiros válidos durante as chamadas, e o handle é fechado por
+    // `Owned`.
+    let found = unsafe {
+        GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid));
+        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).and_then(|process| {
+            let process = Owned::new(process);
+            let path = PWSTR(path.as_mut_ptr());
+            QueryFullProcessImageNameW(*process, PROCESS_NAME_WIN32, path, &mut length)
+        })
+    };
+    let path = String::from_utf16_lossy(&path[..length as usize]);
+    found.is_ok() && path.to_ascii_lowercase().ends_with(SCREEN_EXE)
 }
 
 /// Garante uma janela por usuário. Devolve `false`, depois de trazer a outra

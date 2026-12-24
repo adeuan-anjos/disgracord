@@ -1,6 +1,6 @@
 # Disgraçord: servidor
 
-Backend self-hosted em Cloudflare Workers: um Durable Object (SQLite + WebSocket Hibernation) para presença, convites e chat, imagens privadas e backup no R2, e um proxy autenticado para o Cloudflare Realtime SFU.
+Backend self-hosted em Cloudflare Workers: um Durable Object (SQLite + WebSocket Hibernation) para presença, perfis e chat, imagens privadas e backup no R2, login Google com [Better Auth](https://better-auth.com) e D1 e um proxy autenticado para o Cloudflare Realtime SFU.
 
 Requisitos: Node.js 22.19+ e uma conta Cloudflare com R2 ativado.
 
@@ -17,27 +17,62 @@ Se o login tiver acesso a mais de uma conta, defina `CLOUDFLARE_ACCOUNT_ID` no a
 ## 2. Criar os recursos
 
 1. No painel da Cloudflare, em **Realtime → SFU**, crie um app e anote o App ID e o App Secret.
-2. Crie o bucket de mídia (o nome precisa ser o mesmo de `wrangler.jsonc`):
+2. Crie o bucket de mídia e o banco de contas (os nomes precisam ser os mesmos de `wrangler.jsonc`):
 
 ```bash
 npx wrangler r2 bucket create disgracord-media
+npx wrangler d1 create disgracord-auth
 ```
 
-## 3. Fazer o deploy e configurar os secrets
+3. Crie as tabelas do banco. Repita este comando antes do deploy sempre que `migrations/` mudar:
+
+```bash
+npx wrangler d1 migrations apply disgracord-auth --remote
+```
+
+O `wrangler.jsonc` não traz o `database_id`: o Wrangler encontra o banco pelo nome. Se ele gravar ou sugerir o ID no arquivo, não faça commit dessa mudança (`scripts/audit-repo.py` bloqueia).
+
+## 3. Fazer o deploy
 
 ```bash
 npm run deploy
 ```
 
-O Wrangler mostra a URL do Worker ao final. Até os secrets existirem, `/api/bootstrap` responde 403 e as rotas `/api/sfu/*` respondem 503.
+O Wrangler mostra a URL do Worker ao final; ela é necessária no próximo passo. Até os secrets existirem, o login e a API respondem 503.
+
+## 4. Criar o cliente OAuth no Google
+
+No [Google Cloud Console](https://console.cloud.google.com/), crie ou escolha um projeto e abra **Google Auth Platform**:
+
+1. **Branding**: informe o nome do app e os e-mails de suporte e contato.
+2. **Audience**: escolha **External**.
+3. **Data Access**: não adicione escopos. O servidor pede só `openid`, `email` e `profile`, que não são sensíveis.
+4. **Clients → Create client**: tipo **Web application**. Em **Authorized redirect URIs**, adicione exatamente:
+
+```text
+https://<url-do-worker>/api/auth/callback/google
+```
+
+Para desenvolvimento local, adicione também `http://localhost:8787/api/auth/callback/google`. Anote o Client ID e o Client Secret.
+
+### Quem consegue entrar
+
+**Qualquer pessoa com uma conta Google e a URL do servidor consegue entrar como `user`** quando o app OAuth está em produção (**Audience → Publish app**). Não há convite nem aprovação: um admin só pode revogar o acesso depois.
+
+**O modo "Testing" não é uma lista de acesso confiável.** Em geral, ele limita o login aos e-mails cadastrados como *test users* (até 100). Mas a [documentação do Google](https://support.google.com/cloud/answer/15549945) abre uma exceção para apps que pedem apenas nome, e-mail e perfil, que é o caso deste servidor: os usuários não precisam estar na lista. Considere o servidor aberto nos dois modos.
+
+## 5. Configurar os secrets
 
 | Secret | Valor |
 | --- | --- |
+| `BETTER_AUTH_SECRET` | Valor aleatório longo, criado por você. Trocá-lo encerra todas as sessões |
+| `GOOGLE_CLIENT_ID` | Client ID do passo anterior |
+| `GOOGLE_CLIENT_SECRET` | Client Secret do passo anterior |
+| `ADMIN_EMAILS` | E-mails Google dos admins, separados por vírgula |
 | `SFU_APP_ID` | App ID do Realtime SFU |
 | `SFU_APP_SECRET` | App Secret do Realtime SFU |
-| `BOOTSTRAP_SECRET` | Valor aleatório longo, criado por você |
 
-Para gerar o `BOOTSTRAP_SECRET`:
+Para gerar o `BETTER_AUTH_SECRET`:
 
 ```bash
 node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"
@@ -46,31 +81,31 @@ node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"
 Envie cada um; o Wrangler pede o valor sem gravá-lo em arquivo nem no histórico do shell:
 
 ```bash
+npx wrangler secret put BETTER_AUTH_SECRET
+npx wrangler secret put GOOGLE_CLIENT_ID
+npx wrangler secret put GOOGLE_CLIENT_SECRET
+npx wrangler secret put ADMIN_EMAILS
 npx wrangler secret put SFU_APP_ID
 npx wrangler secret put SFU_APP_SECRET
-npx wrangler secret put BOOTSTRAP_SECRET
 ```
 
 Os secrets valem imediatamente e são mantidos nos próximos deploys. Para trocar um valor, rode o mesmo comando de novo.
 
-## 4. Criar o primeiro admin
+O papel é calculado a cada requisição: quem está em `ADMIN_EMAILS`, com o e-mail verificado pelo Google, é `admin`; os demais são `user`. Um admin não pode ser revogado; tire o e-mail da lista antes.
 
-Só funciona uma vez. Use a URL mostrada no deploy:
+### Conta Google recriada ou e-mail trocado
 
-```bash
-curl -X POST "https://<url-do-worker>/api/bootstrap" \
-  -H "X-Bootstrap-Secret: <BOOTSTRAP_SECRET>" \
-  -H "Content-Type: application/json" \
-  -d '{"display_name":"Admin"}'
-```
-
-A resposta traz `user_id` e `token`. **Guarde o token: ele não é mostrado de novo** (o servidor só armazena o hash).
-
-Para convidar alguém (código de uso único, válido por 24h):
+A identidade é a conta Google, não o e-mail. Se a pessoa apagou a conta e criou outra com o mesmo e-mail, ou passou a usar um e-mail que já era de outro usuário, o login termina com `login_failed`. Confirme com ela e apague a conta antiga, o que também remove as sessões dela:
 
 ```bash
-curl -X POST "https://<url-do-worker>/api/invites" -H "Authorization: Bearer <token-do-admin>"
+npx wrangler d1 execute disgracord-auth --remote --command "DELETE FROM user WHERE email = 'pessoa@example.com'"
 ```
+
+No próximo login ela entra como um usuário novo, com perfil em branco; o antigo continua na lista de usuários. Atenção: uma revogação vale para o usuário antigo e não passa para o novo.
+
+### Atualizando da versão com convites
+
+O primeiro acesso após o deploy apaga os usuários, tokens e convites antigos, sem volta. Mensagens, imagens e backup continuam, com o nome gravado em cada mensagem. Todos entram de novo com o Google, e só um admin pode apagar as mensagens antigas. O secret `BOOTSTRAP_SECRET` não é mais usado: `npx wrangler secret delete BOOTSTRAP_SECRET`.
 
 ## API
 
@@ -79,18 +114,35 @@ Exceto onde indicado, as rotas exigem `Authorization: Bearer <token>`. Erros vê
 | Rota | Uso |
 | --- | --- |
 | `GET /health` | Saúde do servidor (sem autenticação) |
-| `POST /api/bootstrap` | Cria o primeiro admin (exige `X-Bootstrap-Secret`) |
-| `POST /api/invites/redeem` | Resgata um convite (sem token) |
-| `POST /api/invites` | Cria um convite (admin) |
-| `GET /api/admin/users` | Lista usuários em `{ users }` (admin) |
-| `POST /api/admin/revoke` | Revoga um usuário e fecha suas tracks de envio e recepção (admin) |
+| `GET /desktop/login?port&state&challenge` | Início do login no navegador (sem autenticação) |
+| `GET /api/auth/callback/google` | Retorno do Google (sem autenticação). As demais rotas `/api/auth/*` respondem 404 |
+| `GET /desktop/complete` | Fim do login no navegador; volta para o aplicativo |
+| `POST /desktop/token` | Troca `{ code, verifier }` por `{ token, user }` (sem autenticação) |
+| `POST /api/logout` | Encerra a sessão atual, com a voz e as telas abertas por ela |
+| `GET /api/me` | Perfil próprio: `{ user_id, display_name, bio, avatar_id, role }` |
+| `PATCH /api/me` | Muda `display_name` (1 a 32, com ao menos um caractere visível) ou `bio` (até 190) |
+| `PUT /api/me/avatar`, `DELETE /api/me/avatar` | Troca ou remove o avatar |
+| `GET /api/avatars/{id}` | Baixa um avatar |
+| `GET /api/admin/users` | Lista usuários em `{ users }`, com e-mail (admin) |
+| `POST /api/admin/revoke` | Revoga `{ user_id }`, encerra as sessões e fecha as tracks (admin) |
+| `POST /api/admin/restore` | Libera de novo um `{ user_id }` revogado, que precisa refazer o login (admin) |
 | `GET /api/ws` | WebSocket de presença, sinalização e chat |
 | `GET /api/messages` | Histórico do chat |
 | `POST /api/messages` | Envia uma mensagem |
 | `DELETE /api/messages/{id}` | Apaga uma mensagem (autor ou admin) |
 | `POST /api/media` | Envia uma imagem |
 | `GET /api/media/{id}` | Baixa uma imagem |
-| `POST /api/sfu/publish`, `POST /api/sfu/subscribe`, `PUT /api/sfu/renegotiate`, `PUT /api/sfu/tracks/close` | Proxy do Realtime SFU |
+| `POST /api/sfu/publish`, `POST /api/sfu/subscribe`, `PUT /api/sfu/renegotiate`, `PUT /api/sfu/tracks/close` | Proxy do Realtime SFU (voz) |
+| `POST /api/screen/publish` | Compartilha a tela: `{ mid, offer }` → `{ session_id, track_name, answer }` |
+| `POST /api/screen/watch` | Assiste à tela de `{ user_id }` → `{ session_id, publisher_session_id, offer }` |
+| `PUT /api/screen/renegotiate` | Conclui a recepção com `{ session_id, answer }` |
+| `POST /api/screen/stop` | Encerra o próprio envio ou recepção `{ session_id }` |
+
+### Login do aplicativo
+
+Segue a RFC 8252, com PKCE. O aplicativo abre um listener em `127.0.0.1:<port>` e o navegador em `/desktop/login`, com `state` e `challenge` (S256) de 43 caracteres. Depois do Google, o navegador volta para `http://127.0.0.1:<port>/callback` com `code` e `state`, ou com `error` (`access_denied`, `revoked` ou `login_failed`) e `state`.
+
+O código vale 60 segundos e uma única tentativa: um `verifier` errado também o gasta. Revogar o usuário apaga os códigos pendentes dele. `/desktop/token` responde 400 `invalid_code` em todos esses casos. A sessão dura 90 dias e é renovada com o uso. As rotas de login aceitam cerca de 20 requisições por minuto por IP em cada rota (429 `rate_limited`).
 
 ### Chat
 
@@ -109,6 +161,20 @@ Pelo WebSocket, `{ "type": "chat_send", body, reply_to?, media_id? }` faz o mesm
 
 Responde `201 { media_id, width, height, mime, size_bytes }`. Apagar a última mensagem que usa uma imagem também a apaga do R2.
 
+Avatares seguem as mesmas regras, com limite de 1 MiB e 1024x1024. Trocar ou remover o avatar apaga o anterior do R2.
+
+### Mesma conta em dois computadores
+
+A voz pertence ao login que entrou nela. Eventos de voz de outro login da mesma conta são ignorados, e só a queda do login dono expira a sessão. Se o outro login entrar na chamada, ele assume a voz: as telas do primeiro são encerradas e ele recebe pelo WebSocket `{ "type": "error", "code": "voice_replaced", "message" }`; deve sair da chamada sem reconectar.
+
+### Compartilhamento de tela
+
+Só o login que está na voz pode compartilhar (409 `not_in_voice`), uma tela por usuário: publicar de novo substitui a anterior. `watch` responde 404 `not_sharing`, 400 `cannot_watch_self` ou 502 `sfu_track_rejected` enquanto o vídeo não chega ao SFU; nesse último caso, tente de novo. Cada usuário assiste a até 4 telas; a mais antiga dá lugar à nova. Usar a sessão de outra pessoa, ou uma já encerrada, responde 403 `session_not_owned`.
+
+Sair da voz, fazer logout, ser revogado ou ficar mais de 45 segundos sem conexão encerra o envio e as recepções daquele login, além de quem assistia a ele. Reconectar a voz não derruba a tela. O campo `screen` (`{ session_id, started_at }` ou `null`) de cada participante, em `presence_snapshot`, mostra quem compartilha.
+
+**Custo:** a 8 Mbps, cada espectador consome cerca de 3,6 GB por hora. O Realtime cobra só o tráfego que sai para os clientes: US$ 0,05 por GB depois de 1.000 GB grátis por mês, franquia que inclui a voz e equivale a cerca de 277 horas de espectador ([preços](https://developers.cloudflare.com/realtime/sfu/pricing/), dezembro de 2026).
+
 ### Backup
 
 Quando o chat muda, o servidor grava o histórico em `backups/messages-latest.json.gz` no bucket, no máximo a cada 6 horas. Cada backup substitui o anterior. Para mudar o intervalo, defina a variável `BACKUP_INTERVAL_MS`. O arquivo não é acessível pela API; para baixá-lo:
@@ -119,9 +185,19 @@ npx wrangler r2 object get disgracord-media/backups/messages-latest.json.gz --re
 
 ## Desenvolvimento
 
+Crie `.dev.vars` (não versionado) com os secrets da tabela acima, um `NOME=valor` por linha, e as tabelas do D1 local:
+
 ```bash
-npm run dev                      # servidor local; lê os secrets de .dev.vars (NOME=valor)
+npx wrangler d1 migrations apply AUTH_DB --local
+```
+
+```bash
+npm run dev                      # servidor local em http://localhost:8787
 npm run types                    # gera worker-configuration.d.ts (não versionado)
-npm run typecheck                # gera os tipos e roda tsc
+npm run typecheck                # gera os tipos e roda tsc em src e test
+npm test                         # testes de login, perfil e tela no workerd local, sem rede
+npm run auth:schema              # gera o esquema completo do Better Auth (banco novo)
 npx wrangler deploy --dry-run    # valida o bundle e os bindings sem publicar
 ```
+
+Ao atualizar o Better Auth, compare a saída de `auth:schema` com `migrations/`. Se o esquema mudar, desfaça a alteração no arquivo existente e crie uma migração nova com a diferença: arquivos já aplicados não rodam de novo.

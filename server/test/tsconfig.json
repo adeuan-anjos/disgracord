@@ -1,0 +1,6 @@
+{
+  // Os testes rodam no Node, não no workerd: tipos globais diferentes dos de `src`.
+  "extends": "../tsconfig.json",
+  "compilerOptions": { "types": ["node"] },
+  "include": ["."]
+}

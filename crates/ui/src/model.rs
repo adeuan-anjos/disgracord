@@ -4,10 +4,10 @@ use std::collections::{HashMap, HashSet};
 
 use disgracord_protocol::ipc::{
     AccountInfo, AudioDevice, AudioDeviceList, ConnectionState, DaemonDiagnostics, DaemonSnapshot,
-    LocalVoiceState, SpeakingLevel, UpdateInfo, UpdatePhase, UserSettings,
+    LocalScreenState, LocalVoiceState, SpeakingLevel, UpdateInfo, UpdatePhase, UserSettings,
 };
 use disgracord_protocol::{
-    AdminUser, ChatMessage, InviteError, ParticipantState, decode_invite, encode_invite,
+    AdminUser, ChatMessage, MAX_BIO, MAX_DISPLAY_NAME, ParticipantState, Role,
 };
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, Zoned};
@@ -16,15 +16,16 @@ use jiff::{Timestamp, Zoned};
 const GROUP_GAP_MS: i64 = 5 * 60 * 1000;
 /// Passos do medidor do microfone: menos que isso não muda o desenho.
 const LEVEL_STEPS: f32 = 24.0;
-pub const MAX_NAME: usize = 32;
 pub const MAX_MESSAGE_CHARS: usize = 4_000;
 
 #[derive(Default)]
 pub struct Model {
     pub account: Option<AccountInfo>,
+    pub login_in_progress: bool,
     pub connection: ConnectionState,
     pub participants: Vec<ParticipantState>,
     pub voice: LocalVoiceState,
+    pub screen: LocalScreenState,
     pub settings: UserSettings,
     pub devices: AudioDeviceList,
     pub last_read_seq: i64,
@@ -50,9 +51,11 @@ impl Model {
     pub fn apply_snapshot(&mut self, snapshot: &DaemonSnapshot) -> bool {
         let account_changed = self.user_id() != snapshot.account.as_ref().map(|a| &*a.user_id);
         self.account.clone_from(&snapshot.account);
+        self.login_in_progress = snapshot.login_in_progress;
         self.connection = snapshot.connection.clone();
         self.participants.clone_from(&snapshot.participants);
         self.voice = snapshot.voice;
+        self.screen = snapshot.screen.clone();
         self.settings = snapshot.settings.clone();
         self.devices = snapshot.devices.clone();
         self.last_read_seq = snapshot.last_read_seq;
@@ -101,8 +104,18 @@ impl Model {
         self.user_id() == Some(user_id)
     }
 
+    pub fn is_watching(&self, user_id: &str) -> bool {
+        self.screen.watching.iter().any(|w| w.user_id == user_id)
+    }
+
+    /// A conexão não comporta a tela desta pessoa.
+    pub fn is_overloaded(&self, user_id: &str) -> bool {
+        let mut watching = self.screen.watching.iter();
+        watching.any(|w| w.user_id == user_id && w.overloaded)
+    }
+
     pub fn is_admin(&self) -> bool {
-        self.account.as_ref().is_some_and(|a| a.is_admin)
+        self.account.as_ref().is_some_and(|a| a.role == Role::Admin)
     }
 
     pub fn can_delete(&self, message: &ChatMessage) -> bool {
@@ -122,11 +135,12 @@ impl Model {
         }
     }
 
+    pub fn person(&self, user_id: &str) -> Option<&ParticipantState> {
+        self.participants.iter().find(|p| p.user_id == user_id)
+    }
+
     pub fn display_name<'a>(&'a self, user_id: &'a str) -> &'a str {
-        self.participants
-            .iter()
-            .find(|p| p.user_id == user_id)
-            .map_or(user_id, |p| &p.display_name)
+        self.person(user_id).map_or(user_id, |p| &p.display_name)
     }
 
     /// O aviso de atualização só aparece quando há algo a fazer ou esperar.
@@ -170,32 +184,33 @@ pub fn device_label(devices: &[AudioDevice], selected: Option<&str>) -> (String,
     (label, handsfree)
 }
 
-/// O que a tela de entrada mostra para o texto do convite.
-#[derive(Debug, PartialEq, Eq)]
-pub enum InviteField {
-    Empty,
-    Invalid(InviteError),
-    Server(String),
-}
-
-pub fn invite_field(text: &str) -> InviteField {
-    if text.trim().is_empty() {
-        return InviteField::Empty;
-    }
-    match decode_invite(text) {
-        Ok(invite) => InviteField::Server(invite.display_domain().to_owned()),
-        Err(error) => InviteField::Invalid(error),
-    }
-}
-
 /// O servidor conta em unidades UTF-16.
 pub fn valid_name(name: &str) -> bool {
-    (1..=MAX_NAME).contains(&name.trim().encode_utf16().count())
+    (1..=MAX_DISPLAY_NAME).contains(&name.trim().encode_utf16().count())
 }
 
-/// A mesma validação de endereço dos convites.
-pub fn valid_server_url(url: &str) -> bool {
-    encode_invite(url.trim(), "x").is_ok()
+pub fn valid_bio(bio: &str) -> bool {
+    bio.trim().encode_utf16().count() <= MAX_BIO
+}
+
+/// O endereço digitado, com `https://` se faltar. Só pega os enganos comuns: a
+/// validação que vale é a do daemon.
+pub fn server_url(text: &str) -> Option<String> {
+    let text = text.trim();
+    let url = if text.contains("://") {
+        text.to_owned()
+    } else {
+        format!("https://{text}")
+    };
+    let (scheme, rest) = url.split_once("://")?;
+    let authority = rest.split('/').next()?;
+    let host = authority.split(':').next()?;
+    let local = matches!(host, "localhost" | "127.0.0.1");
+    let valid = !host.is_empty()
+        && (local || host.contains('.'))
+        && !rest.contains(|c: char| c.is_whitespace() || "@?#\\".contains(c))
+        && (scheme == "https" || (scheme == "http" && local));
+    valid.then_some(url)
 }
 
 pub fn local_time(ms: i64) -> Zoned {
@@ -322,33 +337,21 @@ mod tests {
     use jiff::civil::date;
 
     #[test]
-    fn invite_shows_the_domain_before_joining() {
-        let invite = encode_invite("https://voz.example:8443/sala", "abc123").unwrap();
-        assert_eq!(
-            invite_field(&format!("  {invite}\n")),
-            InviteField::Server("voz.example:8443".into())
-        );
-        assert_eq!(invite_field("  "), InviteField::Empty);
-        assert_eq!(
-            invite_field("https://voz.example"),
-            InviteField::Invalid(InviteError::MissingPrefix)
-        );
-        assert!(matches!(
-            invite_field(&invite[..invite.len() - 5]),
-            InviteField::Invalid(_)
-        ));
-    }
-
-    #[test]
     fn names_and_urls_follow_the_server_rules() {
         assert!(valid_name(" Ana "));
         assert!(!valid_name("   "));
         assert!(valid_name(&"a".repeat(32)));
         assert!(!valid_name(&"a".repeat(33)));
         assert!(!valid_name(&"🎮".repeat(17)), "conta em UTF-16");
-        assert!(valid_server_url(" https://voz.example "));
-        assert!(!valid_server_url("http://voz.example"));
-        assert!(!valid_server_url("https://ana@voz.example"));
+        assert!(valid_bio("") && valid_bio(&"a".repeat(190)));
+        assert!(!valid_bio(&"a".repeat(191)));
+        let url = |text| server_url(text);
+        assert_eq!(url(" voz.example ").as_deref(), Some("https://voz.example"));
+        assert!(url("https://voz.example:8443/sala").is_some());
+        assert!(url("http://localhost:8787").is_some());
+        for bad in ["", "voz", "http://voz.example", "https://ana@voz.example"] {
+            assert_eq!(url(bad), None, "{bad}");
+        }
     }
 
     #[test]
@@ -403,7 +406,9 @@ mod tests {
                 server_url: String::new(),
                 user_id: "ana".into(),
                 display_name: "Ana".into(),
-                is_admin: false,
+                bio: String::new(),
+                avatar_id: None,
+                role: Role::User,
             }),
             ..Model::default()
         };
@@ -433,12 +438,16 @@ mod tests {
         let person = |id: &str, in_voice, online| ParticipantState {
             user_id: id.into(),
             display_name: id.into(),
+            bio: String::new(),
+            avatar_id: None,
+            role: Role::User,
             in_voice,
             online,
             muted: false,
             deafened: false,
             sfu_session_id: None,
             track_name: None,
+            screen: None,
         };
         let model = Model {
             participants: vec![

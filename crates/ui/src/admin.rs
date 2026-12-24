@@ -1,30 +1,21 @@
-//! Administração: convites e membros.
+//! Administração: quem tem acesso ao servidor.
 
 use coss_gpui::kit::prelude::FluentBuilder as _;
 use coss_gpui::kit::{
-    App, ClipboardItem, Context, ElementId, Entity, IntoElement, ParentElement as _, SharedString,
-    Styled as _, Window, div, px,
+    App, Context, ElementId, Entity, IntoElement, ParentElement as _, Styled as _, Window, div, px,
 };
 use coss_gpui::{
-    ActiveTheme as _, Badge, BadgeSize, BadgeVariant, Button, ButtonSize, ButtonVariant, Dialog,
-    DialogDescription, DialogHandle, DialogHeader, DialogPanel, DialogPopup, DialogTitle, IconName,
-    Separator, Spinner, ToastType,
+    Button, ButtonSize, ButtonVariant, Dialog, DialogDescription, DialogHandle, DialogHeader,
+    DialogPanel, DialogPopup, DialogTitle, IconName, Spinner,
 };
-use disgracord_protocol::AdminUser;
-use disgracord_protocol::ipc::{IpcCommand, Sensitive};
+use disgracord_protocol::ipc::IpcCommand;
+use disgracord_protocol::{AdminUser, Role};
 
 use crate::app::Root;
-use crate::model::{clock, day_label, local_time};
-use crate::widgets::{caption, column, error_line, heading, on_click, person_avatar, row, toast};
-
-const INVITE_TTL_SECONDS: u64 = 24 * 3600;
+use crate::widgets::{caption, column, error_line, heading, on_click, person_avatar, row};
 
 pub struct Admin {
     dialog: DialogHandle,
-    invite: Option<(Sensitive, i64)>,
-    creating: bool,
-    /// O convite na tela já foi copiado.
-    copied: bool,
     pub loading: bool,
 }
 
@@ -32,34 +23,13 @@ impl Admin {
     pub fn new(cx: &mut Context<Root>) -> Self {
         Self {
             dialog: DialogHandle::create(cx),
-            invite: None,
-            creating: false,
-            copied: false,
             loading: false,
         }
-    }
-
-    pub fn invite_created(&mut self, token: Sensitive, expires_at: u64) {
-        self.creating = false;
-        self.copied = false;
-        self.invite = Some((token, expires_at as i64));
-    }
-
-    pub fn failed(&mut self) {
-        self.creating = false;
-        self.loading = false;
-    }
-
-    pub fn reset(&mut self) {
-        self.failed();
-        self.invite = None;
     }
 }
 
 impl Root {
     pub fn open_admin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Um convite só serve uma vez: o anterior já deve ter sido enviado.
-        self.admin.invite = None;
         self.dialog_error = None;
         self.load_users(cx);
         let dialog = self.admin.dialog.clone();
@@ -72,30 +42,12 @@ impl Root {
         cx.notify();
     }
 
-    fn create_invite(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        self.admin.creating = true;
-        self.dialog_error = None;
-        self.send(IpcCommand::AdminCreateInvite {
-            ttl_seconds: INVITE_TTL_SECONDS,
-        });
-        cx.notify();
-    }
-
-    fn copy_invite(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some((token, _)) = &self.admin.invite {
-            cx.write_to_clipboard(ClipboardItem::new_string(token.0.clone()));
-            toast(ToastType::Success, "Convite copiado", cx);
-            self.admin.copied = true;
-            cx.notify();
-        }
-    }
-
     fn ask_revoke(&mut self, user: &AdminUser, window: &mut Window, cx: &mut Context<Self>) {
         self.admin.dialog.clone().close(window, cx);
         let user_id = user.user_id.clone();
         self.ask(
             format!("Revogar o acesso de {}?", user.display_name),
-            "A pessoa sai da voz e do chat na hora. Para voltar, vai precisar de um novo convite.",
+            "A pessoa sai da voz e do chat na hora e só volta se você restaurar o acesso.",
             "Revogar acesso",
             move |root, _| {
                 root.send(IpcCommand::AdminRevokeUser {
@@ -118,74 +70,19 @@ impl Root {
                     DialogHeader::new()
                         .child(DialogTitle::new("Administração"))
                         .child(DialogDescription::new(
-                            "Convide amigos e controle quem tem acesso ao servidor.",
+                            "Quem já entrou neste servidor com o Google.",
                         )),
                 )
                 .panel(
                     DialogPanel::new("admin-panel")
                         .flex()
                         .flex_col()
-                        .gap(px(20.))
-                        .child(column(20.).children(error).child(invite_section(&root, cx)))
-                        .child(Separator::horizontal())
+                        .gap(px(12.))
+                        .children(error)
                         .child(members_section(&root, cx)),
                 )
         })
     }
-}
-
-fn invite_section(root: &Entity<Root>, cx: &App) -> impl IntoElement + use<> {
-    let admin = &root.read(cx).admin;
-    let theme = cx.theme();
-    let invite = admin.invite.as_ref().map(|(token, expires_at)| {
-        let expires = local_time(*expires_at);
-        let day = day_label(&expires, &jiff::Zoned::now());
-        column(8.)
-            .child(
-                row(8.)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .px(px(12.))
-                            .py(px(6.))
-                            .rounded(px(8.))
-                            .bg(theme.muted)
-                            .child(SharedString::from(token.0.clone())),
-                    )
-                    .child(
-                        Button::new("copy-invite")
-                            .variant(ButtonVariant::Outline)
-                            .icon(if admin.copied {
-                                IconName::Check
-                            } else {
-                                IconName::Copy
-                            })
-                            .label(if admin.copied { "Copiado" } else { "Copiar" })
-                            .on_click(on_click(root, Root::copy_invite)),
-                    ),
-            )
-            .child(caption(
-                format!(
-                    "Serve para uma pessoa. Vence em {day}, às {}.",
-                    clock(*expires_at)
-                ),
-                cx,
-            ))
-    });
-    column(12.)
-        .child(
-            row(12.).justify_between().child(heading("Convite")).child(
-                Button::new("create-invite")
-                    .size(ButtonSize::Sm)
-                    .icon(IconName::UserRoundPlus)
-                    .label("Gerar convite (24 h)")
-                    .loading(admin.creating)
-                    .on_click(on_click(root, Root::create_invite)),
-            ),
-        )
-        .children(invite)
 }
 
 fn members_section(root: &Entity<Root>, cx: &App) -> impl IntoElement + use<> {
@@ -215,46 +112,65 @@ fn members_section(root: &Entity<Root>, cx: &App) -> impl IntoElement + use<> {
 
 fn member_row(root: &Entity<Root>, user: &AdminUser, cx: &App) -> impl IntoElement + use<> {
     let id = |part: &str| ElementId::Name(format!("{part}-{}", user.user_id).into());
-    let own = root.read(cx).model.is_own(&user.user_id);
-    let (variant, status) = if user.revoked_at.is_some() {
-        (BadgeVariant::Error, "Revogado")
-    } else if user.in_voice {
-        (BadgeVariant::Success, "Em voz")
+    let state = root.read(cx);
+    let own = state.model.is_own(&user.user_id);
+    let revoked = user.revoked_at.is_some();
+    let name = if own {
+        format!("{} (você)", user.display_name)
     } else {
-        (BadgeVariant::Secondary, "Ativo")
+        user.display_name.clone()
     };
-    let since = day_label(&local_time(user.created_at), &jiff::Zoned::now()).to_lowercase();
-    let details = match (own, user.is_admin) {
-        (true, _) => "Você".to_owned(),
-        (false, true) => format!("Admin, desde {since}"),
-        (false, false) => format!("Desde {since}"),
+    let role = match (revoked, user.role) {
+        (true, _) => "Revogado",
+        (false, Role::Admin) => "Administrador",
+        (false, Role::User) => "Usuário",
     };
-    let target = user.clone();
+    let button = |part, label: &'static str| {
+        Button::new(id(part))
+            .size(ButtonSize::Sm)
+            .variant(ButtonVariant::Outline)
+            .label(label)
+            .accessibility_label(format!("{label} o acesso de {}", user.display_name))
+    };
+    // O servidor não deixa revogar um administrador.
+    let action = if revoked {
+        let user_id = user.user_id.clone();
+        Some(
+            button("member-restore", "Restaurar").on_click(on_click(root, move |root, _, _| {
+                root.dialog_error = None;
+                root.send(IpcCommand::AdminRestoreUser {
+                    user_id: user_id.clone(),
+                });
+            })),
+        )
+    } else if user.role == Role::User {
+        let target = user.clone();
+        Some(
+            button("member-revoke", "Revogar").on_click(on_click(root, move |root, window, cx| {
+                root.ask_revoke(&target, window, cx)
+            })),
+        )
+    } else {
+        None
+    };
+    let photo = state.photo(user.avatar_id.as_deref());
     row(12.)
-        .child(person_avatar(&user.user_id, &user.display_name, 32., 13.))
+        .min_h(px(36.))
+        .child(person_avatar(&user.display_name, photo, 28., 11.))
         .child(
             column(0.)
                 .flex_1()
                 .min_w_0()
-                .child(heading(user.display_name.clone()).truncate())
-                .child(caption(details, cx)),
+                .child(heading(name).truncate())
+                .child(caption(user.email.clone(), cx).truncate()),
         )
+        .child(caption(role, cx).w(px(88.)).flex_shrink_0())
         .child(
-            Badge::new(id("member-status"))
-                .size(BadgeSize::Sm)
-                .variant(variant)
-                .label(status),
+            div()
+                .w(px(88.))
+                .flex_shrink_0()
+                .flex()
+                .justify_end()
+                .children(action),
         )
-        .when(!own && user.revoked_at.is_none(), |this| {
-            this.child(
-                Button::new(id("member-revoke"))
-                    .size(ButtonSize::Sm)
-                    .variant(ButtonVariant::DestructiveOutline)
-                    .label("Revogar")
-                    .accessibility_label(format!("Revogar o acesso de {}", user.display_name))
-                    .on_click(on_click(root, move |root, window, cx| {
-                        root.ask_revoke(&target, window, cx);
-                    })),
-            )
-        })
 }

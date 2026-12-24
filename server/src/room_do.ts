@@ -1,12 +1,19 @@
 import { DurableObject } from "cloudflare:workers";
-import { randomBase64Url, sha256Hex } from "./crypto.ts";
-import { closeSessionTracks } from "./sfu.ts";
+import { randomBase64Url, timingSafeEqualStrings } from "./crypto.ts";
+import { initialDisplayName, isAdminEmail } from "./profile.ts";
+import { closeSessions, type ClosedSession } from "./sfu.ts";
 
-export const PROTOCOL_VERSION = 1;
-export const MIN_PROTOCOL_VERSION = 1;
+export const PROTOCOL_VERSION = 2;
+export const MIN_PROTOCOL_VERSION = 2;
 
 /** Tempo de graça antes de expirar sessão de voz se o WebSocket cair (ex: deploy). */
 const VOICE_GHOST_GRACE_MS = 45_000;
+
+/** Por quanto tempo lembrar um logout: basta cobrir as requisições que já estavam em andamento. */
+const ENDED_LOGIN_TTL_MS = 10 * 60_000;
+
+/** Telas que um usuário assiste ao mesmo tempo; a mais antiga dá lugar à nova. */
+const MAX_SCREEN_VIEWS = 4;
 
 /** Intervalo mínimo entre backups de mensagens (ajustável pela var `BACKUP_INTERVAL_MS`). */
 const DEFAULT_BACKUP_INTERVAL_MS = 6 * 60 * 60 * 1000;
@@ -24,28 +31,58 @@ const MAX_WS_MESSAGE_LENGTH = 64 * 1024;
 export interface Env {
   ROOM_DO: DurableObjectNamespace<RoomDurableObject>;
   MEDIA_BUCKET: R2Bucket;
+  /** Contas e sessões do Better Auth. */
+  AUTH_DB: D1Database;
+  AUTH_RATE_LIMIT: RateLimit;
+  BETTER_AUTH_SECRET?: string;
+  GOOGLE_CLIENT_ID?: string;
+  GOOGLE_CLIENT_SECRET?: string;
+  /** E-mails com papel de admin, separados por vírgula. */
+  ADMIN_EMAILS?: string;
   SFU_APP_ID?: string;
   SFU_APP_SECRET?: string;
-  BOOTSTRAP_SECRET?: string;
   /** Opcional: intervalo entre backups, em milissegundos. */
   BACKUP_INTERVAL_MS?: string;
 }
 
-export interface AuthUser {
+export type Role = "admin" | "user";
+
+/** Perfil como o próprio usuário o vê. */
+export interface SelfProfile {
+  user_id: string;
+  display_name: string;
+  bio: string;
+  avatar_id: string | null;
+  role: Role;
+}
+
+/** Identidade confirmada pelo Google no login. */
+export interface LoginIdentity {
   userId: string;
-  displayName: string;
-  isAdmin: boolean;
+  name: string;
+  email: string;
+  emailVerified: boolean;
+}
+
+export interface LoginCode {
+  codeHash: string;
+  challenge: string;
+  expiresAt: number;
 }
 
 interface WsAttachment {
   userId: string;
-  displayName: string;
+  /** Sessão do Better Auth que abriu o socket, para fechá-lo no logout. */
+  sessionId: string;
   protocolVersion: number;
 }
 
 export interface ParticipantState {
   user_id: string;
   display_name: string;
+  avatar_id: string | null;
+  bio: string;
+  role: Role;
   /** Tem WebSocket aberto ou sessão de voz. */
   online: boolean;
   in_voice: boolean;
@@ -53,23 +90,26 @@ export interface ParticipantState {
   deafened: boolean;
   sfu_session_id: string | null;
   track_name: string | null;
+  screen: { session_id: string; started_at: number } | null;
 }
 
-type UserRow = {
+type MemberRow = {
   user_id: string;
   display_name: string;
-  is_admin: number;
+  bio: string;
+  avatar_id: string | null;
+  email: string;
+  email_verified: number;
+  created_at: number;
   revoked_at: number | null;
 };
 
 type VoiceRow = {
   user_id: string;
-  display_name: string;
   sfu_session_id: string;
   track_name: string;
   muted: number;
   deafened: number;
-  disconnected_at: number | null;
 };
 
 type MessageRow = {
@@ -107,18 +147,18 @@ export interface MediaUpload {
 export interface AdminUserInfo {
   user_id: string;
   display_name: string;
-  is_admin: boolean;
+  email: string;
+  role: Role;
+  avatar_id: string | null;
   created_at: number;
   revoked_at: number | null;
   in_voice: boolean;
 }
 
 /** Sessão já removida do banco; o chamador deve fechar todos os `mids` no SFU. */
-export interface ClosedVoiceSession {
-  sfuSessionId: string;
+export interface ClosedVoiceSession extends ClosedSession {
+  /** `mid` publicado; `mids` traz também os inscritos. */
   mid: string | null;
-  /** `mid` publicado + `mid`s inscritos. */
-  mids: string[];
 }
 
 export interface SubscribedTrack {
@@ -158,7 +198,7 @@ function toPublicMessage(row: MessageRow): ChatMessage {
  * Regras críticas:
  * - Todo estado durável vive no SQLite ou em `ws.serializeAttachment` (sobrevive à hibernação).
  * - Zero `setInterval` (usa `setWebSocketAutoResponse` para ping/pong).
- * - Um único `alarm()` compartilhado: sessões fantasma, convites expirados e backup no R2.
+ * - Um único `alarm()` compartilhado: sessões fantasma e backup no R2.
  * - Queda de WebSocket (ex: deploy do Worker) NÃO derruba a sessão de voz de imediato.
  */
 export class RoomDurableObject extends DurableObject<Env> {
@@ -172,25 +212,34 @@ export class RoomDurableObject extends DurableObject<Env> {
           value TEXT NOT NULL
         );
 
-        CREATE TABLE IF NOT EXISTS users (
+        CREATE TABLE IF NOT EXISTS members (
           user_id TEXT PRIMARY KEY,
           display_name TEXT NOT NULL,
-          token_hash TEXT NOT NULL UNIQUE,
-          is_admin INTEGER NOT NULL DEFAULT 0,
+          bio TEXT NOT NULL DEFAULT '',
+          avatar_id TEXT,
+          email TEXT NOT NULL,
+          email_verified INTEGER NOT NULL,
           created_at INTEGER NOT NULL,
           revoked_at INTEGER
         );
 
-        CREATE TABLE IF NOT EXISTS invites (
+        CREATE TABLE IF NOT EXISTS login_codes (
           code_hash TEXT PRIMARY KEY,
-          created_by TEXT NOT NULL,
-          expires_at INTEGER NOT NULL,
-          used_by TEXT,
-          used_at INTEGER
+          user_id TEXT NOT NULL,
+          challenge TEXT NOT NULL,
+          expires_at INTEGER NOT NULL
         );
 
+        -- Logins encerrados há pouco: uma requisição autenticada antes não pode reabri-los.
+        CREATE TABLE IF NOT EXISTS ended_logins (
+          auth_session_id TEXT PRIMARY KEY,
+          ended_at INTEGER NOT NULL
+        );
+
+        -- auth_session_id: login que está na voz; a mesma conta pode estar aberta em outro PC.
         CREATE TABLE IF NOT EXISTS voice_sessions (
           user_id TEXT PRIMARY KEY,
+          auth_session_id TEXT,
           sfu_session_id TEXT NOT NULL,
           track_name TEXT NOT NULL,
           mid TEXT,
@@ -207,6 +256,26 @@ export class RoomDurableObject extends DurableObject<Env> {
           publisher_session_id TEXT NOT NULL,
           track_name TEXT NOT NULL,
           PRIMARY KEY (user_id, sfu_session_id, mid)
+        );
+
+        -- auth_session_id: login que abriu a sessão, para o logout encerrar só as dele.
+        CREATE TABLE IF NOT EXISTS screen_shares (
+          user_id TEXT PRIMARY KEY,
+          auth_session_id TEXT NOT NULL,
+          sfu_session_id TEXT NOT NULL,
+          mid TEXT NOT NULL,
+          started_at INTEGER NOT NULL
+        );
+
+        -- disconnected_at: quem só assiste não tem sessão de voz que expire por ele.
+        CREATE TABLE IF NOT EXISTS screen_views (
+          sfu_session_id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL,
+          auth_session_id TEXT NOT NULL,
+          publisher_session_id TEXT NOT NULL,
+          mid TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          disconnected_at INTEGER
         );
 
         CREATE TABLE IF NOT EXISTS messages (
@@ -243,182 +312,291 @@ export class RoomDurableObject extends DurableObject<Env> {
       if (!voiceColumns.some((column) => column.name === "mid")) {
         this.ctx.storage.sql.exec("ALTER TABLE voice_sessions ADD COLUMN mid TEXT");
       }
+      if (!voiceColumns.some((column) => column.name === "auth_session_id")) {
+        // Sem login conhecido, ninguém poderia encerrá-las: já nascem vencidas para o alarm.
+        this.ctx.storage.sql.exec(`
+          ALTER TABLE voice_sessions ADD COLUMN auth_session_id TEXT;
+          UPDATE voice_sessions SET disconnected_at = 0;
+        `);
+        await this.syncAlarm();
+      }
+
+      // Migração: troca do login por convite (só de teste) pelo login Google.
+      const legacyUsers = this.ctx.storage.sql
+        .exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'users'")
+        .toArray();
+      if (legacyUsers.length > 0) {
+        this.ctx.storage.sql.exec(`
+          DROP TABLE users;
+          DROP TABLE IF EXISTS invites;
+          DELETE FROM kv_meta WHERE key = 'bootstrapped';
+          -- Vencidas desde já: o alarm as remove e fecha as tracks no SFU.
+          UPDATE voice_sessions SET disconnected_at = 0;
+        `);
+        // Sockets de contas que não existem mais não podem continuar recebendo o chat.
+        for (const ws of this.ctx.getWebSockets()) ws.close(4000, "protocol_outdated");
+        await this.syncAlarm();
+      }
     });
   }
 
-  /** Cria o primeiro admin uma única vez (protegido pelo Worker via BOOTSTRAP_SECRET). */
-  async bootstrapAdmin(displayName: string): Promise<{ user_id: string; token: string } | { error: string }> {
-    // Hash calculado antes da checagem: sem `await` entre SELECT e INSERT, duas
-    // requisições concorrentes não conseguem passar juntas pela verificação.
-    const userId = `u_${randomBase64Url(9)}`;
-    const token = randomBase64Url(32);
-    const tokenHash = await sha256Hex(token);
-
-    const existing = this.ctx.storage.sql
-      .exec<{ value: string }>("SELECT value FROM kv_meta WHERE key = 'bootstrapped'")
-      .toArray();
-    if (existing.length > 0) {
-      return { error: "already_bootstrapped" };
-    }
-
+  /**
+   * Fim do login no navegador: cria ou atualiza o membro e guarda o código de uso único.
+   * Quem foi revogado continua revogado e não recebe código.
+   */
+  async beginSession(identity: LoginIdentity, code: LoginCode): Promise<{ revoked: boolean }> {
+    const sql = this.ctx.storage.sql;
     const now = Date.now();
-
-    this.ctx.storage.sql.exec(
-      "INSERT INTO users (user_id, display_name, token_hash, is_admin, created_at) VALUES (?, ?, ?, 1, ?)",
-      userId,
-      displayName,
-      tokenHash,
+    sql.exec(
+      `INSERT INTO members (user_id, display_name, email, email_verified, created_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(user_id) DO UPDATE SET
+         email = excluded.email,
+         email_verified = excluded.email_verified`,
+      identity.userId,
+      initialDisplayName(identity.name),
+      identity.email,
+      identity.emailVerified ? 1 : 0,
       now,
     );
-    this.ctx.storage.sql.exec(
-      "INSERT INTO kv_meta (key, value) VALUES ('bootstrapped', ?)",
-      String(now),
-    );
+    sql.exec("DELETE FROM login_codes WHERE expires_at <= ?", now);
+    if (!this.activeMember(identity.userId)) return { revoked: true };
 
-    return { user_id: userId, token };
+    sql.exec(
+      "INSERT INTO login_codes (code_hash, user_id, challenge, expires_at) VALUES (?, ?, ?, ?)",
+      code.codeHash,
+      identity.userId,
+      code.challenge,
+      code.expiresAt,
+    );
+    this.broadcastPresence();
+    return { revoked: false };
   }
 
-  async authenticateByHash(tokenHash: string): Promise<AuthUser | null> {
-    const rows = this.ctx.storage.sql
-      .exec<UserRow>(
-        "SELECT user_id, display_name, is_admin, revoked_at FROM users WHERE token_hash = ?",
-        tokenHash,
+  /** Consome o código. Um `verifier` errado também o gasta: não há segunda tentativa. */
+  async redeemLoginCode(
+    codeHash: string,
+    challenge: string,
+  ): Promise<{ user: SelfProfile } | { error: "invalid_code" | "revoked" }> {
+    // Leitura e remoção na mesma instrução: de duas trocas concorrentes, só uma acha a linha.
+    const row = this.ctx.storage.sql
+      .exec<{ user_id: string; challenge: string; expires_at: number }>(
+        "DELETE FROM login_codes WHERE code_hash = ? RETURNING user_id, challenge, expires_at",
+        codeHash,
       )
-      .toArray();
-    const row = rows[0];
-    if (!row || row.revoked_at !== null) {
-      return null;
-    }
+      .toArray()[0];
+    if (!row || row.expires_at <= Date.now()) return { error: "invalid_code" };
+    if (!(await timingSafeEqualStrings(row.challenge, challenge))) return { error: "invalid_code" };
+
+    const member = this.activeMember(row.user_id);
+    return member ? { user: this.toSelfProfile(member) } : { error: "revoked" };
+  }
+
+  private roleOf(member: MemberRow): Role {
+    return isAdminEmail(this.env, member.email, member.email_verified === 1) ? "admin" : "user";
+  }
+
+  private toSelfProfile(member: MemberRow): SelfProfile {
     return {
-      userId: row.user_id,
-      displayName: row.display_name,
-      isAdmin: row.is_admin === 1,
+      user_id: member.user_id,
+      display_name: member.display_name,
+      bio: member.bio,
+      avatar_id: member.avatar_id,
+      role: this.roleOf(member),
     };
   }
 
-  async createInvite(adminUserId: string, ttlSeconds: number): Promise<{ code: string; expires_at: number }> {
-    const code = randomBase64Url(18);
-    const codeHash = await sha256Hex(code);
-    const expiresAt = Date.now() + ttlSeconds * 1000;
-
-    this.ctx.storage.sql.exec(
-      "INSERT INTO invites (code_hash, created_by, expires_at) VALUES (?, ?, ?)",
-      codeHash,
-      adminUserId,
-      expiresAt,
-    );
-    await this.syncAlarm();
-
-    return { code, expires_at: expiresAt };
-  }
-
-  async redeemInvite(
-    codeHash: string,
-    displayName: string,
-  ): Promise<{ user_id: string; token: string } | { error: string }> {
-    // Hash calculado antes da checagem: sem `await` entre SELECT e INSERT, duas
-    // requisições concorrentes não conseguem passar juntas pela verificação.
-    const userId = `u_${randomBase64Url(9)}`;
-    const token = randomBase64Url(32);
-    const tokenHash = await sha256Hex(token);
-    const now = Date.now();
-    const rows = this.ctx.storage.sql
-      .exec<{ code_hash: string; expires_at: number; used_at: number | null }>(
-        "SELECT code_hash, expires_at, used_at FROM invites WHERE code_hash = ?",
-        codeHash,
-      )
-      .toArray();
-    const invite = rows[0];
-    if (!invite) return { error: "invalid_invite" };
-    if (invite.used_at !== null) return { error: "invite_already_used" };
-    if (invite.expires_at < now) return { error: "invite_expired" };
-
-    this.ctx.storage.sql.exec(
-      "INSERT INTO users (user_id, display_name, token_hash, is_admin, created_at) VALUES (?, ?, ?, 0, ?)",
-      userId,
-      displayName,
-      tokenHash,
-      now,
-    );
-    this.ctx.storage.sql.exec(
-      "UPDATE invites SET used_by = ?, used_at = ? WHERE code_hash = ?",
-      userId,
-      now,
-      codeHash,
-    );
-
-    return { user_id: userId, token };
-  }
-
-  /** Retorna o usuário se ele existe e não foi revogado. */
-  private activeUser(userId: string): UserRow | null {
+  private member(userId: string): MemberRow | null {
     return (
       this.ctx.storage.sql
-        .exec<UserRow>(
-          "SELECT user_id, display_name, is_admin, revoked_at FROM users WHERE user_id = ? AND revoked_at IS NULL",
-          userId,
-        )
+        .exec<MemberRow>("SELECT * FROM members WHERE user_id = ?", userId)
         .toArray()[0] ?? null
     );
   }
 
-  /** Lista todos os usuários para o admin (nunca inclui `token_hash`). */
+  /** Retorna o membro se ele existe e não foi revogado. */
+  private activeMember(userId: string): MemberRow | null {
+    const member = this.member(userId);
+    return member?.revoked_at === null ? member : null;
+  }
+
+  /** Como `activeMember`, e o login também não pode ter sido encerrado. */
+  private activeLogin(userId: string, authSessionId: string): MemberRow | null {
+    const ended = this.ctx.storage.sql
+      .exec("SELECT 1 FROM ended_logins WHERE auth_session_id = ?", authSessionId)
+      .toArray();
+    return ended.length === 0 ? this.activeMember(userId) : null;
+  }
+
+  private loginSockets(authSessionId: string): WebSocket[] {
+    return this.ctx.getWebSockets().filter((ws) => {
+      const att = ws.deserializeAttachment() as WsAttachment | null;
+      return att?.sessionId === authSessionId;
+    });
+  }
+
+  /** Sem WebSocket aberto, a sessão já começa a contar para expirar. */
+  private initialDisconnectedAt(authSessionId: string): number | null {
+    return this.loginSockets(authSessionId).length > 0 ? null : Date.now();
+  }
+
+  async getProfile(userId: string): Promise<SelfProfile | null> {
+    const member = this.activeMember(userId);
+    return member && this.toSelfProfile(member);
+  }
+
+  /** Recebe valores já validados; campos ausentes não mudam. `null` se foi revogado. */
+  async updateProfile(
+    userId: string,
+    changes: { displayName?: string; bio?: string },
+  ): Promise<SelfProfile | null> {
+    this.ctx.storage.sql.exec(
+      `UPDATE members SET display_name = COALESCE(?, display_name), bio = COALESCE(?, bio)
+       WHERE user_id = ? AND revoked_at IS NULL`,
+      changes.displayName ?? null,
+      changes.bio ?? null,
+      userId,
+    );
+    this.broadcastPresence();
+    return this.getProfile(userId);
+  }
+
+  /** Troca ou remove o avatar e apaga o anterior do R2. `null` se foi revogado. */
+  async setAvatar(userId: string, avatarId: string | null): Promise<SelfProfile | null> {
+    const member = this.activeMember(userId);
+    if (!member) return null;
+    this.ctx.storage.sql.exec(
+      "UPDATE members SET avatar_id = ? WHERE user_id = ?",
+      avatarId,
+      userId,
+    );
+    this.broadcastPresence();
+
+    if (member.avatar_id !== null) {
+      try {
+        await this.env.MEDIA_BUCKET.delete(`avatars/${member.avatar_id}`);
+      } catch {
+        console.error(JSON.stringify({ event: "avatar_delete_failed" }));
+      }
+    }
+    return this.toSelfProfile({ ...member, avatar_id: avatarId });
+  }
+
+  /** Lista todos os membros para o admin; é o único lugar que expõe o e-mail. */
   async listUsers(): Promise<AdminUserInfo[]> {
     return this.ctx.storage.sql
-      .exec<{
-        user_id: string;
-        display_name: string;
-        is_admin: number;
-        created_at: number;
-        revoked_at: number | null;
-        in_voice: number;
-      }>(
-        `SELECT u.user_id, u.display_name, u.is_admin, u.created_at, u.revoked_at,
-                v.user_id IS NOT NULL AS in_voice
-         FROM users u
-         LEFT JOIN voice_sessions v ON v.user_id = u.user_id
-         ORDER BY u.created_at, u.user_id`,
+      .exec<MemberRow & { in_voice: number }>(
+        `SELECT m.*, v.user_id IS NOT NULL AS in_voice
+         FROM members m
+         LEFT JOIN voice_sessions v ON v.user_id = m.user_id
+         ORDER BY m.created_at, m.user_id`,
       )
       .toArray()
-      .map((row) => ({ ...row, is_admin: row.is_admin === 1, in_voice: row.in_voice === 1 }));
+      .map((row) => ({
+        user_id: row.user_id,
+        display_name: row.display_name,
+        email: row.email,
+        role: this.roleOf(row),
+        avatar_id: row.avatar_id,
+        created_at: row.created_at,
+        revoked_at: row.revoked_at,
+        in_voice: row.in_voice === 1,
+      }));
   }
 
   async revokeUser(
     targetUserId: string,
-  ): Promise<{ revoked: boolean; sfuSessionId: string | null; mid: string | null; mids: string[] }> {
-    const now = Date.now();
+  ): Promise<
+    | {
+        revoked: true;
+        sfuSessionId: string | null;
+        mid: string | null;
+        mids: string[];
+        screens: ClosedSession[];
+      }
+    | { error: "user_not_found" | "cannot_revoke_admin" }
+  > {
+    const target = this.member(targetUserId);
+    if (!target) return { error: "user_not_found" };
+    if (this.roleOf(target) === "admin") return { error: "cannot_revoke_admin" };
+
     this.ctx.storage.sql.exec(
-      "UPDATE users SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL",
-      now,
+      "UPDATE members SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL",
+      Date.now(),
       targetUserId,
     );
-
+    this.ctx.storage.sql.exec("DELETE FROM login_codes WHERE user_id = ?", targetUserId);
     const voice = this.takeVoiceSession(targetUserId);
-
-    for (const ws of this.ctx.getWebSockets()) {
-      const att = ws.deserializeAttachment() as WsAttachment | null;
-      if (att?.userId === targetUserId) {
-        try {
-          ws.send(JSON.stringify({ type: "error", code: "revoked", message: "Acesso revogado." }));
-        } catch {
-          // ignora erro ao enviar antes de fechar
-        }
-        ws.close(4003, "revoked");
-      }
-    }
-
+    const screens = this.takeScreens("user_id", targetUserId);
+    this.closeSockets((att) => att.userId === targetUserId, 4003, "revoked", "Acesso revogado.");
     this.broadcastPresence();
     return {
       revoked: true,
       sfuSessionId: voice?.sfuSessionId ?? null,
       mid: voice?.mid ?? null,
       mids: voice?.mids ?? [],
+      screens,
     };
+  }
+
+  async restoreUser(targetUserId: string): Promise<{ ok: true } | { error: "user_not_found" }> {
+    if (!this.member(targetUserId)) return { error: "user_not_found" };
+    this.ctx.storage.sql.exec(
+      "UPDATE members SET revoked_at = NULL WHERE user_id = ?",
+      targetUserId,
+    );
+    this.broadcastPresence();
+    return { ok: true };
+  }
+
+  /** Logout: fecha os sockets deste login e devolve a voz e as telas dele, a fechar no SFU. */
+  async endLoginSession(userId: string, sessionId: string): Promise<ClosedSession[]> {
+    const now = Date.now();
+    this.ctx.storage.sql.exec(
+      "DELETE FROM ended_logins WHERE ended_at <= ?",
+      now - ENDED_LOGIN_TTL_MS,
+    );
+    this.ctx.storage.sql.exec(
+      "INSERT OR REPLACE INTO ended_logins (auth_session_id, ended_at) VALUES (?, ?)",
+      sessionId,
+      now,
+    );
+    const voice = this.isLoginInVoice(userId, sessionId) ? this.takeVoiceSession(userId) : null;
+    const screens = this.takeScreens("auth_session_id", sessionId);
+    const closed = voice ? [voice, ...screens] : screens;
+    this.closeSockets((att) => att.sessionId === sessionId, 4001, "logged_out", "Sessão encerrada.");
+    if (closed.length > 0) this.broadcastPresence();
+    return closed;
+  }
+
+  private sendError(sockets: WebSocket[], code: string, message: string): void {
+    for (const ws of sockets) {
+      try {
+        ws.send(JSON.stringify({ type: "error", code, message }));
+      } catch {
+        // socket morto será limpo em webSocketClose/Error
+      }
+    }
+  }
+
+  private closeSockets(
+    matches: (att: WsAttachment) => boolean,
+    closeCode: number,
+    code: string,
+    message: string,
+  ): void {
+    for (const ws of this.ctx.getWebSockets()) {
+      const att = ws.deserializeAttachment() as WsAttachment | null;
+      if (!att || !matches(att)) continue;
+      this.sendError([ws], code, message);
+      ws.close(closeCode, code);
+    }
   }
 
   /**
    * Remove do banco a sessão de voz do usuário e suas inscrições, avisa a sala e
-   * devolve todos os `mid`s que ainda precisam ser fechados no SFU.
+   * devolve todos os `mid`s que ainda precisam ser fechados no SFU. Não mexe nas telas:
+   * uma reconexão da voz também passa por aqui.
    */
   private takeVoiceSession(userId: string): ClosedVoiceSession | null {
     const session = this.ctx.storage.sql
@@ -458,8 +636,8 @@ export class RoomDurableObject extends DurableObject<Env> {
     const rows = this.ctx.storage.sql
       .exec<{ user_id: string }>(
         `SELECT v.user_id FROM voice_sessions v
-         JOIN users u ON u.user_id = v.user_id
-         WHERE v.user_id = ? AND v.sfu_session_id = ? AND u.revoked_at IS NULL`,
+         JOIN members m ON m.user_id = v.user_id
+         WHERE v.user_id = ? AND v.sfu_session_id = ? AND m.revoked_at IS NULL`,
         userId,
         sfuSessionId,
       )
@@ -508,30 +686,42 @@ export class RoomDurableObject extends DurableObject<Env> {
   /**
    * Registra ou substitui a sessão SFU ativa de um usuário (ex: após reconexão).
    * Com `mid` nulo (evento WS `voice_published`), mantém o `mid` já salvo da mesma sessão.
-   * Recusa (`accepted: false`) se o usuário foi revogado, mesmo que a requisição tenha
-   * sido autenticada antes. `replaced` é a sessão substituída, a fechar no SFU.
+   * Recusa (`accepted: false`) se o usuário foi revogado ou o login encerrado, mesmo que a
+   * requisição tenha sido autenticada antes. `replaced` é o que fechar no SFU: a sessão
+   * substituída e, se ela era de outro login, as telas dele.
    */
   async registerVoiceSession(
     userId: string,
-    displayName: string,
+    authSessionId: string,
     sfuSessionId: string,
     trackName: string,
     mid: string | null,
     muted: boolean,
     deafened: boolean,
-  ): Promise<{ accepted: boolean; replaced: ClosedVoiceSession | null }> {
-    if (!this.activeUser(userId)) return { accepted: false, replaced: null };
+  ): Promise<{ accepted: boolean; replaced: ClosedSession[] }> {
+    const member = this.activeLogin(userId, authSessionId);
+    if (!member) return { accepted: false, replaced: [] };
 
     const prev = this.ctx.storage.sql
-      .exec<{ sfu_session_id: string; track_name: string }>(
-        "SELECT sfu_session_id, track_name FROM voice_sessions WHERE user_id = ?",
+      .exec<{ sfu_session_id: string; track_name: string; auth_session_id: string | null }>(
+        "SELECT sfu_session_id, track_name, auth_session_id FROM voice_sessions WHERE user_id = ?",
         userId,
       )
       .toArray()[0];
 
-    let replaced: ClosedVoiceSession | null = null;
+    const replaced: ClosedSession[] = [];
     if (prev && prev.sfu_session_id !== sfuSessionId) {
-      replaced = this.takeVoiceSession(userId);
+      const voice = this.takeVoiceSession(userId);
+      if (voice) replaced.push(voice);
+      if (prev.auth_session_id !== null && prev.auth_session_id !== authSessionId) {
+        replaced.push(...this.takeScreens("auth_session_id", prev.auth_session_id));
+        // Sem o aviso, o outro computador reconectaria e os dois disputariam a voz.
+        this.sendError(
+          this.loginSockets(prev.auth_session_id),
+          "voice_replaced",
+          "Você entrou na chamada em outro computador.",
+        );
+      }
     } else if (prev && prev.track_name !== trackName) {
       this.broadcast({
         type: "track_removed",
@@ -542,34 +732,38 @@ export class RoomDurableObject extends DurableObject<Env> {
     }
 
     this.ctx.storage.sql.exec(
-      `INSERT INTO voice_sessions (user_id, sfu_session_id, track_name, mid, muted, deafened, updated_at, disconnected_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
+      `INSERT INTO voice_sessions (user_id, auth_session_id, sfu_session_id, track_name, mid, muted, deafened, updated_at, disconnected_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(user_id) DO UPDATE SET
          mid = CASE
            WHEN excluded.mid IS NULL AND voice_sessions.sfu_session_id = excluded.sfu_session_id
              THEN voice_sessions.mid
            ELSE excluded.mid
          END,
+         auth_session_id = excluded.auth_session_id,
          sfu_session_id = excluded.sfu_session_id,
          track_name = excluded.track_name,
          muted = excluded.muted,
          deafened = excluded.deafened,
          updated_at = excluded.updated_at,
-         disconnected_at = NULL`,
+         disconnected_at = excluded.disconnected_at`,
       userId,
+      authSessionId,
       sfuSessionId,
       trackName,
       mid,
       muted ? 1 : 0,
       deafened ? 1 : 0,
       Date.now(),
+      this.initialDisconnectedAt(authSessionId),
     );
+    await this.syncAlarm();
 
     this.broadcast({
       type: "track_published",
       track: {
         user_id: userId,
-        display_name: displayName,
+        display_name: member.display_name,
         session_id: sfuSessionId,
         track_name: trackName,
         muted,
@@ -581,11 +775,169 @@ export class RoomDurableObject extends DurableObject<Env> {
     return { accepted: true, replaced };
   }
 
-  async clearVoiceSession(userId: string): Promise<void> {
-    const closed = this.takeVoiceSession(userId);
-    if (!closed) return;
+  /** Sai da voz com as telas do login; não faz nada se quem está na voz é outro login. */
+  async clearVoiceSession(userId: string, authSessionId: string): Promise<void> {
+    const voice = this.isLoginInVoice(userId, authSessionId) ? this.takeVoiceSession(userId) : null;
+    if (!voice) return;
+    const screens = this.takeScreens("auth_session_id", authSessionId);
     this.broadcastPresence();
-    await closeSessionTracks(this.env, closed.sfuSessionId, closed.mids, "leave");
+    await closeSessions(this.env, [voice, ...screens], "leave");
+  }
+
+  /**
+   * Remove os compartilhamentos e as recepções que casam com a coluna, mais as recepções
+   * de terceiros ligadas a esses compartilhamentos. O chamador avisa a sala e fecha tudo no SFU.
+   */
+  private takeScreens(
+    column: "user_id" | "auth_session_id" | "sfu_session_id",
+    value: string,
+  ): ClosedSession[] {
+    const take = (table: "screen_shares" | "screen_views", key: string, match: string) =>
+      this.ctx.storage.sql
+        .exec<{ sfu_session_id: string; mid: string }>(
+          `DELETE FROM ${table} WHERE ${key} = ? RETURNING sfu_session_id, mid`,
+          match,
+        )
+        .toArray()
+        .map((row) => ({ sfuSessionId: row.sfu_session_id, mids: [row.mid] }));
+
+    const shares = take("screen_shares", column, value);
+    return [
+      ...shares,
+      ...take("screen_views", column, value),
+      ...shares.flatMap((share) => take("screen_views", "publisher_session_id", share.sfuSessionId)),
+    ];
+  }
+
+  private isLoginInVoice(userId: string, authSessionId: string): boolean {
+    return (
+      this.ctx.storage.sql
+        .exec(
+          "SELECT 1 FROM voice_sessions WHERE user_id = ? AND auth_session_id = ?",
+          userId,
+          authSessionId,
+        )
+        .toArray().length > 0
+    );
+  }
+
+  /** A voz precisa ser deste login: o compartilhamento termina junto com ela. */
+  async canShareScreen(userId: string, authSessionId: string): Promise<boolean> {
+    return this.isLoginInVoice(userId, authSessionId);
+  }
+
+  /** Sessão SFU em que o usuário compartilha a tela, ou `null`. */
+  async getScreenSession(userId: string): Promise<string | null> {
+    return (
+      this.ctx.storage.sql
+        .exec<{ sfu_session_id: string }>(
+          "SELECT sfu_session_id FROM screen_shares WHERE user_id = ?",
+          userId,
+        )
+        .toArray()[0]?.sfu_session_id ?? null
+    );
+  }
+
+  /**
+   * Registra o compartilhamento e substitui o anterior do usuário. Recusa se, durante a
+   * chamada ao SFU, ele foi revogado ou saiu da voz. `closed` é o que fechar no SFU.
+   */
+  async registerScreenShare(
+    userId: string,
+    authSessionId: string,
+    sfuSessionId: string,
+    mid: string,
+  ): Promise<{ closed: ClosedSession[] } | { error: "unauthorized" | "not_in_voice" }> {
+    if (!this.activeLogin(userId, authSessionId)) return { error: "unauthorized" };
+    if (!this.isLoginInVoice(userId, authSessionId)) return { error: "not_in_voice" };
+
+    // Este `await` não faz I/O: nada entra entre as conferências e o INSERT.
+    const previous = await this.getScreenSession(userId);
+    const closed = previous === null ? [] : this.takeScreens("sfu_session_id", previous);
+    this.ctx.storage.sql.exec(
+      `INSERT INTO screen_shares (user_id, auth_session_id, sfu_session_id, mid, started_at)
+       VALUES (?, ?, ?, ?, ?)`,
+      userId,
+      authSessionId,
+      sfuSessionId,
+      mid,
+      Date.now(),
+    );
+    this.broadcastPresence();
+    return { closed };
+  }
+
+  /**
+   * Registra uma recepção. Substitui a que o usuário já tinha da mesma tela (de um processo
+   * que morreu, por exemplo) e as mais antigas além do limite.
+   */
+  async registerScreenView(
+    userId: string,
+    authSessionId: string,
+    sfuSessionId: string,
+    mid: string,
+    publisherSessionId: string,
+  ): Promise<{ closed: ClosedSession[] } | { error: "unauthorized" | "not_sharing" }> {
+    const sql = this.ctx.storage.sql;
+    if (!this.activeLogin(userId, authSessionId)) return { error: "unauthorized" };
+    if (
+      sql.exec("SELECT 1 FROM screen_shares WHERE sfu_session_id = ?", publisherSessionId).toArray()
+        .length === 0
+    ) {
+      return { error: "not_sharing" };
+    }
+
+    const replaced = sql
+      .exec<{ sfu_session_id: string }>(
+        `SELECT sfu_session_id FROM screen_views WHERE user_id = ?1 AND publisher_session_id = ?2
+         UNION
+         SELECT sfu_session_id FROM (
+           SELECT sfu_session_id FROM screen_views WHERE user_id = ?1 AND publisher_session_id <> ?2
+           ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET ?3
+         )`,
+        userId,
+        publisherSessionId,
+        MAX_SCREEN_VIEWS - 1,
+      )
+      .toArray();
+    const closed = replaced.flatMap((v) => this.takeScreens("sfu_session_id", v.sfu_session_id));
+    sql.exec(
+      `INSERT INTO screen_views
+         (sfu_session_id, user_id, auth_session_id, publisher_session_id, mid, created_at, disconnected_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      sfuSessionId,
+      userId,
+      authSessionId,
+      publisherSessionId,
+      mid,
+      Date.now(),
+      this.initialDisconnectedAt(authSessionId),
+    );
+    await this.syncAlarm();
+    return { closed };
+  }
+
+  /** `mid` da sessão de tela (envio ou recepção), ou `null` se ela não é do usuário. */
+  async ownedScreenMid(userId: string, sfuSessionId: string): Promise<string | null> {
+    return (
+      this.ctx.storage.sql
+        .exec<{ mid: string }>(
+          `SELECT mid FROM screen_shares WHERE user_id = ?1 AND sfu_session_id = ?2
+           UNION ALL
+           SELECT mid FROM screen_views WHERE user_id = ?1 AND sfu_session_id = ?2`,
+          userId,
+          sfuSessionId,
+        )
+        .toArray()[0]?.mid ?? null
+    );
+  }
+
+  /** Encerra um envio ou uma recepção do usuário; `null` se a sessão não é dele. */
+  async stopScreenSession(userId: string, sfuSessionId: string): Promise<ClosedSession[] | null> {
+    if ((await this.ownedScreenMid(userId, sfuSessionId)) === null) return null;
+    const closed = this.takeScreens("sfu_session_id", sfuSessionId);
+    this.broadcastPresence();
+    return closed;
   }
 
   /**
@@ -627,7 +979,7 @@ export class RoomDurableObject extends DurableObject<Env> {
     if ([...body].length > MAX_MESSAGE_CHARS) return { error: "message_too_long" };
 
     // Daqui até o INSERT não há `await`: revogação, mídia e `seq` são vistos de forma atômica.
-    const user = this.activeUser(userId);
+    const user = this.activeMember(userId);
     if (!user) return { error: "unauthorized" };
 
     const sql = this.ctx.storage.sql;
@@ -693,7 +1045,7 @@ export class RoomDurableObject extends DurableObject<Env> {
 
   /** Soft delete pelo autor ou por um admin. Repetir a operação é inofensivo. */
   async deleteMessage(userId: string, messageId: string): Promise<{ ok: true } | { error: string }> {
-    const user = this.activeUser(userId);
+    const user = this.activeMember(userId);
     if (!user) return { error: "unauthorized" };
 
     const sql = this.ctx.storage.sql;
@@ -704,7 +1056,7 @@ export class RoomDurableObject extends DurableObject<Env> {
       )
       .toArray()[0];
     if (!row) return { error: "message_not_found" };
-    if (row.user_id !== userId && user.is_admin !== 1) return { error: "forbidden" };
+    if (row.user_id !== userId && this.roleOf(user) !== "admin") return { error: "forbidden" };
     if (row.deleted_at !== null) return { ok: true };
 
     sql.exec("UPDATE messages SET deleted_at = ? WHERE id = ?", Date.now(), messageId);
@@ -735,7 +1087,7 @@ export class RoomDurableObject extends DurableObject<Env> {
 
   /** Registra uma mídia já gravada no R2. `false` se o usuário foi revogado durante o upload. */
   async registerMedia(userId: string, media: MediaUpload): Promise<boolean> {
-    if (!this.activeUser(userId)) return false;
+    if (!this.activeMember(userId)) return false;
     this.ctx.storage.sql.exec(
       `INSERT INTO media_uploads (media_id, user_id, mime, size_bytes, width, height, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
@@ -757,13 +1109,12 @@ export class RoomDurableObject extends DurableObject<Env> {
     }
 
     const userId = request.headers.get("X-Disgracord-User-Id");
-    const encodedName = request.headers.get("X-Disgracord-Display-Name");
-    const displayName = encodedName ? decodeURIComponent(encodedName) : null;
-    if (!userId || !displayName) {
+    const sessionId = request.headers.get("X-Disgracord-Session-Id");
+    if (!userId || !sessionId) {
       return new Response("Missing authenticated user headers", { status: 401 });
     }
-    // O usuário pode ter sido revogado entre a autenticação no Worker e este ponto.
-    if (!this.activeUser(userId)) {
+    // Revogação ou logout podem ter ocorrido entre a autenticação no Worker e este ponto.
+    if (!this.activeLogin(userId, sessionId)) {
       return Response.json({ error: "unauthorized" }, { status: 401 });
     }
 
@@ -773,16 +1124,18 @@ export class RoomDurableObject extends DurableObject<Env> {
     this.ctx.acceptWebSocket(server);
     const attachment: WsAttachment = {
       userId,
-      displayName,
+      sessionId,
       protocolVersion: PROTOCOL_VERSION,
     };
     server.serializeAttachment(attachment);
 
-    // Se o usuário reconectou após queda de WS (ex: deploy), limpa o marcador de desconexão.
-    this.ctx.storage.sql.exec(
-      "UPDATE voice_sessions SET disconnected_at = NULL WHERE user_id = ?",
-      userId,
-    );
+    // Se este login reconectou após queda de WS (ex: deploy), limpa o marcador de desconexão.
+    for (const table of ["voice_sessions", "screen_views"]) {
+      this.ctx.storage.sql.exec(
+        `UPDATE ${table} SET disconnected_at = NULL WHERE auth_session_id = ?`,
+        sessionId,
+      );
+    }
 
     this.broadcastPresence();
     return new Response(null, { status: 101, webSocket: client });
@@ -827,6 +1180,11 @@ export class RoomDurableObject extends DurableObject<Env> {
           ws.close(4000, "protocol_outdated");
           return;
         }
+        const self = this.activeMember(att.userId);
+        if (!self) {
+          ws.close(4003, "revoked");
+          return;
+        }
         ws.serializeAttachment({ ...att, protocolVersion: parsed.protocol_version });
         ws.send(
           JSON.stringify({
@@ -834,14 +1192,17 @@ export class RoomDurableObject extends DurableObject<Env> {
             protocol_version: PROTOCOL_VERSION,
             min_protocol_version: MIN_PROTOCOL_VERSION,
             self_user_id: att.userId,
-            self_display_name: att.displayName,
+            self_display_name: self.display_name,
             participants: this.buildParticipants(),
           }),
         );
         break;
       }
 
+      // Eventos de voz só valem do login que está nela. Dos outros, nem a presença é
+      // reenviada: o cliente reagiria a ela com o mesmo evento, em laço.
       case "voice_state": {
+        if (!this.isLoginInVoice(att.userId, att.sessionId)) return;
         this.ctx.storage.sql.exec(
           "UPDATE voice_sessions SET muted = ?, deafened = ?, updated_at = ? WHERE user_id = ?",
           parsed.muted ? 1 : 0,
@@ -857,7 +1218,10 @@ export class RoomDurableObject extends DurableObject<Env> {
         // `sfu_session_id` é visível a toda a sala. Só aceita sessões já registradas
         // para este usuário por `POST /api/sfu/publish`; senão daria para assumir a
         // sessão de outra pessoa e passar por `ownsSfuSession`.
-        if (!(await this.ownsSfuSession(att.userId, parsed.sfu_session_id))) {
+        if (
+          !this.isLoginInVoice(att.userId, att.sessionId) ||
+          !(await this.ownsSfuSession(att.userId, parsed.sfu_session_id))
+        ) {
           ws.send(
             JSON.stringify({
               type: "error",
@@ -869,7 +1233,7 @@ export class RoomDurableObject extends DurableObject<Env> {
         }
         await this.registerVoiceSession(
           att.userId,
-          att.displayName,
+          att.sessionId,
           parsed.sfu_session_id,
           parsed.track_name,
           null,
@@ -880,7 +1244,7 @@ export class RoomDurableObject extends DurableObject<Env> {
       }
 
       case "voice_leave": {
-        await this.clearVoiceSession(att.userId);
+        await this.clearVoiceSession(att.userId, att.sessionId);
         break;
       }
 
@@ -912,45 +1276,48 @@ export class RoomDurableObject extends DurableObject<Env> {
     const att = ws.deserializeAttachment() as WsAttachment | null;
     if (!att) return;
 
-    // Verifica se o mesmo usuário ainda tem outro WS ativo.
-    const stillConnected = this.ctx.getWebSockets().some((other) => {
-      if (other === ws) return false;
-      const otherAtt = other.deserializeAttachment() as WsAttachment | null;
-      return otherAtt?.userId === att.userId;
-    });
+    // Por login: a mesma conta aberta em outro PC não mantém viva a voz deste.
+    const stillConnected = this.loginSockets(att.sessionId).some((other) => other !== ws);
 
     if (!stillConnected) {
       // Não derruba a voz na hora (resiste a deploys do Worker). Agenda limpeza após grace period.
       const now = Date.now();
-      this.ctx.storage.sql.exec(
-        "UPDATE voice_sessions SET disconnected_at = ? WHERE user_id = ? AND disconnected_at IS NULL",
-        now,
-        att.userId,
-      );
+      for (const table of ["voice_sessions", "screen_views"]) {
+        this.ctx.storage.sql.exec(
+          `UPDATE ${table} SET disconnected_at = ? WHERE auth_session_id = ? AND disconnected_at IS NULL`,
+          now,
+          att.sessionId,
+        );
+      }
       await this.syncAlarm();
     }
 
     this.broadcastPresence(ws);
   }
 
-  /** Alarm único compartilhado: sessões fantasma, convites vencidos e backup do chat. */
+  /** Alarm único compartilhado: sessões fantasma e backup do chat. */
   override async alarm(): Promise<void> {
     const now = Date.now();
 
-    const ghosts = this.ctx.storage.sql
-      .exec<{ user_id: string }>(
-        "SELECT user_id FROM voice_sessions WHERE disconnected_at IS NOT NULL AND disconnected_at <= ?",
-        now - VOICE_GHOST_GRACE_MS,
-      )
-      .toArray()
-      .map((row) => this.takeVoiceSession(row.user_id))
-      .filter((session) => session !== null);
-
-    // Limpa convites expirados e não usados.
-    this.ctx.storage.sql.exec(
-      "DELETE FROM invites WHERE used_at IS NULL AND expires_at <= ?",
-      now,
-    );
+    const expired = (table: "voice_sessions" | "screen_views") =>
+      this.ctx.storage.sql
+        .exec<{ user_id: string; auth_session_id: string | null; sfu_session_id: string }>(
+          `SELECT user_id, auth_session_id, sfu_session_id FROM ${table} WHERE disconnected_at <= ?`,
+          now - VOICE_GHOST_GRACE_MS,
+        )
+        .toArray();
+    const ghosts: ClosedSession[] = [];
+    for (const { user_id, auth_session_id } of expired("voice_sessions")) {
+      const voice = this.takeVoiceSession(user_id);
+      if (voice) ghosts.push(voice);
+      if (auth_session_id !== null) {
+        ghosts.push(...this.takeScreens("auth_session_id", auth_session_id));
+      }
+    }
+    // Quem só assistia, sem estar na voz.
+    for (const { sfu_session_id } of expired("screen_views")) {
+      ghosts.push(...this.takeScreens("sfu_session_id", sfu_session_id));
+    }
 
     if (ghosts.length > 0) {
       this.broadcastPresence();
@@ -966,7 +1333,7 @@ export class RoomDurableObject extends DurableObject<Env> {
     await this.syncAlarm();
 
     await Promise.all([
-      ...ghosts.map((g) => closeSessionTracks(this.env, g.sfuSessionId, g.mids, "ghost")),
+      closeSessions(this.env, ghosts, "ghost"),
       backupAt !== null && backupAt <= now ? this.backupMessages(now) : null,
     ]);
   }
@@ -1065,18 +1432,16 @@ export class RoomDurableObject extends DurableObject<Env> {
   private async syncAlarm(): Promise<void> {
     const nextGhost = this.ctx.storage.sql
       .exec<{ next_ts: number | null }>(
-        "SELECT MIN(disconnected_at) AS next_ts FROM voice_sessions WHERE disconnected_at IS NOT NULL",
-      )
-      .one().next_ts;
-    const nextInvite = this.ctx.storage.sql
-      .exec<{ next_ts: number | null }>(
-        "SELECT MIN(expires_at) AS next_ts FROM invites WHERE used_at IS NULL",
+        `SELECT MIN(disconnected_at) AS next_ts FROM (
+           SELECT disconnected_at FROM voice_sessions
+           UNION ALL
+           SELECT disconnected_at FROM screen_views
+         )`,
       )
       .one().next_ts;
 
     const candidates = [
       nextGhost === null ? null : nextGhost + VOICE_GHOST_GRACE_MS,
-      nextInvite,
       this.nextBackupAt(),
     ].filter((ts) => ts !== null);
     if (candidates.length === 0) return;
@@ -1094,44 +1459,48 @@ export class RoomDurableObject extends DurableObject<Env> {
     }
 
     const map = new Map<string, ParticipantState>();
-    const users = this.ctx.storage.sql
-      .exec<{ user_id: string; display_name: string }>(
-        "SELECT user_id, display_name FROM users WHERE revoked_at IS NULL",
-      )
+    const members = this.ctx.storage.sql
+      .exec<MemberRow>("SELECT * FROM members WHERE revoked_at IS NULL")
       .toArray();
-    for (const user of users) {
-      map.set(user.user_id, {
-        user_id: user.user_id,
-        display_name: user.display_name,
-        online: connected.has(user.user_id),
+    for (const member of members) {
+      map.set(member.user_id, {
+        ...this.toSelfProfile(member),
+        online: connected.has(member.user_id),
         in_voice: false,
         muted: false,
         deafened: false,
         sfu_session_id: null,
         track_name: null,
+        screen: null,
       });
     }
 
     const voices = this.ctx.storage.sql
       .exec<VoiceRow>(
-        `SELECT v.user_id, u.display_name, v.sfu_session_id, v.track_name, v.muted, v.deafened, v.disconnected_at
-         FROM voice_sessions v
-         JOIN users u ON u.user_id = v.user_id
-         WHERE u.revoked_at IS NULL`,
+        "SELECT user_id, sfu_session_id, track_name, muted, deafened FROM voice_sessions",
       )
       .toArray();
 
     for (const v of voices) {
-      map.set(v.user_id, {
-        user_id: v.user_id,
-        display_name: v.display_name,
-        online: true,
-        in_voice: true,
-        muted: v.muted === 1,
-        deafened: v.deafened === 1,
-        sfu_session_id: v.sfu_session_id,
-        track_name: v.track_name,
-      });
+      const participant = map.get(v.user_id);
+      if (!participant) continue; // revogado ou de antes do login Google
+      participant.online = true;
+      participant.in_voice = true;
+      participant.muted = v.muted === 1;
+      participant.deafened = v.deafened === 1;
+      participant.sfu_session_id = v.sfu_session_id;
+      participant.track_name = v.track_name;
+    }
+
+    const shares = this.ctx.storage.sql
+      .exec<{ user_id: string; sfu_session_id: string; started_at: number }>(
+        "SELECT user_id, sfu_session_id, started_at FROM screen_shares",
+      )
+      .toArray();
+    for (const share of shares) {
+      const participant = map.get(share.user_id);
+      if (!participant) continue;
+      participant.screen = { session_id: share.sfu_session_id, started_at: share.started_at };
     }
 
     return Array.from(map.values()).sort((a, b) => a.display_name.localeCompare(b.display_name));

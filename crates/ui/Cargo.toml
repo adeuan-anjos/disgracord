@@ -17,6 +17,7 @@ disgracord-protocol = { path = "../protocol" }
 coss-gpui = { git = "https://github.com/adeuan-anjos/coss-gpui", tag = "v0.13.11", features = ["wic", "shell"] }
 anyhow = "1"
 async-channel = "2"
+base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["bmp", "png", "jpeg", "webp"] }
 jiff = "0.2"
 # Só o cliente do Named Pipe, numa thread própria.

@@ -12,33 +12,35 @@ use std::time::Duration;
 use disgracord_audio::chimes::Chime;
 use disgracord_audio::platform::ResourceMeter;
 use disgracord_audio::wasapi_io::StreamEvent;
-use disgracord_net::sfu_client::{ApiError, Credentials, Secret, SfuClient};
+use disgracord_net::sfu_client::{ApiError, DesktopSession, Secret, SfuClient};
 use disgracord_net::voice_client::{
     self, AudioPorts, ClientOptions, VoiceCommand, VoiceError, VoiceStatus, WsState,
 };
 use disgracord_protocol::ipc::{
     AccountInfo, AudioDeviceList, ConnectionState, DaemonDiagnostics, DaemonSnapshot,
-    HotkeySettings, IPC_PROTOCOL_VERSION, IpcCommand, IpcEvent, IpcWelcome, LocalVoiceState,
-    PeerDiagnostics, Sensitive, SpeakingLevel, ToastLevel, UpdateInfo, UpdatePhase, UserSettings,
-    encode_frame,
+    HotkeySettings, IPC_PROTOCOL_VERSION, IpcCommand, IpcEvent, IpcWelcome, LocalScreenState,
+    LocalVoiceState, PeerDiagnostics, SpeakingLevel, ToastLevel, UpdateInfo, UpdatePhase,
+    UserSettings, encode_frame,
 };
 use disgracord_protocol::{
-    AdminUser, ChatMessage, MessagesPage, ParticipantState, SendMessageRequest, ServerWsMessage,
-    decode_invite, encode_invite,
+    AdminUser, ChatMessage, MAX_BIO, MAX_DISPLAY_NAME, MessagesPage, ParticipantState, SelfProfile,
+    SendMessageRequest, ServerWsMessage,
 };
 use semver::Version;
 use tokio::sync::{mpsc, watch};
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 use tokio::time::{Instant, MissedTickBehavior, interval, interval_at, sleep_until, timeout};
 use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 
 use crate::ipc::{Frame, IpcInput, IpcServer};
+use crate::login::{self, Browser, LoginError};
 use crate::media::{self, CachedMedia, InFlight, MediaCache};
 use crate::notify::{Notice, Notifier};
-use crate::storage::{ChatState, Storage, StoredCredentials, sanitize};
+use crate::screen::{Access, Launcher, Outcome, Report, Screens};
+use crate::storage::{ChatState, SavedAccount, Storage, StorageError, StoredCredentials, sanitize};
 use crate::tray::{Tray, TrayCommand, TrayState};
 use crate::updater::{self, UpdateError};
-use crate::voice_bridge::{AudioEngine, Hotkeys, Peer, VoiceEvent, device_list};
+use crate::voice_bridge::{AudioBackend, AudioEngine, Hotkeys, Peer, VoiceEvent, device_list};
 
 /// Mensagens recentes mantidas para o snapshot.
 const CACHED_MESSAGES: usize = 100;
@@ -74,6 +76,9 @@ pub struct AppOptions {
     pub tray: bool,
     /// Instala versões novas sem perguntar. Desligado em perfis de teste.
     pub auto_update: bool,
+    pub audio: AudioBackend,
+    /// Mostra a página de login à pessoa.
+    pub browser: Browser,
     /// Pedidos externos, como o fim do `--print-stats`.
     pub commands: mpsc::UnboundedReceiver<TrayCommand>,
     pub command_sender: mpsc::UnboundedSender<TrayCommand>,
@@ -156,11 +161,16 @@ struct Done {
 
 enum TaskResult {
     Login {
+        attempt: u64,
         server_url: String,
-        display_name: String,
-        is_admin: bool,
-        result: Result<Credentials, String>,
+        result: Result<DesktopSession, LoginError>,
     },
+    /// Depois de sair: se o servidor encerrou a sessão.
+    SessionEnded(bool),
+    /// Perfil lido ao conectar.
+    Profile(Result<SelfProfile, ApiError>),
+    /// Perfil depois de uma edição, com o aviso de sucesso.
+    ProfileChanged(Result<SelfProfile, String>, &'static str),
     LatestMessages(Result<MessagesPage, String>),
     OlderMessages(Result<MessagesPage, String>),
     Sent(Result<ChatMessage, String>),
@@ -172,9 +182,9 @@ enum TaskResult {
         media_id: String,
         result: Result<CachedMedia, String>,
     },
-    Invite(Result<(Sensitive, u64), String>),
     Users(Result<Vec<AdminUser>, String>),
     Revoked(Result<(), String>),
+    Restored(Result<(), String>),
     Devices(Result<AudioDeviceList, String>),
     UpdateChecked(Result<Option<Version>, UpdateError>),
     UpdateDownloaded(Result<Option<(Version, PathBuf)>, UpdateError>),
@@ -186,6 +196,9 @@ enum Step {
     Voice(VoiceEvent),
     Net(NetEvent),
     Done(Done),
+    Screen(Report),
+    /// A sala ainda mostra um compartilhamento que já acabou aqui.
+    GhostScreen,
     Diagnostics,
     Save,
     CheckUpdate,
@@ -208,10 +221,16 @@ pub struct App {
     account: Option<StoredCredentials>,
     /// Muda a cada login ou logout.
     epoch: u64,
-    logging_in: bool,
+    /// Login esperando o navegador: o número da tentativa e como encerrá-la.
+    login: Option<(u64, AbortHandle)>,
+    login_attempts: u64,
+    browser: Browser,
     connection: ConnectionState,
     participants: Vec<ParticipantState>,
     voice: LocalVoiceState,
+    screens: Screens,
+    /// O último estado de tela enviado à interface.
+    screen: LocalScreenState,
     settings: UserSettings,
     settings_dirty_at: Option<Instant>,
     devices: AudioDeviceList,
@@ -222,6 +241,8 @@ pub struct App {
     chat: ChatState,
     update: UpdateInfo,
     auto_update: bool,
+    /// O download em andamento começou sozinho, sem o botão.
+    unattended: bool,
     /// Instalador pronto e até quando esperar a interface fechar.
     installer: Option<(PathBuf, Instant)>,
     in_flight: InFlight,
@@ -241,12 +262,14 @@ impl App {
             server,
             tray,
             auto_update,
+            audio,
+            browser,
             mut commands,
             command_sender,
         } = options;
         let settings = storage.load_settings();
         let (voice_tx, mut voice_rx) = mpsc::unbounded_channel();
-        let engine = AudioEngine::start((&settings).into(), voice_tx.clone())?;
+        let engine = AudioEngine::start(audio, (&settings).into(), voice_tx.clone())?;
         let notifier = tray
             .then(|| Notifier::start(storage.root(), command_sender.clone()))
             .transpose()
@@ -267,6 +290,8 @@ impl App {
             available_version: None,
             phase: UpdatePhase::Idle,
         };
+        let (screen_tx, mut screen_rx) = mpsc::unbounded_channel();
+        let screens = Screens::new(Launcher::installed(storage.root())?, screen_tx);
         let mut app = Self {
             cache: MediaCache::new(storage.media_cache_dir()),
             chat: storage.load_chat_state(),
@@ -281,10 +306,14 @@ impl App {
             network: None,
             account: None,
             epoch: 0,
-            logging_in: false,
+            login: None,
+            login_attempts: 0,
+            browser,
             connection: ConnectionState::LoggedOut,
             participants: Vec::new(),
             voice: LocalVoiceState::default(),
+            screens,
+            screen: LocalScreenState::default(),
             settings,
             settings_dirty_at: None,
             devices: AudioDeviceList::default(),
@@ -293,6 +322,7 @@ impl App {
             next_before_seq: None,
             update,
             auto_update,
+            unattended: false,
             installer: None,
             in_flight: InFlight::new(),
             peer_stats: Vec::new(),
@@ -324,11 +354,15 @@ impl App {
                 event = next_network(&mut app.network) => Step::Net(event),
                 Some(done) = app.tasks.join_next() => match done {
                     Ok(done) => Step::Done(done),
+                    Err(error) if error.is_cancelled() => continue, // login cancelado
                     Err(error) => {
                         tracing::error!(%error, "uma tarefa falhou");
                         continue;
                     }
                 },
+                Some(report) = screen_rx.recv() => Step::Screen(report),
+                () = sleep_until(app.screens.ghost_due().unwrap_or_else(Instant::now)),
+                    if app.screens.ghost_due().is_some() => Step::GhostScreen,
                 _ = diagnostics.tick(), if !app.clients.is_empty() => Step::Diagnostics,
                 () = sleep_until(app.settings_dirty_at.unwrap_or_else(Instant::now)),
                     if app.settings_dirty_at.is_some() => Step::Save,
@@ -343,12 +377,15 @@ impl App {
                 Step::Voice(event) => app.on_voice(event),
                 Step::Net(event) => app.on_network(event),
                 Step::Done(done) => app.on_done(done),
+                Step::Screen(report) => app.on_screen(report),
+                Step::GhostScreen => app.stop_ghost_screen(),
                 Step::Diagnostics => app.send_diagnostics(),
                 Step::Save => app.save_settings(),
                 Step::CheckUpdate => app.check_for_update(),
                 Step::InstallNow => app.clients.clear(),
                 Step::Interrupted => app.exit = Some(Exit::Quit),
             }
+            app.update_screens();
             app.update_tray();
             if app.exit.is_none()
                 && app.clients.is_empty()
@@ -372,12 +409,17 @@ impl App {
         self.hotkeys = None;
         self.tray = None;
         self.notifier = None;
-        if let Some(mut network) = self.network.take() {
-            network.send(VoiceCommand::Leave);
-            if timeout(SHUTDOWN_TIMEOUT, &mut network.task).await.is_err() {
-                network.task.abort();
+        let network = self.network.take();
+        let leave = async {
+            if let Some(mut network) = network {
+                network.send(VoiceCommand::Leave);
+                if timeout(SHUTDOWN_TIMEOUT, &mut network.task).await.is_err() {
+                    network.task.abort();
+                }
             }
-        }
+        };
+        // O instalador precisa do executável de tela livre.
+        tokio::join!(leave, self.screens.shut_down());
     }
 
     // ----- Interface -----
@@ -412,15 +454,22 @@ impl App {
 
     fn snapshot(&self) -> DaemonSnapshot {
         DaemonSnapshot {
-            account: self.account.as_ref().map(|a| AccountInfo {
-                server_url: a.server_url.clone(),
-                user_id: a.user_id.clone(),
-                display_name: a.display_name.clone(),
-                is_admin: a.is_admin,
+            account: self.account.as_ref().map(|a| {
+                let profile = a.profile.clone();
+                AccountInfo {
+                    server_url: a.server_url.clone(),
+                    user_id: profile.user_id,
+                    display_name: profile.display_name,
+                    bio: profile.bio,
+                    avatar_id: profile.avatar_id,
+                    role: profile.role,
+                }
             }),
+            login_in_progress: self.login.is_some(),
             connection: self.connection.clone(),
             participants: self.participants.clone(),
             voice: self.voice,
+            screen: self.screens.state(),
             settings: self.settings.clone(),
             devices: self.devices.clone(),
             messages: self.messages.clone(),
@@ -497,16 +546,25 @@ impl App {
 
     fn on_command(&mut self, command: IpcCommand) {
         match command {
-            IpcCommand::Bootstrap {
-                server_url,
-                bootstrap_secret,
-                display_name,
-            } => self.bootstrap(server_url, bootstrap_secret, display_name),
-            IpcCommand::RedeemInvite {
-                invite_token,
-                display_name,
-            } => self.redeem_invite(&invite_token, display_name),
+            IpcCommand::LoginWithGoogle { server_url } => self.begin_login(server_url),
+            IpcCommand::CancelLogin => {
+                self.stop_login();
+                self.broadcast_snapshot();
+                self.auto_apply_update();
+            }
             IpcCommand::Logout => self.log_out(),
+            IpcCommand::UpdateProfile { display_name, bio } => {
+                self.update_profile(display_name, bio);
+            }
+            IpcCommand::SetAvatar { image_path } => self.with_client(async move |client| {
+                let result = upload_avatar(&client, image_path).await;
+                TaskResult::ProfileChanged(result, "Foto atualizada")
+            }),
+            IpcCommand::RemoveAvatar => self.with_client(async move |client| {
+                let result = client.delete_avatar().await.map_err(friendly);
+                TaskResult::ProfileChanged(result, "Foto removida")
+            }),
+            IpcCommand::FetchAvatar { avatar_id } => self.fetch_media(avatar_id, true),
             IpcCommand::JoinVoice => self.set_in_voice(true),
             IpcCommand::LeaveVoice => self.set_in_voice(false),
             IpcCommand::SetMuted(muted) => {
@@ -575,7 +633,7 @@ impl App {
                 let result = client.delete_message(&id).await.map_err(friendly);
                 TaskResult::Deleted { id, result }
             }),
-            IpcCommand::FetchMedia { media_id } => self.fetch_media(media_id),
+            IpcCommand::FetchMedia { media_id } => self.fetch_media(media_id, false),
             IpcCommand::SaveUiState(state) => {
                 self.chat.ui = state;
                 self.save_chat_state();
@@ -590,11 +648,20 @@ impl App {
                     self.clear_notices();
                 }
             }
-            IpcCommand::AdminCreateInvite { ttl_seconds } => self.create_invite(ttl_seconds),
             IpcCommand::AdminListUsers => self.list_users(),
             IpcCommand::AdminRevokeUser { user_id } => self.with_client(async move |client| {
                 TaskResult::Revoked(client.revoke_user(&user_id).await.map_err(friendly))
             }),
+            IpcCommand::AdminRestoreUser { user_id } => self.with_client(async move |client| {
+                TaskResult::Restored(client.restore_user(&user_id).await.map_err(friendly))
+            }),
+            IpcCommand::ListScreenSources => self.screens.list(),
+            IpcCommand::StartScreenShare { source_id } => {
+                self.use_screens(|screens, access| screens.start_share(access, source_id));
+            }
+            IpcCommand::StopScreenShare => self.screens.stop_share(),
+            IpcCommand::WatchScreen { user_id } => self.watch_screen(&user_id),
+            IpcCommand::StopWatching { user_id } => self.screens.stop_watching(&user_id),
             IpcCommand::CheckForUpdate => self.check_for_update(),
             IpcCommand::ApplyUpdate => self.apply_update(),
             IpcCommand::ShutdownDaemon => self.exit = Some(Exit::Quit),
@@ -661,7 +728,7 @@ impl App {
         };
         let notice = Notice::new(
             message,
-            &account.user_id,
+            &account.profile.user_id,
             self.settings.notifications_enabled,
             self.clients.values().any(|c| c.focused),
         );
@@ -680,10 +747,22 @@ impl App {
 
     fn restore_account(&mut self) {
         match self.storage.load_credentials() {
-            Ok(Some(account)) => self.connect_account(account),
-            Ok(None) => {}
+            Ok(SavedAccount::Current(account)) => self.connect_account(account),
+            Ok(SavedAccount::Outdated { server_url }) => {
+                tracing::info!("credencial de convite descartada");
+                self.remember_server(&server_url);
+                if let Err(error) = self.storage.delete_credentials() {
+                    tracing::error!(%error, "credencial antiga não apagada");
+                }
+                self.reset_chat_state();
+            }
+            Ok(SavedAccount::None) => {}
             Err(error) => {
                 tracing::error!(%error, "credencial não carregada");
+                // Um erro de leitura pode ser passageiro; este, não.
+                if matches!(error, StorageError::Undecryptable) {
+                    self.reset_chat_state();
+                }
                 self.connection = ConnectionState::Rejected {
                     reason: error.to_string(),
                 };
@@ -709,75 +788,92 @@ impl App {
         }
     }
 
-    /// Valida o que é comum às duas formas de entrar.
-    fn begin_login(&mut self, server_url: &str, name: &str) -> Option<SfuClient> {
-        let name_len = name.encode_utf16().count(); // como o servidor conta
-        let problem = if self.account.is_some() {
-            Some("saia da conta atual antes de entrar em outra".to_owned())
-        } else if self.logging_in {
-            Some("já há uma entrada em andamento".to_owned())
-        } else if name_len == 0 || name_len > 32 {
-            Some("o nome deve ter de 1 a 32 caracteres".to_owned())
-        } else {
-            None
-        };
-        let client = match problem {
-            Some(problem) => Err(problem),
-            None => SfuClient::new(server_url, None).map_err(friendly),
-        };
-        match client {
-            Ok(client) => {
-                self.logging_in = true;
-                Some(client)
+    fn remember_server(&mut self, server_url: &str) {
+        self.settings.last_server = Some(server_url.to_owned());
+        self.settings_changed();
+    }
+
+    /// Abre o navegador e espera a volta dele numa task.
+    fn begin_login(&mut self, server_url: String) {
+        if self.account.is_some() {
+            return self.error("saia da conta atual antes de entrar em outra");
+        }
+        if matches!(
+            self.update.phase,
+            UpdatePhase::Downloading | UpdatePhase::Restarting
+        ) {
+            return self.error("o programa está sendo atualizado; entre quando ele reabrir");
+        }
+        self.stop_login();
+        let server_url = server_url.trim().to_owned();
+        let client = match SfuClient::new(&server_url, None) {
+            Ok(client) => client,
+            Err(error) => {
+                self.broadcast_snapshot();
+                self.auto_apply_update();
+                return self.error(friendly(error));
             }
-            Err(message) => {
-                self.error(message);
-                None
+        };
+        self.remember_server(&server_url);
+        // Um motivo de recusa anterior não diz respeito a este login.
+        self.connection = ConnectionState::LoggedOut;
+        self.login_attempts += 1;
+        let (attempt, browser) = (self.login_attempts, self.browser);
+        let task = self.spawn(async move {
+            TaskResult::Login {
+                attempt,
+                server_url,
+                result: login::sign_in(client, browser).await,
             }
+        });
+        self.login = Some((attempt, task));
+        self.broadcast_snapshot();
+    }
+
+    /// Encerrar a task fecha a porta que esperava o navegador.
+    fn stop_login(&mut self) {
+        if let Some((_, task)) = self.login.take() {
+            task.abort();
         }
     }
 
-    fn bootstrap(&mut self, server_url: String, secret: Sensitive, display_name: String) {
-        let server_url = server_url.trim().to_owned();
-        let display_name = display_name.trim().to_owned();
-        let Some(client) = self.begin_login(&server_url, &display_name) else {
+    fn on_login(
+        &mut self,
+        attempt: u64,
+        server_url: String,
+        result: Result<DesktopSession, LoginError>,
+    ) {
+        if self.login.as_ref().map(|(current, _)| *current) != Some(attempt) {
+            // Cancelado quando já tinha terminado: a sessão não fica aberta.
+            if let Ok(session) = result {
+                tokio::spawn(end_session(server_url, session.token));
+            }
             return;
-        };
-        self.spawn(async move {
-            let result = client
-                .bootstrap(&Secret::new(secret.0), &display_name)
-                .await
-                .map_err(friendly);
-            TaskResult::Login {
+        }
+        self.login = None;
+        // A pessoa está no navegador: traz a janela, menos se ela desistiu.
+        let open_ui = !matches!(result, Err(LoginError::TimedOut | LoginError::Cancelled));
+        match result {
+            Ok(session) => self.finish_login(StoredCredentials {
                 server_url,
-                display_name,
-                is_admin: true,
-                result,
+                token: session.token.expose().to_owned(),
+                profile: session.user,
+            }),
+            Err(error) => {
+                // No estado, e não num aviso: a janela pode estar fechada.
+                self.connection = ConnectionState::Rejected {
+                    reason: match error {
+                        LoginError::Api(error) => friendly(error),
+                        error => error.to_string(),
+                    },
+                };
+                self.broadcast_snapshot();
             }
-        });
-    }
-
-    fn redeem_invite(&mut self, token: &Sensitive, display_name: String) {
-        let invite = match decode_invite(&token.0) {
-            Ok(invite) => invite,
-            Err(error) => return self.error(error.to_string()),
-        };
-        let display_name = display_name.trim().to_owned();
-        let Some(client) = self.begin_login(&invite.url, &display_name) else {
-            return;
-        };
-        self.spawn(async move {
-            let result = client
-                .redeem_invite(&Secret::new(invite.code), &display_name)
-                .await
-                .map_err(friendly);
-            TaskResult::Login {
-                server_url: invite.url,
-                display_name,
-                is_admin: false,
-                result,
-            }
-        });
+        }
+        if open_ui {
+            self.open_ui();
+        }
+        self.auto_apply_update();
     }
 
     fn finish_login(&mut self, account: StoredCredentials) {
@@ -792,7 +888,43 @@ impl App {
         self.broadcast_snapshot();
     }
 
+    fn update_profile(&mut self, display_name: String, bio: String) {
+        let (display_name, bio) = (display_name.trim().to_owned(), bio.trim().to_owned());
+        // Como o servidor conta.
+        let name_len = display_name.encode_utf16().count();
+        if name_len == 0 || name_len > MAX_DISPLAY_NAME {
+            return self.error("o nome deve ter de 1 a 32 caracteres");
+        }
+        if bio.encode_utf16().count() > MAX_BIO {
+            return self.error("a bio deve ter até 190 caracteres");
+        }
+        self.with_client(async move |client| {
+            let result = client.update_profile(&display_name, &bio).await;
+            TaskResult::ProfileChanged(result.map_err(friendly), "Perfil atualizado")
+        });
+    }
+
+    /// Guarda o perfil recebido. Devolve se algo mudou.
+    fn set_profile(&mut self, profile: SelfProfile) -> bool {
+        let Some(account) = &mut self.account else {
+            return false;
+        };
+        if account.profile == profile {
+            return false;
+        }
+        account.profile = profile;
+        if let Err(error) = self.storage.save_credentials(account) {
+            tracing::error!(%error, "perfil não gravado");
+        }
+        true
+    }
+
     fn log_out(&mut self) {
+        if let Some(account) = &self.account {
+            let token = Secret::new(account.token.clone());
+            let ended = end_session(account.server_url.clone(), token);
+            self.spawn(async move { TaskResult::SessionEnded(ended.await) });
+        }
         if let Err(error) = self.storage.delete_credentials() {
             self.error(format!("a credencial não pôde ser apagada: {error}"));
         }
@@ -809,9 +941,7 @@ impl App {
         self.has_more = false;
         self.next_before_seq = None;
         self.in_flight.clear();
-        // Rascunho e leitura pertencem à conta.
-        self.chat = ChatState::default();
-        self.save_chat_state();
+        self.reset_chat_state();
         self.clear_notices();
         self.sync_peers();
         self.refresh_voice_state();
@@ -855,6 +985,7 @@ impl App {
             self.connection = connection;
             if ws_state == WsState::Connected {
                 self.load_latest_messages();
+                self.with_client(async move |client| TaskResult::Profile(client.profile().await));
             }
             self.broadcast_snapshot();
         }
@@ -872,6 +1003,13 @@ impl App {
                 self.receive_message(message);
             }
             ServerWsMessage::ChatMessageDeleted { id } => self.message_deleted(id),
+            // A saída em si chega pelo estado da voz, como em qualquer outra.
+            ServerWsMessage::Error { code, .. } if code == voice_client::VOICE_REPLACED => {
+                self.toast(
+                    ToastLevel::Warning,
+                    "Você entrou na chamada em outro computador.",
+                );
+            }
             // Presença e voz já chegam por `PresenceSnapshot`; os demais erros
             // dizem respeito à sessão de voz, que se recupera sozinha.
             ServerWsMessage::TrackPublished { .. }
@@ -882,7 +1020,7 @@ impl App {
     }
 
     fn others_in_voice(&self) -> BTreeSet<&str> {
-        let own = self.account.as_ref().map(|a| a.user_id.as_str());
+        let own = self.account.as_ref().map(|a| a.profile.user_id.as_str());
         self.participants
             .iter()
             .filter(|p| p.in_voice && Some(p.user_id.as_str()) != own)
@@ -913,6 +1051,23 @@ impl App {
         self.sync_peers();
         let participants = self.participants.clone();
         self.broadcast(&IpcEvent::PresenceChanged(participants));
+        // Editado em outro computador, ou com o papel trocado no servidor.
+        let own = self.account.as_ref().and_then(|account| {
+            let id = &account.profile.user_id;
+            self.participants.iter().find(|p| p.user_id == *id)
+        });
+        if let Some(own) = own {
+            let profile = SelfProfile {
+                user_id: own.user_id.clone(),
+                display_name: own.display_name.clone(),
+                bio: own.bio.clone(),
+                avatar_id: own.avatar_id.clone(),
+                role: own.role,
+            };
+            if self.set_profile(profile) {
+                self.broadcast_snapshot();
+            }
+        }
     }
 
     fn sync_peers(&self) {
@@ -1006,6 +1161,71 @@ impl App {
             }
             self.voice = voice;
             self.broadcast(&IpcEvent::VoiceStateChanged(voice));
+            // Uma atualização pode ter esperado o fim da chamada.
+            self.auto_apply_update();
+        }
+    }
+
+    // ----- Tela -----
+
+    /// Chamado a cada passo do laço: qualquer mudança de chamada, conta ou
+    /// presença chega aos processos de tela sem que alguém precise lembrar.
+    fn update_screens(&mut self) {
+        let own_id = self.account.as_ref().map(|a| a.profile.user_id.as_str());
+        let online = self.connection == ConnectionState::Connected;
+        self.screens
+            .sync(self.voice, online, &self.participants, own_id);
+        let screen = self.screens.state();
+        if screen != self.screen {
+            self.screen = screen.clone();
+            self.broadcast(&IpcEvent::ScreenStateChanged(screen));
+        }
+    }
+
+    fn stop_ghost_screen(&mut self) {
+        if let Some(network) = &self.network {
+            self.screens.stop_ghost(network.client.clone());
+        }
+    }
+
+    fn use_screens(
+        &mut self,
+        action: impl FnOnce(&mut Screens, Access) -> Result<(), &'static str>,
+    ) {
+        let result = match &self.account {
+            Some(account) => action(
+                &mut self.screens,
+                Access {
+                    server_url: account.server_url.clone(),
+                    token: account.token.clone(),
+                },
+            ),
+            None => Err("Entre em uma conta antes de usar o compartilhamento de tela"),
+        };
+        if let Err(message) = result {
+            self.toast(ToastLevel::Error, message);
+        }
+    }
+
+    fn watch_screen(&mut self, user_id: &str) {
+        let person = self.participants.iter().find(|p| p.user_id == user_id);
+        let Some(person) = person.cloned() else {
+            return self.toast(ToastLevel::Error, "Esta pessoa não está mais na sala");
+        };
+        self.use_screens(|screens, access| screens.watch(access, &person));
+    }
+
+    fn on_screen(&mut self, report: Report) {
+        match self.screens.on_report(report) {
+            None => {}
+            Some(Outcome::Sources(Ok(sources))) => {
+                self.broadcast(&IpcEvent::ScreenSourcesLoaded(sources));
+            }
+            Some(Outcome::Sources(Err(message))) => {
+                self.broadcast(&IpcEvent::ScreenSourcesFailed { message });
+            }
+            Some(Outcome::Info(message)) => self.toast(ToastLevel::Info, message),
+            Some(Outcome::Problem(message)) => self.toast(ToastLevel::Error, message),
         }
     }
 
@@ -1017,7 +1237,7 @@ impl App {
                 own_speaking,
                 peers,
             } => {
-                let own_id = self.account.as_ref().map(|a| a.user_id.clone());
+                let own_id = self.account.as_ref().map(|a| a.profile.user_id.clone());
                 let mut levels = vec![SpeakingLevel {
                     user_id: own_id.unwrap_or_default(),
                     level: own_level,
@@ -1133,6 +1353,12 @@ impl App {
 
     // ----- Chat -----
 
+    /// Rascunho e leitura pertencem à conta.
+    fn reset_chat_state(&mut self) {
+        self.chat = ChatState::default();
+        self.save_chat_state();
+    }
+
     fn save_chat_state(&mut self) {
         if let Err(error) = self.storage.save_chat_state(&self.chat) {
             tracing::error!(%error, "estado do chat não gravado");
@@ -1140,7 +1366,7 @@ impl App {
     }
 
     fn unread_count(&self) -> u32 {
-        let own = self.account.as_ref().map(|a| a.user_id.as_str());
+        let own = self.account.as_ref().map(|a| a.profile.user_id.as_str());
         self.messages
             .iter()
             .filter(|m| {
@@ -1260,34 +1486,20 @@ impl App {
         });
     }
 
-    fn fetch_media(&mut self, media_id: String) {
+    /// Avatares dividem o cache e a resposta com as imagens do chat.
+    fn fetch_media(&mut self, media_id: String, avatar: bool) {
         if self.network.is_none() || !self.in_flight.insert(media_id.clone()) {
             // Já em andamento: o resultado vai para todos os clientes.
             return;
         }
         let cache = self.cache.clone();
         self.with_client(async move |client| {
-            let result = fetch_into_cache(&client, cache, &media_id).await;
+            let result = fetch_into_cache(&client, cache, &media_id, avatar).await;
             TaskResult::Media { media_id, result }
         });
     }
 
     // ----- Administração -----
-
-    fn create_invite(&mut self, ttl_seconds: u64) {
-        let Some(server_url) = self.account.as_ref().map(|a| a.server_url.clone()) else {
-            return self.error("entre em uma conta primeiro");
-        };
-        self.with_client(async move |client| {
-            let create = async {
-                let invite = client.create_invite(ttl_seconds).await.map_err(friendly)?;
-                let token = encode_invite(&server_url, invite.code.expose())
-                    .map_err(|error| error.to_string())?;
-                Ok((Sensitive(token), invite.expires_at))
-            };
-            TaskResult::Invite(create.await)
-        });
-    }
 
     fn list_users(&mut self) {
         self.with_client(async move |client| {
@@ -1326,6 +1538,10 @@ impl App {
         if self.update_busy() {
             return;
         }
+        if self.login.is_some() {
+            return self.error("conclua ou cancele o login antes de atualizar");
+        }
+        self.unattended = false;
         self.set_update_phase(UpdatePhase::Downloading);
         let (repo, version) = (self.settings.update_repo.clone(), self.version.clone());
         self.spawn(async move {
@@ -1354,18 +1570,25 @@ impl App {
             Ok(Some(version)) => {
                 self.update.available_version = Some(version.to_string());
                 self.set_update_phase(UpdatePhase::Available);
-                // Sozinho, só com a janela aberta (o instalador a reabre) e sem
-                // derrubar uma chamada. Se esta versão já foi tentada e não
-                // vingou, insistir entraria em laço: fica o botão.
-                if self.auto_update
-                    && !self.clients.is_empty()
-                    && !self.voice.in_voice
-                    && self.storage.update_attempt() != self.update.available_version
-                {
-                    self.apply_update();
-                }
+                self.auto_apply_update();
             }
             Err(error) => self.update_failed(&error),
+        }
+    }
+
+    /// Sozinho, só com a janela aberta (o instalador a reabre) e sem derrubar
+    /// uma chamada nem um login. Se esta versão já foi tentada e não vingou,
+    /// insistir entraria em laço: fica o botão.
+    fn auto_apply_update(&mut self) {
+        if self.auto_update
+            && self.update.phase == UpdatePhase::Available
+            && !self.clients.is_empty()
+            && !self.voice.in_voice
+            && self.login.is_none()
+            && self.storage.update_attempt() != self.update.available_version
+        {
+            self.apply_update();
+            self.unattended = true;
         }
     }
 
@@ -1374,6 +1597,11 @@ impl App {
             Ok(None) => self.up_to_date(),
             Ok(Some((version, installer))) => {
                 let version = version.to_string();
+                if self.unattended && self.voice.in_voice {
+                    // A chamada começou durante o download: fica para a saída dela.
+                    self.update.available_version = Some(version);
+                    return self.set_update_phase(UpdatePhase::Available);
+                }
                 if let Err(error) = self.storage.save_update_attempt(&version) {
                     return self.update_failed(&error.into());
                 }
@@ -1392,14 +1620,14 @@ impl App {
 
     // ----- Tasks -----
 
-    fn spawn(&mut self, work: impl Future<Output = TaskResult> + Send + 'static) {
+    fn spawn(&mut self, work: impl Future<Output = TaskResult> + Send + 'static) -> AbortHandle {
         let epoch = self.epoch;
         self.tasks.spawn(async move {
             Done {
                 epoch,
                 result: work.await,
             }
-        });
+        })
     }
 
     fn spawn_blocking(&mut self, work: impl FnOnce() -> TaskResult + Send + 'static) {
@@ -1429,6 +1657,7 @@ impl App {
         let global = matches!(
             result,
             TaskResult::Login { .. }
+                | TaskResult::SessionEnded(_)
                 | TaskResult::Devices(_)
                 | TaskResult::UpdateChecked(_)
                 | TaskResult::UpdateDownloaded(_)
@@ -1438,22 +1667,26 @@ impl App {
         }
         match result {
             TaskResult::Login {
+                attempt,
                 server_url,
-                display_name,
-                is_admin,
                 result,
-            } => {
-                self.logging_in = false;
-                match result {
-                    Ok(credentials) => self.finish_login(StoredCredentials {
-                        server_url,
-                        user_id: credentials.user_id,
-                        display_name,
-                        is_admin,
-                        token: credentials.token.expose().to_owned(),
-                    }),
-                    Err(message) => self.error(message),
+            } => self.on_login(attempt, server_url, result),
+            TaskResult::SessionEnded(true) => {}
+            TaskResult::SessionEnded(false) => self.toast(
+                ToastLevel::Warning,
+                "Você saiu neste computador, mas a sessão não pôde ser encerrada no servidor",
+            ),
+            TaskResult::Profile(Ok(profile)) => {
+                if self.set_profile(profile) {
+                    self.broadcast_snapshot();
                 }
+            }
+            // Ninguém pediu: vale o perfil salvo até a próxima conexão.
+            TaskResult::Profile(Err(error)) => tracing::warn!(%error, "perfil não lido"),
+            TaskResult::ProfileChanged(Ok(profile), message) => {
+                self.set_profile(profile);
+                self.broadcast_snapshot();
+                self.toast(ToastLevel::Success, message);
             }
             TaskResult::LatestMessages(Ok(page)) => self.merge_latest(page),
             TaskResult::OlderMessages(Ok(page)) => self.broadcast(&IpcEvent::MessagesLoaded {
@@ -1476,15 +1709,13 @@ impl App {
                     Err(message) => IpcEvent::MediaError { media_id, message },
                 });
             }
-            TaskResult::Invite(Ok((invite_token, expires_at))) => {
-                self.broadcast(&IpcEvent::AdminInviteCreated {
-                    invite_token,
-                    expires_at,
-                });
-            }
             TaskResult::Users(Ok(users)) => self.broadcast(&IpcEvent::AdminUsersLoaded(users)),
             TaskResult::Revoked(Ok(())) => {
                 self.toast(ToastLevel::Success, "Acesso revogado");
+                self.list_users();
+            }
+            TaskResult::Restored(Ok(())) => {
+                self.toast(ToastLevel::Success, "Acesso restaurado");
                 self.list_users();
             }
             TaskResult::Devices(Ok(devices)) => {
@@ -1500,9 +1731,10 @@ impl App {
                 result: Err(message),
                 ..
             }
-            | TaskResult::Invite(Err(message))
+            | TaskResult::ProfileChanged(Err(message), _)
             | TaskResult::Users(Err(message))
             | TaskResult::Revoked(Err(message))
+            | TaskResult::Restored(Err(message))
             | TaskResult::Devices(Err(message)) => self.error(message),
         }
     }
@@ -1541,16 +1773,45 @@ async fn upload_image(
         .map_err(friendly)
 }
 
+async fn upload_avatar(client: &SfuClient, path: String) -> Result<SelfProfile, String> {
+    let image = blocking(move || media::prepare_avatar(&PathBuf::from(path))).await?;
+    client
+        .upload_avatar(image.jpeg, media::UPLOAD_MIME, image.width, image.height)
+        .await
+        .map_err(friendly)
+}
+
+/// Encerra a sessão no servidor. Devolve se ela não vale mais.
+async fn end_session(server_url: String, token: Secret) -> bool {
+    let Ok(client) = SfuClient::new(&server_url, Some(token)) else {
+        return false;
+    };
+    match client.logout().await {
+        Ok(()) => true,
+        Err(error) if error.is_unauthorized() => true, // já tinha terminado
+        Err(error) => {
+            tracing::warn!(%error, "sessão não encerrada no servidor");
+            false
+        }
+    }
+}
+
 async fn fetch_into_cache(
     client: &SfuClient,
     cache: MediaCache,
     media_id: &str,
+    avatar: bool,
 ) -> Result<CachedMedia, String> {
     let (lookup, id) = (cache.clone(), media_id.to_owned());
     if let Some(hit) = blocking(move || lookup.get(&id)).await? {
         return Ok(hit);
     }
-    let media = client.download_media(media_id).await.map_err(friendly)?;
+    let media = if avatar {
+        client.download_avatar(media_id).await
+    } else {
+        client.download_media(media_id).await
+    }
+    .map_err(friendly)?;
     let id = media_id.to_owned();
     blocking(move || cache.insert(&id, &media)).await
 }
@@ -1566,11 +1827,11 @@ fn friendly(error: ApiError) -> String {
     match code.as_str() {
         "unauthorized" => "acesso recusado pelo servidor",
         "forbidden" => "você não tem permissão para isso",
-        "invalid_invite" => "convite desconhecido",
-        "invite_already_used" => "este convite já foi usado",
-        "invite_expired" => "este convite venceu",
-        "already_bootstrapped" => "este servidor já tem um administrador",
-        "bootstrap_disabled" => "a criação do administrador está desativada no servidor",
+        "revoked" => "seu acesso a este servidor foi revogado",
+        // O tamanho já foi conferido antes do envio.
+        "invalid_display_name" => "o nome tem caracteres não permitidos",
+        "invalid_bio" => "a bio tem caracteres não permitidos",
+        "cannot_revoke_admin" => "não é possível revogar um administrador",
         "message_not_found" => "a mensagem não existe mais",
         "message_too_long" => "a mensagem é longa demais",
         "invalid_reply_to" => "a mensagem respondida não existe",
@@ -1579,4 +1840,96 @@ fn friendly(error: ApiError) -> String {
         _ => return error.to_string(),
     }
     .to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::voice_bridge::AudioSettings;
+
+    /// Sem rede, sem som e com uma interface conectada.
+    fn app(storage: Storage) -> (App, mpsc::Receiver<Frame>) {
+        let (voice_tx, _) = mpsc::unbounded_channel();
+        let settings = AudioSettings::from(&UserSettings::default());
+        let engine = AudioEngine::start(AudioBackend::Null, settings, voice_tx.clone()).unwrap();
+        let launcher = Launcher::installed(storage.root()).unwrap();
+        let screens = Screens::new(launcher, mpsc::unbounded_channel().0);
+        let mut app = App {
+            cache: MediaCache::new(storage.media_cache_dir()),
+            chat: storage.load_chat_state(),
+            storage,
+            version: Version::new(1, 0, 0),
+            engine,
+            voice_tx,
+            hotkeys: None,
+            tray: None,
+            notifier: None,
+            clients: HashMap::new(),
+            network: None,
+            account: None,
+            epoch: 0,
+            login: None,
+            login_attempts: 0,
+            browser: |_| Ok(()),
+            connection: ConnectionState::LoggedOut,
+            participants: Vec::new(),
+            voice: LocalVoiceState::default(),
+            screens,
+            screen: LocalScreenState::default(),
+            settings: UserSettings {
+                update_repo: String::new(),
+                ..UserSettings::default()
+            },
+            settings_dirty_at: None,
+            devices: AudioDeviceList::default(),
+            messages: Vec::new(),
+            has_more: false,
+            next_before_seq: None,
+            update: UpdateInfo::default(),
+            auto_update: true,
+            unattended: false,
+            installer: None,
+            in_flight: InFlight::new(),
+            peer_stats: Vec::new(),
+            meter: ResourceMeter::new().unwrap(),
+            last_tx: (Instant::now(), 0),
+            ui_launched_at: None,
+            tasks: JoinSet::new(),
+            exit: None,
+        };
+        let (frames, events) = mpsc::channel(64);
+        let client = Client {
+            pid: 0,
+            frames,
+            focused: false,
+        };
+        app.clients.insert(1, client);
+        (app, events)
+    }
+
+    #[tokio::test]
+    async fn an_unattended_update_waits_for_the_call_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _events) = app(Storage::at(dir.path().join("dados")).unwrap());
+        let downloaded = || Ok(Some((Version::new(2, 0, 0), PathBuf::from("setup.exe"))));
+        app.on_update_checked(Ok(Some(Version::new(2, 0, 0))));
+        assert_eq!(app.update.phase, UpdatePhase::Downloading);
+
+        app.voice.in_voice = true;
+        app.on_update_downloaded(downloaded());
+        assert_eq!(app.update.phase, UpdatePhase::Available);
+        assert!(app.installer.is_none());
+
+        // Sem rede, o estado recalculado é fora da chamada.
+        app.refresh_voice_state();
+        assert_eq!(app.update.phase, UpdatePhase::Downloading);
+
+        // Pelo botão, a chamada não segura nada.
+        app.update.phase = UpdatePhase::Available;
+        app.voice.in_voice = true;
+        app.apply_update();
+        app.on_update_downloaded(downloaded());
+        assert_eq!(app.update.phase, UpdatePhase::Restarting);
+        assert!(app.installer.is_some());
+    }
 }

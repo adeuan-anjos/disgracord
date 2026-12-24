@@ -1,4 +1,4 @@
-//! Imagens do chat: recompressão antes do envio e cache local do que é baixado.
+//! Imagens do chat e avatares: recompressão antes do envio e cache local do que é baixado.
 
 use std::collections::HashSet;
 use std::fs::File;
@@ -6,7 +6,7 @@ use std::io::{self, Cursor};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use disgracord_net::sfu_client::{DownloadedMedia, MAX_MEDIA_BYTES};
+use disgracord_net::sfu_client::{DownloadedMedia, MAX_AVATAR_BYTES, MAX_MEDIA_BYTES};
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, Rgb, RgbImage};
@@ -15,8 +15,10 @@ use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, Rgb, R
 const MAX_DIMENSION: u32 = 8192;
 /// Lado máximo do que é enviado.
 const MAX_UPLOAD_SIDE: u32 = 2560;
+/// Lado máximo de um avatar.
+const AVATAR_SIDE: u32 = 512;
 const JPEG_QUALITY: u8 = 90;
-/// Só usadas se a imagem ainda passar de [`MAX_MEDIA_BYTES`] (ex.: ruído puro).
+/// Só usadas se a imagem ainda passar do limite de bytes (ex.: ruído puro).
 const FALLBACK_QUALITIES: [u8; 2] = [75, 50];
 /// Um PNG 8192×8192 legítimo não passa disto.
 const MAX_SOURCE_BYTES: u64 = 300 * 1024 * 1024;
@@ -60,14 +62,49 @@ pub struct PreparedImage {
 pub const UPLOAD_MIME: &str = "image/jpeg";
 
 pub fn prepare_file(path: &Path) -> Result<PreparedImage, MediaError> {
+    prepare_bytes(&read_source(path)?)
+}
+
+/// Reduz se preciso e recomprime. Pesado: rode fora do runtime.
+pub fn prepare_bytes(source: &[u8]) -> Result<PreparedImage, MediaError> {
+    let mut rgb = flatten(decode(source)?);
+    let (width, height) = rgb.dimensions();
+    if width.max(height) > MAX_UPLOAD_SIDE {
+        let scale = f64::from(MAX_UPLOAD_SIDE) / f64::from(width.max(height));
+        let side = |value: u32| ((f64::from(value) * scale).round() as u32).max(1);
+        rgb = image::imageops::resize(&rgb, side(width), side(height), FilterType::CatmullRom);
+    }
+    compress(&rgb, MAX_MEDIA_BYTES)
+}
+
+/// O quadrado central da imagem, reduzido se preciso. Também pesado.
+pub fn prepare_avatar(path: &Path) -> Result<PreparedImage, MediaError> {
+    avatar_from_bytes(&read_source(path)?)
+}
+
+fn avatar_from_bytes(source: &[u8]) -> Result<PreparedImage, MediaError> {
+    let image = decode(source)?;
+    let side = image.width().min(image.height());
+    let (x, y) = ((image.width() - side) / 2, (image.height() - side) / 2);
+    let square = image.crop_imm(x, y, side, side);
+    // A original pode ter centenas de MB: sai antes da conversão.
+    drop(image);
+    let mut rgb = flatten(square);
+    if side > AVATAR_SIDE {
+        rgb = image::imageops::resize(&rgb, AVATAR_SIDE, AVATAR_SIDE, FilterType::CatmullRom);
+    }
+    compress(&rgb, MAX_AVATAR_BYTES)
+}
+
+fn read_source(path: &Path) -> Result<Vec<u8>, MediaError> {
     if std::fs::metadata(path)?.len() > MAX_SOURCE_BYTES {
         return Err(MediaError::FileTooLarge);
     }
-    prepare_bytes(&std::fs::read(path)?)
+    Ok(std::fs::read(path)?)
 }
 
-/// Decodifica, reduz se preciso e recomprime. Pesado: rode fora do runtime.
-pub fn prepare_bytes(source: &[u8]) -> Result<PreparedImage, MediaError> {
+/// Decodifica com limites e já na orientação certa.
+fn decode(source: &[u8]) -> Result<DynamicImage, MediaError> {
     let (format, ..) = probe(source)?;
     let mut reader = ImageReader::with_format(Cursor::new(source), format);
     let mut limits = Limits::default();
@@ -80,23 +117,18 @@ pub fn prepare_bytes(source: &[u8]) -> Result<PreparedImage, MediaError> {
     let orientation = decoder.orientation()?;
     let mut image = DynamicImage::from_decoder(decoder)?;
     image.apply_orientation(orientation);
+    Ok(image)
+}
 
-    let mut rgb = flatten(image);
-    let (width, height) = rgb.dimensions();
-    if width.max(height) > MAX_UPLOAD_SIDE {
-        let scale = f64::from(MAX_UPLOAD_SIDE) / f64::from(width.max(height));
-        let side = |value: u32| ((f64::from(value) * scale).round() as u32).max(1);
-        rgb = image::imageops::resize(&rgb, side(width), side(height), FilterType::CatmullRom);
-    }
-
-    let mut jpeg = encode_jpeg(&rgb, JPEG_QUALITY)?;
+fn compress(rgb: &RgbImage, limit: usize) -> Result<PreparedImage, MediaError> {
+    let mut jpeg = encode_jpeg(rgb, JPEG_QUALITY)?;
     for quality in FALLBACK_QUALITIES {
-        if jpeg.len() <= MAX_MEDIA_BYTES {
+        if jpeg.len() <= limit {
             break;
         }
-        jpeg = encode_jpeg(&rgb, quality)?;
+        jpeg = encode_jpeg(rgb, quality)?;
     }
-    if jpeg.len() > MAX_MEDIA_BYTES {
+    if jpeg.len() > limit {
         return Err(MediaError::FileTooLarge);
     }
     Ok(PreparedImage {
@@ -315,9 +347,9 @@ mod tests {
         assert_eq!((prepared.width, prepared.height), (1921, 333));
     }
 
-    #[test]
-    fn exif_is_removed_but_its_rotation_is_applied() {
-        let plain = encode_jpeg(&screenshot(64, 32), 90).unwrap();
+    /// A imagem com EXIF que pede para girar 90°.
+    fn rotated_jpeg(image: &RgbImage) -> Vec<u8> {
+        let plain = encode_jpeg(image, 90).unwrap();
         // APP1 com Orientation = 6 (girar 90°) e um texto que faria as vezes do GPS.
         let mut exif =
             b"Exif\0\0MM\0\x2A\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0".to_vec();
@@ -327,8 +359,33 @@ mod tests {
         source.extend_from_slice(&((exif.len() + 2) as u16).to_be_bytes());
         source.extend_from_slice(&exif);
         source.extend_from_slice(&plain[2..]);
+        source
+    }
 
-        let prepared = prepare_bytes(&source).unwrap();
+    #[test]
+    fn avatars_are_the_upright_center_square() {
+        // Deitada: vermelho, verde, azul. Em pé, o verde continua no meio.
+        let image = RgbImage::from_fn(2100, 700, |x, _| {
+            let mut color = [0; 3];
+            color[(x / 700) as usize] = 255;
+            Rgb(color)
+        });
+        let avatar = avatar_from_bytes(&rotated_jpeg(&image)).unwrap();
+        assert_eq!((avatar.width, avatar.height), (512, 512));
+        assert!(avatar.jpeg.len() <= MAX_AVATAR_BYTES);
+        let decoded = image::load_from_memory(&avatar.jpeg).unwrap().into_rgb8();
+        for (x, y) in [(20, 20), (256, 256), (490, 490)] {
+            let [r, g, b] = decoded.get_pixel(x, y).0;
+            assert!(g > 200 && r < 60 && b < 60, "({x}, {y}): {r} {g} {b}");
+        }
+        // Fotos pequenas não são ampliadas.
+        let small = avatar_from_bytes(&rotated_jpeg(&screenshot(64, 32))).unwrap();
+        assert_eq!((small.width, small.height), (32, 32));
+    }
+
+    #[test]
+    fn exif_is_removed_but_its_rotation_is_applied() {
+        let prepared = prepare_bytes(&rotated_jpeg(&screenshot(64, 32))).unwrap();
         assert_eq!((prepared.width, prepared.height), (32, 64));
         assert!(metadata_markers(&prepared.jpeg).is_empty());
         assert!(!prepared.jpeg.windows(11).any(|w| w == b"GPS-SECRETO"));

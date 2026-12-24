@@ -67,7 +67,7 @@ pub enum SessionError {
 /// (`generation` antes de `ufrag`) e ignora em silêncio a linha que foge dela. O
 /// SFU da Cloudflare envia `ufrag ... generation 0`, o que deixava o ICE sem
 /// nenhum candidato remoto. O `ufrag` pode sair: vale o `a=ice-ufrag` do SDP.
-fn normalize_candidates(sdp: &str) -> String {
+pub(crate) fn normalize_candidates(sdp: &str) -> String {
     /// foundation, component, transporte, prioridade, IP, porta, `typ` e tipo.
     const FIXED_FIELDS: usize = 8;
 
@@ -470,6 +470,8 @@ pub enum SessionEvent {
     Connected,
     /// A sessão não se recupera sozinha: destrua e crie outra.
     NeedsReconnect(String),
+    /// A rede caiu; a sessão precisa ser recriada.
+    IceDisconnected,
 }
 
 pub struct RtcSession {
@@ -632,7 +634,7 @@ impl RtcSession {
                 .ice_down_since
                 .is_some_and(|since| now >= since + DISCONNECT_GRACE)
             {
-                return Some(SessionEvent::NeedsReconnect("ICE desconectado".into()));
+                return Some(SessionEvent::IceDisconnected);
             }
         } else if now >= self.connect_deadline {
             return Some(SessionEvent::NeedsReconnect(

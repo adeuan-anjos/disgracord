@@ -4,6 +4,7 @@
 //! - [`signaling`]: WebSocket de presença, com reconexão independente da mídia.
 //! - [`negotiation`]: fila serial de renegociação (lógica pura).
 //! - [`rtp`]: relógio de envio Opus/DTX e classificação de recepção (lógica pura).
+//! - [`screen`]: publicação e recepção do vídeo do compartilhamento de tela.
 //! - [`rtc_session`]: uma sessão WebRTC (socket UDP + `str0m`).
 //! - [`voice_client`]: junta tudo em uma chamada resistente a quedas.
 
@@ -15,6 +16,7 @@ use std::time::Instant;
 pub mod negotiation;
 pub mod rtc_session;
 pub mod rtp;
+pub mod screen;
 pub mod sfu_client;
 pub mod signaling;
 pub mod voice_client;

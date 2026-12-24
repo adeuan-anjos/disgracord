@@ -182,12 +182,13 @@ try {
     $env:CL = (@($savedCl) + $trim | Where-Object { $_ }) -join ' '
 
     # Pasta separada: estas flags invalidariam o cache do desenvolvimento.
-    Invoke-Native cargo @('build', '--release', '--locked', '-p', 'disgracord-daemon', '--target-dir', 'target\dist')
+    Invoke-Native cargo @('build', '--release', '--locked', '-p', 'disgracord-daemon', '-p', 'disgracord-screen', '--target-dir', 'target\dist')
     Invoke-Native cargo @('build', '--release', '--locked', '--manifest-path', $UiManifest, '--target-dir', 'target\dist-ui')
     $daemonExe = Join-Path $Root 'target\dist\release\disgracord-daemon.exe'
+    $screenExe = Join-Path $Root 'target\dist\release\disgracord-screen.exe'
     $uiExe = Join-Path $Root 'target\dist-ui\release\disgracord.exe'
 
-    foreach ($exe in @($daemonExe, $uiExe)) {
+    foreach ($exe in @($daemonExe, $screenExe, $uiExe)) {
         Assert-NoLocalPath $exe @($Root, $userHome, $cargoHome)
     }
 
@@ -198,7 +199,7 @@ try {
         $old = Join-Path $Dist $name
         if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old }
     }
-    Invoke-Native (Get-InnoCompiler) @('/Qp', "/DAppVersion=$Version", "/DDaemonExe=$daemonExe", "/DUiExe=$uiExe", "/DOutputDir=$Dist", (Join-Path $Root 'installer\disgracord.iss'))
+    Invoke-Native (Get-InnoCompiler) @('/Qp', "/DAppVersion=$Version", "/DDaemonExe=$daemonExe", "/DUiExe=$uiExe", "/DScreenExe=$screenExe", "/DOutputDir=$Dist", (Join-Path $Root 'installer\disgracord.iss'))
     $assets = @($Package)
 
     if ($SigningKey) {

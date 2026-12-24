@@ -6,14 +6,13 @@
 //! trafegam [`IpcCommand`] em um sentido e [`IpcEvent`] no outro.
 
 use std::collections::BTreeMap;
-use std::fmt;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::{AdminUser, ChatMessage, ParticipantState};
+use crate::{AdminUser, ChatMessage, ParticipantState, Role};
 
-pub const IPC_PROTOCOL_VERSION: u32 = 2;
+pub const IPC_PROTOCOL_VERSION: u32 = 3;
 /// Tamanho máximo do JSON de um frame.
 pub const MAX_IPC_FRAME: usize = 4 * 1024 * 1024;
 /// Maior PNG que cabe em `SendMessage::image_rgba_png` (vai em base64). Acima
@@ -55,23 +54,6 @@ pub fn decode_frame<T: DeserializeOwned>(payload: &[u8]) -> Result<T, FrameError
     Ok(serde_json::from_slice(payload)?)
 }
 
-/// Texto sensível: igual a uma string no JSON, censurado em `Debug`.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct Sensitive(pub String);
-
-impl fmt::Debug for Sensitive {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("***")
-    }
-}
-
-impl From<String> for Sensitive {
-    fn from(value: String) -> Self {
-        Self(value)
-    }
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct IpcHello {
     pub ipc_version: u32,
@@ -95,17 +77,25 @@ pub struct IpcVersionMismatch {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum IpcCommand {
-    Bootstrap {
+    /// Abre o navegador para entrar com o Google. Substitui um login em andamento.
+    LoginWithGoogle {
         server_url: String,
-        bootstrap_secret: Sensitive,
-        display_name: String,
     },
-    RedeemInvite {
-        invite_token: Sensitive,
-        display_name: String,
-    },
-    /// Apaga a credencial local e desconecta.
+    CancelLogin,
+    /// Encerra a sessão no servidor, apaga a credencial local e desconecta.
     Logout,
+    UpdateProfile {
+        display_name: String,
+        bio: String,
+    },
+    SetAvatar {
+        image_path: String,
+    },
+    RemoveAvatar,
+    /// A resposta é um `MediaReady` ou `MediaError` com o mesmo id.
+    FetchAvatar {
+        avatar_id: String,
+    },
     JoinVoice,
     LeaveVoice,
     SetMuted(bool),
@@ -157,11 +147,25 @@ pub enum IpcCommand {
     MarkChatRead {
         last_seq: i64,
     },
-    AdminCreateInvite {
-        ttl_seconds: u64,
-    },
     AdminListUsers,
     AdminRevokeUser {
+        user_id: String,
+    },
+    AdminRestoreUser {
+        user_id: String,
+    },
+    /// A resposta é `ScreenSourcesLoaded` ou `ScreenSourcesFailed`.
+    ListScreenSources,
+    /// Exige estar na chamada. Substitui o compartilhamento em andamento.
+    StartScreenShare {
+        source_id: String,
+    },
+    StopScreenShare,
+    /// Abre uma janela com a tela da pessoa. Exige estar na chamada.
+    WatchScreen {
+        user_id: String,
+    },
+    StopWatching {
         user_id: String,
     },
     CheckForUpdate,
@@ -191,6 +195,7 @@ pub enum IpcEvent {
     MessageDeleted {
         id: String,
     },
+    /// Imagem do chat ou avatar disponível em disco.
     MediaReady {
         media_id: String,
         local_path: String,
@@ -202,15 +207,17 @@ pub enum IpcEvent {
         message: String,
     },
     DevicesUpdated(AudioDeviceList),
-    AdminInviteCreated {
-        invite_token: Sensitive,
-        /// Epoch em milissegundos.
-        expires_at: u64,
-    },
     AdminUsersLoaded(Vec<AdminUser>),
+    /// Só aqui, e não no snapshot: envelhece em segundos e pesa megabytes.
+    ScreenSourcesLoaded(Vec<ScreenSource>),
+    ScreenSourcesFailed {
+        message: String,
+    },
+    ScreenStateChanged(LocalScreenState),
     UpdateStatus(UpdateInfo),
     Toast {
         level: ToastLevel,
+        /// Uma segunda linha, se houver, detalha a primeira.
         message: String,
     },
     Error {
@@ -225,9 +232,13 @@ pub enum IpcEvent {
 pub struct DaemonSnapshot {
     /// `None`: mostrar a tela de entrada.
     pub account: Option<AccountInfo>,
+    /// Esperando a pessoa concluir o login no navegador.
+    pub login_in_progress: bool,
     pub connection: ConnectionState,
     pub participants: Vec<ParticipantState>,
     pub voice: LocalVoiceState,
+    #[serde(default)]
+    pub screen: LocalScreenState,
     pub settings: UserSettings,
     pub devices: AudioDeviceList,
     /// Mensagens mais recentes, da mais antiga para a mais nova.
@@ -245,7 +256,9 @@ pub struct AccountInfo {
     pub server_url: String,
     pub user_id: String,
     pub display_name: String,
-    pub is_admin: bool,
+    pub bio: String,
+    pub avatar_id: Option<String>,
+    pub role: Role,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -272,6 +285,82 @@ pub struct LocalVoiceState {
     /// Há tecla de falar configurada: só transmite com ela pressionada.
     pub push_to_talk: bool,
     pub mic_test: bool,
+}
+
+/// Telas enviadas e recebidas por este computador.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalScreenState {
+    pub share: ScreenShareStatus,
+    pub watching: Vec<WatchedScreen>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ScreenShareStatus {
+    #[default]
+    Stopped,
+    /// Também durante uma reconexão. `problem` explica por que ainda não
+    /// conectou.
+    Starting {
+        problem: Option<String>,
+    },
+    Live {
+        fps: u32,
+        kbps: u32,
+    },
+    /// Fica até a próxima tentativa ou até sair da chamada.
+    Failed {
+        message: String,
+    },
+}
+
+impl ScreenShareStatus {
+    pub fn is_active(&self) -> bool {
+        matches!(self, Self::Starting { .. } | Self::Live { .. })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchedScreen {
+    pub user_id: String,
+    /// Recebendo imagem; falso enquanto conecta.
+    pub live: bool,
+    /// A conexão deste computador não comporta o vídeo.
+    pub overloaded: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScreenSourceKind {
+    Monitor,
+    Window,
+}
+
+/// Monitor ou janela que pode ser compartilhado.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenSource {
+    pub id: String,
+    pub kind: ScreenSourceKind,
+    pub title: String,
+    /// Nome do programa; vazio para monitores.
+    pub app: String,
+    pub width: u32,
+    pub height: u32,
+    pub primary: bool,
+    /// Só há imagem depois de a janela ser restaurada.
+    pub minimized: bool,
+    /// JPEG em base64.
+    pub thumbnail: Option<String>,
+}
+
+/// O título de uma janela é dado pessoal e não pode chegar a um log.
+impl std::fmt::Debug for ScreenSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScreenSource")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -319,7 +408,7 @@ pub struct AudioDevice {
     pub is_likely_bluetooth_handsfree: bool,
 }
 
-/// Identidade dos dois executáveis para o Windows (`AppUserModelID`). O
+/// Identidade dos executáveis para o Windows (`AppUserModelID`). O
 /// instalador põe a mesma nos atalhos.
 pub const APP_ID: &str = "Disgracord.Desktop";
 
@@ -330,6 +419,8 @@ pub const DEFAULT_UPDATE_REPO: &str = "adeuan-anjos/disgracord";
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UserSettings {
+    /// Último servidor usado, para preencher a tela de entrada.
+    pub last_server: Option<String>,
     pub input_device: Option<String>,
     pub output_device: Option<String>,
     pub noise_suppression: bool,
@@ -351,6 +442,7 @@ pub struct UserSettings {
 impl Default for UserSettings {
     fn default() -> Self {
         Self {
+            last_server: None,
             input_device: None,
             output_device: None,
             noise_suppression: true,
@@ -487,18 +579,17 @@ mod tests {
     }
 
     #[test]
-    fn debug_hides_secrets() {
-        let command = IpcCommand::Bootstrap {
-            server_url: "https://voz.example".into(),
-            bootstrap_secret: "valor-sensivel".to_owned().into(),
-            display_name: "Ana".into(),
-        };
-        assert!(!format!("{command:?}").contains("valor-sensivel"));
-        assert!(
-            serde_json::to_string(&command)
-                .unwrap()
-                .contains(r#""bootstrap_secret":"valor-sensivel""#)
-        );
+    fn snapshots_without_screen_still_load() {
+        let mut json = serde_json::to_value(DaemonSnapshot::default()).unwrap();
+        json.as_object_mut().unwrap().remove("screen");
+        json["participants"] = serde_json::json!([{
+            "user_id": "u_1", "display_name": "Ana", "bio": "", "avatar_id": null,
+            "role": "user", "online": true, "in_voice": true, "muted": false,
+            "deafened": false, "sfu_session_id": null, "track_name": null,
+        }]);
+        let snapshot: DaemonSnapshot = serde_json::from_value(json).unwrap();
+        assert_eq!(snapshot.participants[0].screen, None);
+        assert_eq!(snapshot.screen, LocalScreenState::default());
     }
 
     #[test]

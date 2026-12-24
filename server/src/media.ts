@@ -1,44 +1,17 @@
 import { randomBase64Url } from "./crypto.ts";
+import { readBodyLimited } from "./http.ts";
 import type { Env, MediaUpload } from "./room_do.ts";
 
 const MAX_MEDIA_BYTES = 8 * 1024 * 1024;
-const MAX_DIMENSION = 8192;
+const MAX_AVATAR_BYTES = 1024 * 1024;
+const MAX_MEDIA_DIMENSION = 8192;
+/** Aparece sempre pequeno: um maior só gastaria memória de quem o decodifica. */
+const MAX_AVATAR_DIMENSION = 1024;
 const MEDIA_ID_PATTERN = /^[A-Za-z0-9_-]{16,32}$/;
 
 interface Dimensions {
   width: number;
   height: number;
-}
-
-/** Lê o corpo contando os bytes reais; `null` se passar de `maxBytes`. */
-export async function readBodyLimited(
-  request: Request,
-  maxBytes: number,
-): Promise<Uint8Array | null> {
-  if (Number(request.headers.get("content-length") ?? "0") > maxBytes) return null;
-  if (!request.body) return new Uint8Array(0);
-
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  const reader = (request.body as ReadableStream<Uint8Array>).getReader();
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > maxBytes) {
-      await reader.cancel();
-      return null;
-    }
-    chunks.push(value);
-  }
-
-  const out = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    out.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return out;
 }
 
 function hasBytes(data: Uint8Array, offset: number, expected: number[]): boolean {
@@ -104,11 +77,55 @@ const IMAGE_READERS: Record<string, (data: Uint8Array, view: DataView) => Dimens
   "image/webp": webpDimensions,
 };
 
-function declaredDimension(request: Request, url: URL, name: "width" | "height"): number | null {
+function declaredDimension(
+  request: Request,
+  url: URL,
+  name: "width" | "height",
+  max: number,
+): number | null {
   const raw = request.headers.get(`X-Media-${name}`) ?? url.searchParams.get(name) ?? "";
   if (!/^\d{1,4}$/.test(raw)) return null;
   const value = Number(raw);
-  return value >= 1 && value <= MAX_DIMENSION ? value : null;
+  return value >= 1 && value <= max ? value : null;
+}
+
+interface UploadedImage {
+  data: Uint8Array;
+  mime: string;
+  width: number;
+  height: number;
+}
+
+/** Lê e valida a imagem do corpo; devolve a resposta de erro se algo não conferir. */
+async function readImage(
+  request: Request,
+  url: URL,
+  maxBytes: number,
+  maxDimension: number,
+): Promise<UploadedImage | Response> {
+  const mime = (request.headers.get("Content-Type") ?? "").trim().toLowerCase();
+  const readDimensions = Object.hasOwn(IMAGE_READERS, mime) ? IMAGE_READERS[mime] : undefined;
+  if (!readDimensions) return Response.json({ error: "unsupported_media_type" }, { status: 415 });
+
+  const width = declaredDimension(request, url, "width", maxDimension);
+  const height = declaredDimension(request, url, "height", maxDimension);
+  if (width === null || height === null) {
+    return Response.json({ error: "invalid_dimensions" }, { status: 400 });
+  }
+
+  const data = await readBodyLimited(request, maxBytes);
+  if (!data) return Response.json({ error: "media_too_large" }, { status: 413 });
+
+  const actual = readDimensions(data, new DataView(data.buffer));
+  if (!actual) return Response.json({ error: "invalid_image" }, { status: 415 });
+  // O valor declarado sozinho não protege de nada: confere com o cabeçalho da imagem.
+  // Aceita os lados trocados porque o EXIF pode girar a imagem.
+  const matches =
+    (actual.width === width && actual.height === height) ||
+    (actual.width === height && actual.height === width);
+  if (!matches) return Response.json({ error: "dimension_mismatch" }, { status: 400 });
+
+  return { data, mime, width, height };
 }
 
 /**
@@ -121,27 +138,9 @@ export async function uploadMedia(
   env: Env,
   register: (media: MediaUpload) => Promise<boolean>,
 ): Promise<Response> {
-  const mime = (request.headers.get("Content-Type") ?? "").trim().toLowerCase();
-  const readDimensions = Object.hasOwn(IMAGE_READERS, mime) ? IMAGE_READERS[mime] : undefined;
-  if (!readDimensions) return Response.json({ error: "unsupported_media_type" }, { status: 415 });
-
-  const width = declaredDimension(request, url, "width");
-  const height = declaredDimension(request, url, "height");
-  if (width === null || height === null) {
-    return Response.json({ error: "invalid_dimensions" }, { status: 400 });
-  }
-
-  const data = await readBodyLimited(request, MAX_MEDIA_BYTES);
-  if (!data) return Response.json({ error: "media_too_large" }, { status: 413 });
-
-  const actual = readDimensions(data, new DataView(data.buffer));
-  if (!actual) return Response.json({ error: "invalid_image" }, { status: 415 });
-  // O valor declarado sozinho não protege de nada: confere com o cabeçalho da imagem.
-  // Aceita os lados trocados porque o EXIF pode girar a imagem.
-  const matches =
-    (actual.width === width && actual.height === height) ||
-    (actual.width === height && actual.height === width);
-  if (!matches) return Response.json({ error: "dimension_mismatch" }, { status: 400 });
+  const image = await readImage(request, url, MAX_MEDIA_BYTES, MAX_MEDIA_DIMENSION);
+  if (image instanceof Response) return image;
+  const { data, mime, width, height } = image;
 
   const mediaId = randomBase64Url(18);
   const key = `media/${mediaId}`;
@@ -161,13 +160,44 @@ export async function uploadMedia(
   );
 }
 
-/** Só alcança chaves `media/<id>`: o padrão do id não admite `/`, `.` nem `%`. */
-export async function downloadMedia(mediaId: string, env: Env): Promise<Response> {
-  if (!MEDIA_ID_PATTERN.test(mediaId)) {
-    return Response.json({ error: "invalid_media_id" }, { status: 400 });
+/**
+ * Valida a imagem, grava em `avatars/<id>` e a associa ao usuário com `assign`, que
+ * retorna `null` se ele foi revogado durante o upload.
+ */
+export async function uploadAvatar<T>(
+  request: Request,
+  url: URL,
+  env: Env,
+  assign: (avatarId: string) => Promise<T | null>,
+): Promise<T | Response> {
+  const image = await readImage(request, url, MAX_AVATAR_BYTES, MAX_AVATAR_DIMENSION);
+  if (image instanceof Response) return image;
+
+  const avatarId = randomBase64Url(18);
+  const key = `avatars/${avatarId}`;
+  await env.MEDIA_BUCKET.put(key, image.data, { httpMetadata: { contentType: image.mime } });
+
+  let assigned: T | null = null;
+  try {
+    assigned = await assign(avatarId);
+  } finally {
+    if (assigned === null) await env.MEDIA_BUCKET.delete(key);
   }
-  const object = await env.MEDIA_BUCKET.get(`media/${mediaId}`);
-  if (!object) return Response.json({ error: "media_not_found" }, { status: 404 });
+  return assigned ?? Response.json({ error: "unauthorized" }, { status: 401 });
+}
+
+/** Só alcança chaves `<folder>/<id>`: o padrão do id não admite `/`, `.` nem `%`. */
+export async function downloadImage(
+  folder: "media" | "avatars",
+  id: string,
+  env: Env,
+): Promise<Response> {
+  const kind = folder === "media" ? "media" : "avatar";
+  if (!MEDIA_ID_PATTERN.test(id)) {
+    return Response.json({ error: `invalid_${kind}_id` }, { status: 400 });
+  }
+  const object = await env.MEDIA_BUCKET.get(`${folder}/${id}`);
+  if (!object) return Response.json({ error: `${kind}_not_found` }, { status: 404 });
 
   return new Response(object.body, {
     headers: {

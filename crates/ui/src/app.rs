@@ -31,6 +31,8 @@ use crate::ipc::{Daemon, Link};
 use crate::lifecycle::{Grace, fullscreen_app_running};
 use crate::model::{Media, MediaMap, Model, capitalize};
 use crate::onboarding::Onboarding;
+use crate::photos::{Photo, Photos};
+use crate::screen::ScreenPicker;
 use crate::settings::SettingsView;
 use crate::store::{Change, Source, Store};
 use crate::suggestion::Suggestion;
@@ -80,6 +82,7 @@ pub struct Root {
     /// Citação procurada nas páginas antigas.
     pub seeking: bool,
     pub media: MediaMap,
+    pub photos: Photos,
     pub composer: Entity<ComposerState>,
     pub suggestion: Suggestion,
     /// `id` da mensagem respondida.
@@ -92,6 +95,7 @@ pub struct Root {
     pub onboarding: Onboarding,
     pub settings: SettingsView,
     pub admin: Admin,
+    pub screen_picker: ScreenPicker,
     /// Problema a mostrar dentro do diálogo aberto, que cobre os toasts.
     pub dialog_error: Option<SharedString>,
     confirm: Option<Confirm>,
@@ -115,6 +119,7 @@ impl Root {
         };
         let history = cx.new(|cx| History::new(source, cx));
         let onboarding = Onboarding::new(window, cx);
+        let settings = SettingsView::new(window, cx);
         let composer = cx.new(|cx| ComposerState::new(window, cx));
         let mut subscriptions = vec![
             cx.observe_window_visibility(window, |this, visibility, window, cx| {
@@ -137,7 +142,8 @@ impl Root {
                 }
             }),
         ];
-        subscriptions.extend(onboarding.subscriptions(cx));
+        subscriptions.push(onboarding.subscription(cx));
+        subscriptions.extend(settings.profile.subscriptions(cx));
 
         let this = cx.weak_entity();
         window.on_window_should_close(cx, move |_, cx| {
@@ -178,6 +184,7 @@ impl Root {
             unread_after: None,
             seeking: false,
             media: MediaMap::new(),
+            photos: Photos::new(),
             composer,
             suggestion: Suggestion::new(),
             reply_to: None,
@@ -186,8 +193,9 @@ impl Root {
             pending: VecDeque::new(),
             viewer: None,
             onboarding,
-            settings: SettingsView::new(cx),
+            settings,
             admin: Admin::new(cx),
+            screen_picker: ScreenPicker::new(cx),
             dialog_error: None,
             confirm: None,
             confirm_dialog: DialogHandle::create(cx),
@@ -276,7 +284,8 @@ impl Root {
 
     fn disconnected(&mut self, link: LinkState, window: &mut Window, cx: &mut Context<Self>) {
         self.link = link;
-        self.onboarding.submitting = false;
+        self.model.login_in_progress = false;
+        self.settings.profile.busy = false;
         self.settings.capture = None;
         self.store.borrow_mut().finish_older(true);
         // Os pedidos de mídia em andamento se perderam.
@@ -287,7 +296,10 @@ impl Root {
     fn on_event(&mut self, event: IpcEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             IpcEvent::Snapshot(snapshot) => self.apply_snapshot(*snapshot, false, window, cx),
-            IpcEvent::PresenceChanged(participants) => self.model.participants = participants,
+            IpcEvent::PresenceChanged(participants) => {
+                self.model.participants = participants;
+                self.request_photos(false, cx);
+            }
             IpcEvent::VoiceStateChanged(voice) => self.model.set_voice(voice),
             IpcEvent::SpeakingLevels(levels) => {
                 if !self.model.apply_levels(&levels) {
@@ -328,19 +340,26 @@ impl Root {
                 media_id,
                 local_path,
                 ..
-            } => self.media_changed(media_id, Media::Ready(local_path.into()), cx),
-            IpcEvent::MediaError { media_id, .. } => {
-                self.media_changed(media_id, Media::Failed, cx);
+            } => {
+                if self.photos.contains_key(&media_id) {
+                    self.photo_ready(media_id, local_path, cx);
+                } else {
+                    self.media_changed(media_id, Media::Ready(local_path.into()), cx);
+                }
             }
+            IpcEvent::MediaError { media_id, .. } => match self.photos.get_mut(&media_id) {
+                Some(photo) => *photo = Photo::Failed,
+                None => self.media_changed(media_id, Media::Failed, cx),
+            },
             IpcEvent::DevicesUpdated(devices) => self.model.devices = devices,
-            IpcEvent::AdminInviteCreated {
-                invite_token,
-                expires_at,
-            } => self.admin.invite_created(invite_token, expires_at),
             IpcEvent::AdminUsersLoaded(users) => {
                 self.admin.loading = false;
                 self.model.users = Some(users);
+                self.request_photos(false, cx);
             }
+            IpcEvent::ScreenSourcesLoaded(sources) => self.screen_sources_loaded(sources, cx),
+            IpcEvent::ScreenSourcesFailed { message } => self.screen_sources_failed(message),
+            IpcEvent::ScreenStateChanged(screen) => self.model.screen = screen,
             IpcEvent::UpdateStatus(update) => {
                 let restarting = update.phase == UpdatePhase::Restarting;
                 self.model.update = update;
@@ -374,10 +393,10 @@ impl Root {
     fn on_error(&mut self, message: &str, window: &mut Window, cx: &mut Context<Self>) {
         let message = capitalize(message);
         self.store.borrow_mut().finish_older(true);
-        self.admin.failed();
+        self.admin.loading = false;
+        self.settings.profile.busy = false;
         self.restore_failed_send(window, cx);
         if self.model.account.is_none() {
-            self.onboarding.submitting = false;
             self.onboarding.error = Some(message.into());
         } else {
             self.dialog_error = Some(message.clone().into());
@@ -393,6 +412,13 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         let account_changed = self.model.apply_snapshot(&snapshot);
+        self.settings.profile.busy = false;
+        self.request_photos(true, cx);
+        if self.model.account.is_none()
+            && let Some(server) = self.model.settings.last_server.clone()
+        {
+            self.onboarding.suggest(server, window, cx);
+        }
         let DaemonSnapshot {
             messages,
             has_more,
@@ -407,10 +433,8 @@ impl Root {
             self.viewer = None;
             self.pending.clear();
             self.clear_attachment(cx);
-            self.admin.reset();
-            if self.model.account.is_some() {
-                self.onboarding.reset(window, cx);
-            }
+            self.admin.loading = false;
+            self.onboarding.error = None;
             self.store
                 .borrow_mut()
                 .replace(messages, has_more, next_before_seq);
@@ -673,6 +697,7 @@ impl Render for Root {
             .when(online, |this| {
                 this.child(self.settings_dialog(cx))
                     .child(self.admin_dialog(cx))
+                    .child(self.screen_dialog(cx))
             })
             .children(self.confirm_dialog(cx))
             .children(viewer)

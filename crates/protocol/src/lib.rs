@@ -6,14 +6,16 @@
 use serde::{Deserialize, Serialize};
 
 mod chat;
-mod invite;
 pub mod ipc;
+mod profile;
+mod screen;
 
 pub use chat::*;
-pub use invite::*;
+pub use profile::*;
+pub use screen::*;
 
 /// Versão atual do protocolo cliente ↔ servidor.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Descrição de uma track publicada no Cloudflare Realtime SFU.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,18 +33,18 @@ pub struct TrackRef {
 pub struct ParticipantState {
     pub user_id: String,
     pub display_name: String,
-    /// Servidores antigos só listam quem está conectado e não enviam o campo.
-    #[serde(default = "default_online_true")]
+    pub bio: String,
+    pub avatar_id: Option<String>,
+    pub role: Role,
     pub online: bool,
     pub in_voice: bool,
     pub muted: bool,
     pub deafened: bool,
     pub sfu_session_id: Option<String>,
     pub track_name: Option<String>,
-}
-
-fn default_online_true() -> bool {
-    true
+    /// Compartilhamento de tela em andamento.
+    #[serde(default)]
+    pub screen: Option<ScreenShare>,
 }
 
 /// Payload SDP trocado com o backend (espelhando a API REST do Realtime SFU).
@@ -217,16 +219,13 @@ mod tests {
     }
 
     #[test]
-    fn participants_from_old_servers_are_online() {
-        let mut value = serde_json::json!({
-            "user_id": "u_1", "display_name": "Ana", "in_voice": false, "muted": false,
-            "deafened": false, "sfu_session_id": null, "track_name": null,
-        });
-        let old: ParticipantState = serde_json::from_value(value.clone()).unwrap();
-        assert!(old.online);
-        value["online"] = false.into();
-        let new: ParticipantState = serde_json::from_value(value).unwrap();
-        assert!(!new.online);
+    fn participants_match_the_server_json() {
+        // `screen` ainda não é lido aqui; campos a mais não podem derrubar a presença.
+        let json = r#"{"user_id":"u_1","display_name":"Ana","bio":"","avatar_id":null,
+            "role":"admin","online":true,"in_voice":false,"muted":false,"deafened":false,
+            "sfu_session_id":null,"track_name":null,"screen":null}"#;
+        let person: ParticipantState = serde_json::from_str(json).unwrap();
+        assert_eq!((person.role, person.avatar_id), (Role::Admin, None));
     }
 
     #[test]

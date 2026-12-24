@@ -9,7 +9,7 @@ use coss_gpui::kit::{
 use coss_gpui::theme::with_alpha;
 use coss_gpui::{
     ActiveTheme as _, Align, Avatar, Button, ButtonSize, ButtonVariant, Icon, IconName, Label,
-    Popover, PopoverDescription, PopoverTitle, ScrollArea, Side, Slider, Switch, Tooltip,
+    Popover, PopoverTitle, ScrollArea, Side, Slider, Switch, Tooltip,
 };
 use disgracord_protocol::ParticipantState;
 use disgracord_protocol::ipc::{ConnectionState, IpcCommand};
@@ -17,6 +17,7 @@ use disgracord_protocol::ipc::{ConnectionState, IpcCommand};
 use crate::app::Root;
 use crate::icons::{Glyph, glyph};
 use crate::model::capitalize;
+use crate::theme::AVATAR_BACKGROUND;
 use crate::widgets::{caption, column, heading, on_value, row};
 
 const WIDTH: f32 = 280.;
@@ -29,6 +30,7 @@ const ROW_RADIUS: f32 = 8.;
 const DOCK_PADDING: f32 = 12.;
 const DOCK_WIDTH: f32 = INNER_WIDTH - 2. * DOCK_PADDING;
 const DOCK_GAP: f32 = 8.;
+const WATCH_WIDTH: f32 = 72.;
 /// Fundo da faixa de quem está na chamada.
 const CALL_BACKGROUND: u32 = 0x1a1a1a;
 
@@ -97,6 +99,7 @@ impl Root {
                     .child(self.people(cx)),
             )
             .children(self.rejected_notice(cx))
+            .children(self.share_notice(cx))
             .child(self.dock(cx))
     }
 
@@ -110,8 +113,8 @@ impl Root {
                 column(0.)
                     .px(px(LIST_PADDING))
                     .pt(px(8.))
-                    .children(self.group("Disponíveis", &people.available, cx))
-                    .children(self.group("Offline", &people.offline, cx)),
+                    .children(self.group("Disponíveis", &people.available, &root, cx))
+                    .children(self.group("Offline", &people.offline, &root, cx)),
             )
     }
 
@@ -153,6 +156,23 @@ impl Root {
         )
     }
 
+    fn avatar(
+        &self,
+        person: &ParticipantState,
+        size: f32,
+        text_size: f32,
+        background: Hsla,
+    ) -> Avatar {
+        Avatar::new()
+            .size(size)
+            .text_size(text_size)
+            .fallback(Avatar::initials(&person.display_name))
+            .fallback_background(background)
+            .when_some(self.photo(person.avatar_id.as_deref()), |this, photo| {
+                this.image(photo)
+            })
+    }
+
     fn name_of(&self, person: &ParticipantState) -> SharedString {
         if self.model.is_own(&person.user_id) {
             format!("{} (você)", person.display_name).into()
@@ -161,7 +181,7 @@ impl Root {
         }
     }
 
-    /// Alguém na sala de voz. Um clique nos outros abre o volume da pessoa.
+    /// Alguém na sala de voz.
     fn voice_row(&self, person: &ParticipantState, root: &Entity<Self>, cx: &App) -> AnyElement {
         let theme = cx.theme();
         let own = self.model.is_own(&person.user_id);
@@ -180,8 +200,13 @@ impl Root {
         );
         let talking = mark == VoiceMark::Talking;
         let name = self.name_of(person);
+        let watch = self.watch_button(person, root, WATCH_WIDTH);
+        let width = match watch {
+            Some(_) => ROW_WIDTH - WATCH_WIDTH - 12.,
+            None => ROW_WIDTH,
+        };
         let content = row(12.)
-            .w(px(ROW_WIDTH))
+            .w(px(width))
             .h(px(44.))
             .px(px(8.))
             .rounded(px(ROW_RADIUS))
@@ -201,39 +226,36 @@ impl Root {
                                 .bg(rgb(CALL_BACKGROUND)),
                         )
                     })
-                    .child(avatar(person, 32., 13., rgb(0x383838).into())),
+                    .child(self.avatar(person, 32., 13., rgb(AVATAR_BACKGROUND).into())),
             )
             .child(div().flex_1().min_w_0().truncate().child(name.clone()))
             .children(
-                mark.icon()
+                (person.screen.as_ref().map(|_| Glyph::Screen))
+                    .into_iter()
+                    .chain(mark.icon())
                     .map(|icon| glyph(icon, 16., theme.muted_foreground)),
             );
-        if own {
-            let hover = theme.accent;
-            return content
-                .id("own-voice-row")
-                .hover(move |style| style.bg(hover))
-                .into_any_element();
+        let mut label = name.to_string();
+        let sharing = person.screen.as_ref().map(|_| "compartilhando a tela");
+        for state in mark.description().into_iter().chain(sharing) {
+            label = format!("{label}, {state}");
         }
-        let label = match mark.description() {
-            Some(state) => format!("{name}, {state}"),
-            None => name.to_string(),
-        };
-        let id = |part: &str| ElementId::Name(format!("{part}-{}", person.user_id).into());
-        let (root, user_id) = (root.clone(), person.user_id.clone());
-        Popover::new(
-            id("person-popover"),
-            filled_button(id("person"), content)
-                .radius(ROW_RADIUS)
-                .accessibility_label(label),
-        )
-        .side(Side::Right)
-        .align(Align::Start)
-        .side_offset(8.)
-        .width(272.)
-        .radius(16.)
-        .content(move |_, _, cx| person_controls(&root, &user_id, &name, cx))
-        .into_any_element()
+        let line = row(0.)
+            .justify_between()
+            // Alinhado aos ícones das outras linhas.
+            .when(watch.is_some(), |this| this.pr(px(8.)))
+            .child(person_popover(root, person, name, label, content))
+            .children(watch);
+        column(0.)
+            .child(line)
+            .when(self.model.is_overloaded(&person.user_id), |this| {
+                this.child(
+                    caption("Sua conexão não está comportando o vídeo", cx)
+                        .px(px(8.))
+                        .pb(px(8.)),
+                )
+            })
+            .into_any_element()
     }
 
     /// Quem está fora da voz, com o título e a contagem.
@@ -241,6 +263,7 @@ impl Root {
         &self,
         title: &'static str,
         people: &[&ParticipantState],
+        root: &Entity<Self>,
         cx: &App,
     ) -> Option<impl IntoElement + use<>> {
         if people.is_empty() {
@@ -259,28 +282,36 @@ impl Root {
                         .child(title)
                         .child(people.len().to_string()),
                 )
-                .children(people.iter().map(|person| self.nearby_row(person, cx))),
+                .children(
+                    people
+                        .iter()
+                        .map(|person| self.nearby_row(person, root, cx)),
+                ),
         )
     }
 
-    fn nearby_row(&self, person: &ParticipantState, cx: &App) -> impl IntoElement + use<> {
+    fn nearby_row(&self, person: &ParticipantState, root: &Entity<Self>, cx: &App) -> AnyElement {
         let (text, background) = if person.online {
             (cx.theme().muted_foreground, 0.1)
         } else {
             (with_alpha(white(), 0.35), 0.05)
         };
-        row(12.)
+        let name = self.name_of(person);
+        let label = if person.online {
+            name.to_string()
+        } else {
+            format!("{name}, offline")
+        };
+        let content = row(12.)
+            .w(px(ROW_WIDTH))
             .h(px(36.))
             .px(px(8.))
+            .rounded(px(ROW_RADIUS))
+            .font_weight(FontWeight::NORMAL)
             .text_color(text)
-            .child(avatar(person, 24., 11., with_alpha(white(), background)))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .child(self.name_of(person)),
-            )
+            .child(self.avatar(person, 24., 11., with_alpha(white(), background)))
+            .child(div().flex_1().min_w_0().truncate().child(name.clone()));
+        person_popover(root, person, name, label, content)
     }
 
     /// O servidor recusou a conta: o motivo e a saída.
@@ -331,7 +362,8 @@ impl Root {
                     .on_click(cx.listener(|this, _, _, _| this.send(IpcCommand::JoinVoice))),
             );
         }
-        let width = (DOCK_WIDTH - 2. * DOCK_GAP) / 3.;
+        let width = (DOCK_WIDTH - 3. * DOCK_GAP) / 4.;
+        let sharing = self.model.screen.share.is_active();
         let toggle = |off: bool, on_icon, off_icon| {
             let (background, icon, color) = if off {
                 let red = theme.destructive_foreground;
@@ -361,6 +393,27 @@ impl Root {
             },
             toggle(voice.deafened, Glyph::Headphones, Glyph::HeadphonesOff),
             cx.listener(|this, _, _, _| this.send(IpcCommand::ToggleDeafened)),
+        ))
+        .child(dock_button(
+            "toggle-screen",
+            if sharing {
+                "Parar de compartilhar a tela"
+            } else {
+                "Compartilhar tela"
+            },
+            if sharing {
+                let dark = rgb(0x171717).into();
+                dock_surface(width, theme.primary).child(glyph(Glyph::Screen, 20., dark))
+            } else {
+                toggle(false, Glyph::Screen, Glyph::Screen)
+            },
+            cx.listener(move |this, _, window, cx| {
+                if sharing {
+                    this.send(IpcCommand::StopScreenShare);
+                } else {
+                    this.open_screen_picker(window, cx);
+                }
+            }),
         ))
         .child(dock_button(
             "leave-voice",
@@ -396,14 +449,6 @@ impl Root {
             muted,
         });
     }
-}
-
-fn avatar(person: &ParticipantState, size: f32, text_size: f32, background: Hsla) -> Avatar {
-    Avatar::new()
-        .size(size)
-        .text_size(text_size)
-        .fallback(Avatar::initials(&person.display_name))
-        .fallback_background(background)
 }
 
 /// Botão do coss-gpui ocupado inteiro por `content`, que traz o tamanho e o
@@ -445,6 +490,66 @@ fn dock_button(
     .content(label)
 }
 
+/// Uma linha da lista que abre o perfil da pessoa ao lado.
+fn person_popover(
+    root: &Entity<Root>,
+    person: &ParticipantState,
+    name: SharedString,
+    label: String,
+    content: Div,
+) -> AnyElement {
+    let id = |part: &str| ElementId::Name(format!("{part}-{}", person.user_id).into());
+    let (root, user_id) = (root.clone(), person.user_id.clone());
+    Popover::new(
+        id("person-popover"),
+        filled_button(id("person"), content)
+            .radius(ROW_RADIUS)
+            .accessibility_label(label),
+    )
+    .side(Side::Right)
+    .align(Align::Start)
+    .side_offset(8.)
+    .width(272.)
+    .radius(16.)
+    .content(move |_, _, cx| person_card(&root, &user_id, &name, cx))
+    .into_any_element()
+}
+
+/// Foto, nome e bio e, para os outros na chamada, o volume.
+fn person_card(
+    root: &Entity<Root>,
+    user_id: &str,
+    name: &SharedString,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    let state = root.read(cx);
+    let person = state.model.person(user_id);
+    let bio = person.map(|p| p.bio.clone()).filter(|bio| !bio.is_empty());
+    let adjustable = person.is_some_and(|p| p.in_voice) && !state.model.is_own(user_id);
+    column(16.)
+        .child(
+            row(12.)
+                .children(person.map(|p| state.avatar(p, 40., 15., rgb(AVATAR_BACKGROUND).into())))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(PopoverTitle::new(name.clone()).size(16.)),
+                ),
+        )
+        .children(bio.map(|bio| {
+            // Uma bio só de quebras de linha não pode ocupar a tela.
+            div()
+                .max_h(px(200.))
+                .overflow_hidden()
+                .text_size(px(13.))
+                .child(SharedString::from(bio))
+        }))
+        .when(adjustable, |this| {
+            this.child(person_controls(root, user_id, name, cx))
+        })
+}
+
 /// Volume e silêncio de uma pessoa, só neste computador.
 fn person_controls(
     root: &Entity<Root>,
@@ -460,11 +565,6 @@ fn person_controls(
         root.set_user_volume(&slider_id, percent);
     });
     column(16.)
-        .child(
-            div()
-                .child(PopoverTitle::new(name.clone()).size(16.))
-                .child(PopoverDescription::new("Só muda o que você ouve.")),
-        )
         .child(
             Slider::new("person-volume", volume)
                 .max(200.)
@@ -499,6 +599,7 @@ fn person_controls(
                         .into_any_element()
                 }),
         )
+        .child(caption("Só muda o que você ouve.", cx))
 }
 
 #[cfg(test)]
