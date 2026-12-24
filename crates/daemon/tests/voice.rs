@@ -1,6 +1,7 @@
-//! O executável em uma chamada, com SFU falso e os dispositivos de áudio reais.
+//! O executável em uma chamada, com SFU falso e sem abrir o áudio.
 //!
-//! Funciona sem microfone nem fone. `DISGRACORD_CALL_SECONDS` alonga a medição e
+//! Para medir com os dispositivos reais (toca som), rode com `--ignored`.
+//! `DISGRACORD_CALL_SECONDS` alonga a medição e
 //! `DISGRACORD_DAEMON_EXE` troca o executável (ex.: o de release).
 
 mod harness;
@@ -81,10 +82,20 @@ fn diagnostics(event: IpcEvent) -> Option<DaemonDiagnostics> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn call_with_two_friends() {
+    call("voice", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "abre o microfone e toca som na saída padrão"]
+async fn call_on_the_real_devices() {
+    call("voice-real", true).await;
+}
+
+async fn call(tag: &str, devices: bool) {
     let (mock, url) = Mock::start().await;
     let mut friends = [Friend::join(&url, "bia"), Friend::join(&url, "caio")];
     let home = tempfile::tempdir().unwrap();
-    let mut daemon = Daemon::start(home.path(), "voice");
+    let mut daemon = Daemon::start(home.path(), tag, devices);
     let (mut client, _) = daemon.connect().await;
 
     daemon.sign_in(&mut client, &url).await;

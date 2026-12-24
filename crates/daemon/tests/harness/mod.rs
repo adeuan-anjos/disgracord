@@ -18,8 +18,14 @@ pub struct Daemon {
 }
 
 impl Daemon {
-    /// Os dados ficam em `home`, sem tocar nos do usuário.
+    /// Os dados ficam em `home`, sem tocar nos do usuário, e nenhum som toca.
     pub fn command(home: &Path, profile: &str) -> Command {
+        let mut command = Self::command_with_devices(home, profile);
+        command.arg("--null-audio");
+        command
+    }
+
+    fn command_with_devices(home: &Path, profile: &str) -> Command {
         let mut command = Command::new(
             std::env::var_os("DISGRACORD_DAEMON_EXE")
                 .unwrap_or_else(|| env!("CARGO_BIN_EXE_disgracord-daemon").into()),
@@ -30,12 +36,15 @@ impl Daemon {
         command
     }
 
-    pub fn start(home: &Path, tag: &str) -> Self {
+    /// Com `devices`, abre o microfone e a saída reais.
+    pub fn start(home: &Path, tag: &str, devices: bool) -> Self {
         let profile = format!("it-{tag}-{}", std::process::id());
-        let mut child = Self::command(home, &profile)
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut command = if devices {
+            Self::command_with_devices(home, &profile)
+        } else {
+            Self::command(home, &profile)
+        };
+        let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
         Self {
             stdout: child.stdout.take().map(BufReader::new),
             child,

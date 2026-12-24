@@ -40,7 +40,7 @@ fn message(event: IpcEvent) -> Option<ChatMessage> {
 #[tokio::test]
 async fn single_instance_settings_and_clean_shutdown() {
     let home = tempfile::tempdir().unwrap();
-    let mut daemon = Daemon::start(home.path(), "basic");
+    let mut daemon = Daemon::start(home.path(), "basic", false);
     let (mut client, welcome) = daemon.connect().await;
     assert_eq!(welcome.snapshot.account, None);
     assert_eq!(welcome.snapshot.connection, ConnectionState::LoggedOut);
@@ -90,7 +90,7 @@ async fn single_instance_settings_and_clean_shutdown() {
     send(&mut client, IpcCommand::ShutdownDaemon).await;
     assert!(daemon.exit().await.success());
 
-    let daemon = Daemon::start(home.path(), "basic");
+    let daemon = Daemon::start(home.path(), "basic", false);
     let settings = daemon.connect().await.1.snapshot.settings;
     assert_eq!((settings.input_gain, settings.vad_threshold), (1.5, 1.0));
     assert_eq!(settings.user_volumes["u_1"], 0.25);
@@ -110,7 +110,7 @@ fn png(width: u32, height: u32) -> Vec<u8> {
 async fn login_chat_image_and_session_survive_a_restart() {
     let (mock, url) = Mock::start().await;
     let home = tempfile::tempdir().unwrap();
-    let mut daemon = Daemon::start(home.path(), "chat");
+    let mut daemon = Daemon::start(home.path(), "chat", false);
     let (mut client, _) = daemon.connect().await;
 
     // Um login cancelado fecha a porta, e o seguinte funciona.
@@ -262,7 +262,7 @@ async fn login_chat_image_and_session_survive_a_restart() {
     assert!(data.join("credentials.dpapi").exists());
 
     // Reinicia já conectado, com rascunho e histórico.
-    let mut daemon = Daemon::start(home.path(), "chat");
+    let mut daemon = Daemon::start(home.path(), "chat", false);
     let (mut client, welcome) = daemon.connect().await;
     assert_eq!(welcome.snapshot.account, Some(account));
     assert_eq!(welcome.snapshot.ui_state, ui_state);

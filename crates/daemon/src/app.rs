@@ -39,7 +39,7 @@ use crate::notify::{Notice, Notifier};
 use crate::storage::{ChatState, SavedAccount, Storage, StoredCredentials, sanitize};
 use crate::tray::{Tray, TrayCommand, TrayState};
 use crate::updater::{self, UpdateError};
-use crate::voice_bridge::{AudioEngine, Hotkeys, Peer, VoiceEvent, device_list};
+use crate::voice_bridge::{AudioBackend, AudioEngine, Hotkeys, Peer, VoiceEvent, device_list};
 
 /// Mensagens recentes mantidas para o snapshot.
 const CACHED_MESSAGES: usize = 100;
@@ -75,6 +75,7 @@ pub struct AppOptions {
     pub tray: bool,
     /// Instala versões novas sem perguntar. Desligado em perfis de teste.
     pub auto_update: bool,
+    pub audio: AudioBackend,
     /// Mostra a página de login à pessoa.
     pub browser: Browser,
     /// Pedidos externos, como o fim do `--print-stats`.
@@ -250,13 +251,14 @@ impl App {
             server,
             tray,
             auto_update,
+            audio,
             browser,
             mut commands,
             command_sender,
         } = options;
         let settings = storage.load_settings();
         let (voice_tx, mut voice_rx) = mpsc::unbounded_channel();
-        let engine = AudioEngine::start((&settings).into(), voice_tx.clone())?;
+        let engine = AudioEngine::start(audio, (&settings).into(), voice_tx.clone())?;
         let notifier = tray
             .then(|| Notifier::start(storage.root(), command_sender.clone()))
             .transpose()

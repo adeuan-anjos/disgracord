@@ -4,9 +4,10 @@
 //! Windows, sem dispositivo aberto; os streams só existem durante uma chamada,
 //! um teste de microfone ou o tempo de tocar um bip.
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -30,6 +31,7 @@ use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
 use tokio::sync::mpsc;
 
+const BLOCK_DURATION: Duration = Duration::from_millis(10);
 const RING_SAMPLES: usize = FRAME_SAMPLES * 10;
 /// Folga entre a mixagem e a thread de saída.
 const RENDER_LEAD_SAMPLES: usize = BLOCK_SAMPLES;
@@ -71,6 +73,15 @@ impl From<&UserSettings> for AudioSettings {
             vad_threshold: s.vad_threshold,
         }
     }
+}
+
+/// De onde vem o microfone e para onde vai o som.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioBackend {
+    Wasapi,
+    /// Microfone em silêncio e saída descartada, no ritmo de um dispositivo.
+    /// Nenhum som toca: é o que os testes usam.
+    Null,
 }
 
 enum EngineCommand {
@@ -187,6 +198,7 @@ pub struct AudioEngine {
 
 impl AudioEngine {
     pub fn start(
+        backend: AudioBackend,
         settings: AudioSettings,
         events: mpsc::UnboundedSender<VoiceEvent>,
     ) -> anyhow::Result<Self> {
@@ -199,6 +211,7 @@ impl AudioEngine {
             controls: Arc::new(VoiceControls::new()),
         };
         let engine = Engine {
+            backend,
             commands: receiver,
             wake: Arc::clone(&handle.wake),
             monitored: Arc::clone(&handle.monitored),
@@ -253,13 +266,15 @@ impl Drop for AudioEngine {
 struct InputStream {
     ring: HeapCons<f32>,
     events: Receiver<StreamEvent>,
-    _stream: AudioStream,
+    /// Fecha o dispositivo no `Drop`.
+    _stream: Box<dyn Any + Send>,
 }
 
 struct OutputStream {
     ring: HeapProd<f32>,
     events: Receiver<StreamEvent>,
-    _stream: AudioStream,
+    /// Fecha o dispositivo no `Drop`.
+    _stream: Box<dyn Any + Send>,
 }
 
 fn selector(id: Option<&String>) -> DeviceSelector {
@@ -267,11 +282,69 @@ fn selector(id: Option<&String>) -> DeviceSelector {
         .map_or(DeviceSelector::Default, DeviceSelector::Id)
 }
 
+/// Faz o papel de um dispositivo. Encerra no `Drop`.
+struct NullStream {
+    stop: Sender<()>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl NullStream {
+    /// Chama `transfer` uma vez por bloco e acorda a engine, como o WASAPI.
+    fn start(
+        wake: &Arc<Event>,
+        mut transfer: impl FnMut() + Send + 'static,
+    ) -> std::io::Result<Self> {
+        let (stop, stopped) = channel();
+        let wake = Arc::clone(wake);
+        let thread = thread::Builder::new()
+            .name("null-audio".into())
+            .spawn(move || {
+                let mut next = Instant::now();
+                // Só um prazo vencido continua o laço; o relógio absoluto
+                // compensa a espera imprecisa do Windows.
+                while stopped.recv_timeout(next.saturating_duration_since(Instant::now()))
+                    == Err(RecvTimeoutError::Timeout)
+                {
+                    transfer();
+                    wake.signal();
+                    next += BLOCK_DURATION;
+                }
+            })?;
+        Ok(Self {
+            stop,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for NullStream {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 impl InputStream {
-    fn open(device: Option<&String>, wake: &Arc<Event>) -> std::io::Result<Self> {
-        let (producer, ring) = HeapRb::new(RING_SAMPLES).split();
+    fn open(
+        backend: AudioBackend,
+        device: Option<&String>,
+        wake: &Arc<Event>,
+    ) -> std::io::Result<Self> {
+        let (mut producer, ring) = HeapRb::new(RING_SAMPLES).split();
         let (tx, events) = channel();
-        let stream = AudioStream::capture(selector(device), producer, Arc::clone(wake), tx)?;
+        let stream: Box<dyn Any + Send> = match backend {
+            AudioBackend::Wasapi => Box::new(AudioStream::capture(
+                selector(device),
+                producer,
+                Arc::clone(wake),
+                tx,
+            )?),
+            AudioBackend::Null => Box::new(NullStream::start(wake, move || {
+                producer.push_slice(&[0.0; BLOCK_SAMPLES]);
+            })?),
+        };
         Ok(Self {
             ring,
             events,
@@ -281,10 +354,24 @@ impl InputStream {
 }
 
 impl OutputStream {
-    fn open(device: Option<&String>, wake: &Arc<Event>) -> std::io::Result<Self> {
-        let (ring, consumer) = HeapRb::new(RING_SAMPLES).split();
+    fn open(
+        backend: AudioBackend,
+        device: Option<&String>,
+        wake: &Arc<Event>,
+    ) -> std::io::Result<Self> {
+        let (ring, mut consumer) = HeapRb::new(RING_SAMPLES).split();
         let (tx, events) = channel();
-        let stream = AudioStream::render(selector(device), consumer, Arc::clone(wake), tx)?;
+        let stream: Box<dyn Any + Send> = match backend {
+            AudioBackend::Wasapi => Box::new(AudioStream::render(
+                selector(device),
+                consumer,
+                Arc::clone(wake),
+                tx,
+            )?),
+            AudioBackend::Null => Box::new(NullStream::start(wake, move || {
+                consumer.skip(BLOCK_SAMPLES);
+            })?),
+        };
         Ok(Self {
             ring,
             events,
@@ -294,6 +381,7 @@ impl OutputStream {
 }
 
 struct Engine {
+    backend: AudioBackend,
     commands: Receiver<EngineCommand>,
     wake: Arc<Event>,
     monitored: Arc<AtomicBool>,
@@ -458,13 +546,13 @@ impl Engine {
         self.reopen_at = None;
         let mut failure = None;
         if self.wants_input() && self.input.is_none() {
-            match InputStream::open(self.settings.input.as_ref(), &self.wake) {
+            match InputStream::open(self.backend, self.settings.input.as_ref(), &self.wake) {
                 Ok(stream) => self.input = Some(stream),
                 Err(error) => failure = Some(error),
             }
         }
         if self.wants_output() && self.output.is_none() {
-            match OutputStream::open(self.settings.output.as_ref(), &self.wake) {
+            match OutputStream::open(self.backend, self.settings.output.as_ref(), &self.wake) {
                 Ok(stream) => self.output = Some(stream),
                 Err(error) => failure = Some(error),
             }
@@ -734,7 +822,8 @@ mod tests {
     #[test]
     fn idle_engine_opens_nothing_and_stops() {
         let (tx, mut events) = mpsc::unbounded_channel();
-        let engine = AudioEngine::start((&UserSettings::default()).into(), tx).unwrap();
+        let engine =
+            AudioEngine::start(AudioBackend::Null, (&UserSettings::default()).into(), tx).unwrap();
         engine.handle().set_monitored(true);
         engine.handle().set_peers(vec![Peer {
             user_id: "u".into(),
