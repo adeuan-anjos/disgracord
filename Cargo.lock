@@ -580,7 +580,7 @@ dependencies = [
 
 [[package]]
 name = "disgracord-audio"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -597,7 +597,7 @@ dependencies = [
 
 [[package]]
 name = "disgracord-daemon"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -629,7 +629,7 @@ dependencies = [
 
 [[package]]
 name = "disgracord-net"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -649,7 +649,7 @@ dependencies = [
 
 [[package]]
 name = "disgracord-protocol"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -659,7 +659,7 @@ dependencies = [
 
 [[package]]
 name = "disgracord-screen"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
