@@ -18,6 +18,8 @@ const MAX_REPAIR: Duration = Duration::from_millis(250);
 const LAST_CHANCE: Duration = Duration::from_millis(100);
 /// Cerca de 4 s a 8 Mbps; só estoura se os prazos acima não forem consultados.
 const MAX_PACKETS: usize = 4_096;
+/// A perda é medida nos últimos 10 a 20 s.
+const LOSS_WINDOW: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug)]
 pub struct Packet {
@@ -38,6 +40,12 @@ pub struct Frame {
     pub arrival: Instant,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct Reception {
+    expected: u64,
+    received: u64,
+}
+
 #[derive(Debug, Default)]
 pub struct Assembler {
     packets: BTreeMap<u64, Packet>,
@@ -46,9 +54,10 @@ pub struct Assembler {
     /// Tudo antes disto já foi entregue. Sem isto, retransmissões tardias
     /// poderiam remontar um quadro-chave antigo e voltar no tempo.
     delivered: u64,
-    /// Pacotes recebidos e o intervalo de sequência que eles cobrem.
-    received: u64,
-    span: Option<(u64, u64)>,
+    last_seq: Option<u64>,
+    /// Perda na janela atual e na anterior: a conexão inteira diluiria uma piora.
+    recent: [Reception; 2],
+    window_start: Option<Instant>,
     /// Pacote que falta e desde quando.
     gap: Option<(u64, Instant)>,
     repair: Duration,
@@ -72,19 +81,23 @@ impl Assembler {
             self.packets.clear();
             self.next = None;
         }
-        let (first, last) = self.span.unwrap_or((packet.seq, packet.seq));
-        self.span = Some((first.min(packet.seq), last.max(packet.seq)));
+        let start = *self.window_start.get_or_insert(packet.arrival);
+        if packet.arrival.saturating_duration_since(start) >= LOSS_WINDOW {
+            self.recent = [Reception::default(), self.recent[0]];
+            self.window_start = Some(packet.arrival);
+        }
         let seq = packet.seq;
-        self.received += u64::from(self.packets.insert(seq, packet).is_none());
+        let last = self.last_seq.unwrap_or(seq.saturating_sub(1));
+        self.last_seq = Some(last.max(seq));
+        self.recent[0].expected += seq.saturating_sub(last);
+        self.recent[0].received += u64::from(self.packets.insert(seq, packet).is_none());
     }
 
-    /// Fração dos pacotes que nunca chegou, nem por retransmissão.
+    /// Fração dos pacotes recentes que não chegou, nem por retransmissão.
     pub fn missing(&self) -> f32 {
-        let Some((first, last)) = self.span else {
-            return 0.0;
-        };
-        let expected = last - first + 1;
-        expected.saturating_sub(self.received) as f32 / expected as f32
+        let expected = self.recent.iter().map(|r| r.expected).sum::<u64>();
+        let received = self.recent.iter().map(|r| r.received).sum::<u64>();
+        expected.saturating_sub(received) as f32 / expected.max(1) as f32
     }
 
     /// Falta uma referência, ou provavelmente vai faltar: vale pedir um

@@ -23,6 +23,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const PING_INTERVAL: Duration = Duration::from_secs(20);
 /// Mais de dois pings sem nenhuma resposta: conexão morta.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(50);
+/// Com a voz parada pela queda da rede, a pessoa está esperando: por um tempo,
+/// as tentativas ficam mais próximas.
+const HURRY_DELAY: Duration = Duration::from_secs(2);
+const HURRY: Duration = Duration::from_secs(120);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug)]
@@ -40,6 +44,7 @@ pub enum WsEvent {
 enum WsCommand {
     Send(ClientWsMessage),
     Drop,
+    Reconnect,
     Shutdown,
 }
 
@@ -72,6 +77,12 @@ impl Signaling {
         let _ = self.commands.send(WsCommand::Drop);
     }
 
+    /// Troca o socket sem esperar que ele perceba a queda da rede. A primeira
+    /// tentativa é imediata.
+    pub fn reconnect_now(&self) {
+        let _ = self.commands.send(WsCommand::Reconnect);
+    }
+
     /// Cancel-safe. `None` depois que a task encerra.
     pub async fn next_event(&mut self) -> Option<WsEvent> {
         self.events.recv().await
@@ -90,6 +101,7 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 enum Ended {
     Lost,
+    Replaced,
     Fatal(String),
     Shutdown,
 }
@@ -101,6 +113,7 @@ async fn run(
     events: mpsc::UnboundedSender<WsEvent>,
 ) {
     let mut attempt = 0;
+    let mut hurry_until = Instant::now();
     loop {
         let connected = tokio::select! {
             result = connect(&url, &token) => result,
@@ -126,9 +139,17 @@ async fn run(
                 let _ = events.send(WsEvent::Fatal(reason));
                 return;
             }
+            Ended::Replaced => {
+                attempt = 0;
+                hurry_until = Instant::now() + HURRY;
+                continue;
+            }
             Ended::Lost => {}
         }
-        let delay = backoff(attempt);
+        let mut delay = backoff(attempt);
+        if Instant::now() < hurry_until {
+            delay = delay.min(HURRY_DELAY);
+        }
         attempt += 1;
         tracing::info!(
             delay_ms = delay.as_millis() as u64,
@@ -159,14 +180,12 @@ async fn connect(url: &str, token: &Secret) -> Result<Socket, Ended> {
         Ok(Ok((socket, _))) => socket,
         Ok(Err(WsError::Http(response))) => {
             let status = response.status().as_u16();
-            match status {
-                401 => {
-                    return Err(Ended::Fatal(
-                        "sua sessão terminou; saia da conta e entre de novo".into(),
-                    ));
-                }
-                403 => return Err(Ended::Fatal("acesso recusado pelo servidor".into())),
-                _ => {}
+            // O Worker só recusa a conta com 401; um 403 viria da borda ou de um
+            // proxy, e pode passar.
+            if status == 401 {
+                return Err(Ended::Fatal(
+                    "sua sessão terminou; saia da conta e entre de novo".into(),
+                ));
             }
             tracing::warn!(status, "upgrade WebSocket recusado");
             return Err(Ended::Lost);
@@ -214,6 +233,7 @@ async fn serve(
             command = commands.recv() => match command {
                 Some(WsCommand::Send(message)) => send_json(&mut socket, &message).await,
                 Some(WsCommand::Drop) => return Ended::Lost,
+                Some(WsCommand::Reconnect) => return Ended::Replaced,
                 Some(WsCommand::Shutdown) | None => {
                     let _ = timeout(CLOSE_TIMEOUT, socket.close(None)).await;
                     return Ended::Shutdown;
