@@ -217,6 +217,7 @@ pub enum IpcEvent {
     UpdateStatus(UpdateInfo),
     Toast {
         level: ToastLevel,
+        /// Uma segunda linha, se houver, detalha a primeira.
         message: String,
     },
     Error {

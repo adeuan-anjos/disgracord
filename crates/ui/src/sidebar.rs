@@ -202,7 +202,7 @@ impl Root {
         let name = self.name_of(person);
         let watch = self.watch_button(person, root, WATCH_WIDTH);
         let width = match watch {
-            Some(_) => ROW_WIDTH - WATCH_WIDTH - 8.,
+            Some(_) => ROW_WIDTH - WATCH_WIDTH - 12.,
             None => ROW_WIDTH,
         };
         let content = row(12.)
@@ -242,6 +242,8 @@ impl Root {
         }
         row(0.)
             .justify_between()
+            // Alinhado aos ícones das outras linhas.
+            .when(watch.is_some(), |this| this.pr(px(8.)))
             .child(person_popover(root, person, name, label, content))
             .children(watch)
             .into_any_element()

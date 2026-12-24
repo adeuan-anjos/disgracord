@@ -297,7 +297,7 @@ fn live_label(fps: u32, kbps: u32) -> String {
         return "Compartilhando a tela".into();
     }
     let mbps = format!("{:.1}", kbps as f32 / 1_000.).replace('.', ",");
-    format!("Compartilhando a tela · {fps} fps · {mbps} Mbps")
+    format!("Compartilhando a tela\n{fps} fps · {mbps} Mbps")
 }
 
 fn choices(root: &Entity<Root>, cx: &App) -> AnyElement {

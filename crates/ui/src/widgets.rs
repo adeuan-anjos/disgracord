@@ -64,8 +64,17 @@ pub fn heading(text: impl Into<SharedString>) -> Div {
         .child(text.into())
 }
 
+/// O que vier depois de uma quebra de linha vira a descrição, que não é cortada.
 pub fn toast(kind: ToastType, message: impl Into<SharedString>, cx: &mut App) {
-    ToastManager::add(ToastOptions::new().kind(kind).title(message), cx);
+    let message: SharedString = message.into();
+    let options = ToastOptions::new().kind(kind);
+    let options = match message.split_once('\n') {
+        Some((title, detail)) => options
+            .title(title.to_owned())
+            .description(detail.to_owned()),
+        None => options.title(message),
+    };
+    ToastManager::add(options, cx);
 }
 
 /// Mensagem de erro no corpo da tela.

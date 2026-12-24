@@ -358,15 +358,12 @@ impl Screens {
         self.stop_share();
         match reason {
             EndReason::SourceClosed => Some(Outcome::Info(
-                "O compartilhamento terminou: a janela ou tela escolhida não existe mais".into(),
+                "O compartilhamento terminou\nA janela ou tela escolhida não existe mais.".into(),
             )),
             EndReason::Failed { message } => {
-                self.status = ScreenShareStatus::Failed {
-                    message: message.clone(),
-                };
-                Some(Outcome::Problem(format!(
-                    "A tela não foi compartilhada: {message}"
-                )))
+                // O motivo fica no estado, onde cabe inteiro.
+                self.status = ScreenShareStatus::Failed { message };
+                Some(Outcome::Problem("A tela não foi compartilhada".into()))
             }
             EndReason::Stopped | EndReason::WindowClosed | EndReason::NotSharing => None,
         }
@@ -393,7 +390,7 @@ impl Screens {
                 None
             }
             EndReason::Failed { message } => Some(Outcome::Problem(format!(
-                "Não foi possível mostrar a tela de {}: {message}",
+                "Não foi possível mostrar a tela de {}\n{message}",
                 watch.setup.display_name
             ))),
             _ => None,
@@ -719,8 +716,14 @@ mod tests {
         assert_eq!(screens.state().share, ScreenShareStatus::Starting);
         let outcomes = until(&mut screens, &mut reports, failed).await;
         assert!(
-            matches!(&outcomes[..], [Outcome::Problem(m)] if m.contains("sem encoder")),
+            matches!(&outcomes[..], [Outcome::Problem(_)]),
             "{outcomes:?}"
+        );
+        assert_eq!(
+            screens.state().share,
+            ScreenShareStatus::Failed {
+                message: "sem encoder".into()
+            }
         );
 
         screens.start_share(access(), "cai".into()).unwrap();
