@@ -53,12 +53,14 @@ Enquanto você compartilha, o **Assistir** ao lado do seu próprio nome mostra a
 
 ### Prioridade para o jogo
 
-Com um jogo em uso, o programa faz os outros aplicativos cederem processador, placa de vídeo e memória. Dez segundos depois de você sair do jogo, tudo volta ao que era; se o programa for encerrado à força, volta quando ele abrir de novo. Dá para desligar em **Configurações → Janela e jogo**.
+Com um jogo em uso, o programa faz os outros aplicativos cederem processador, placa de vídeo e memória. Cerca de dez segundos depois de você sair do jogo, tudo volta ao que era; se o programa for encerrado à força, volta quando ele abrir de novo. Dá para desligar em **Configurações → Janela e jogo**.
 
-- **Como o jogo é reconhecido:** é a janela em foco que o próprio Windows registrou como jogo (a mesma lista do Modo de Jogo), ou que usa a tela cheia exclusiva do Direct3D.
-- **O que muda:** os outros aplicativos da sua sessão passam a prioridade abaixo do normal, modo de eficiência (EcoQoS), prioridade de memória baixa e prioridade de GPU abaixo do normal. Programas de voz, transmissão, áudio e sobreposição ficam como estão, e também os do próprio Windows e os abertos como Administrador.
-- **Ryzen X3D com dois CCDs:** um jogo sem anti-cheat é levado para o CCD com 3D V-Cache. Em jogos com anti-cheat, como PUBG e League of Legends, o programa não ajusta o processo do jogo: quem escolhe o CCD é o Windows com o driver de chipset da AMD, e o programa mostra se isso está acontecendo. Se não estiver, ele leva os outros aplicativos para o outro CCD.
-- **Outros processadores, inclusive Intel antigos:** não há CCD a escolher; vale a prioridade sobre os outros aplicativos, que pesa mais quanto menos núcleos houver.
+- **Como o jogo é reconhecido:** é a janela em foco que o próprio Windows registrou como jogo (a mesma lista do Modo de Jogo), ou que usa a tela cheia exclusiva do Direct3D. PUBG, League of Legends e alguns outros são reconhecidos também pelo nome.
+- **O que muda:** os outros aplicativos da sua sessão passam a prioridade abaixo do normal, modo de eficiência, prioridade de memória baixa (a memória deles é a primeira a ser liberada se faltar) e prioridade de GPU abaixo do normal, no que o Windows permitir. A prioridade do jogo em si não é alterada.
+- **O que não muda:** o que é do Windows, o que roda como Administrador e programas conhecidos de voz, transmissão, áudio e sobreposição, como Discord e OBS. Uma chamada de voz dentro do navegador não é reconhecida e cede como o resto do navegador.
+- **Ryzen X3D com 3D V-Cache em um só CCD:** o Windows com o driver de chipset da AMD já costuma levar o jogo para esse CCD, e o programa mostra se isso está acontecendo. Se não estiver, ele leva o jogo para lá e os outros aplicativos para o outro CCD.
+- **Anti-cheat:** o processo de um jogo protegido, como PUBG e League of Legends, nunca é ajustado; nesse caso, só os outros aplicativos mudam de CCD. Com um anti-cheat aberto no computador, isso vale para todos os jogos.
+- **Outros processadores, inclusive Intel antigos:** não há CCD a escolher; vale a prioridade sobre os outros aplicativos.
 
 ### Atualizações automáticas
 

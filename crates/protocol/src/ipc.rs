@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{AccessRequest, AdminUser, ChatMessage, ParticipantState, Role};
 
-pub const IPC_PROTOCOL_VERSION: u32 = 5;
+pub const IPC_PROTOCOL_VERSION: u32 = 6;
 /// Tamanho máximo do JSON de um frame.
 pub const MAX_IPC_FRAME: usize = 4 * 1024 * 1024;
 /// Maior PNG que cabe em `SendMessage::image_rgba_png` (vai em base64). Acima
@@ -277,6 +277,8 @@ pub struct DaemonSnapshot {
 /// O jogo que está com a prioridade. Só trafega neste computador.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GameStatus {
+    /// O daemon consegue vigiar jogos.
+    pub available: bool,
     /// Nome do executável, sem a extensão.
     pub game: Option<String>,
     pub cores: GameCores,
@@ -293,7 +295,9 @@ pub enum GameCores {
     VCache,
     /// O Windows, com o driver da AMD, já prefere o CCD com 3D V-Cache.
     VCacheByWindows,
-    /// Há um CCD com 3D V-Cache, mas nada garante que o jogo esteja nele.
+    /// O driver não age e o jogo é protegido: os outros programas saíram do caminho.
+    OthersMoved,
+    /// Há um CCD com 3D V-Cache, e ainda não se sabe se o jogo está nele.
     Undecided,
 }
 

@@ -311,6 +311,10 @@ impl App {
                 tracing::error!(%error, "sem prioridade para jogos");
                 None
             });
+        let game = GameStatus {
+            available: game_mode.is_some(),
+            ..GameStatus::default()
+        };
         let mut app = Self {
             cache: MediaCache::new(storage.media_cache_dir()),
             chat: storage.load_chat_state(),
@@ -335,7 +339,7 @@ impl App {
             screens,
             screen: LocalScreenState::default(),
             game_mode,
-            game: GameStatus::default(),
+            game,
             settings,
             settings_dirty_at: None,
             devices: AudioDeviceList::default(),
@@ -648,6 +652,7 @@ impl App {
                 if let Some(game_mode) = &self.game_mode {
                     game_mode.set_enabled(enabled);
                 }
+                self.broadcast_snapshot();
             }
             // Pertence à conexão: tratado em `on_ipc`.
             IpcCommand::SetWindowFocused(_) => {}

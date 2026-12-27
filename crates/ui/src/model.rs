@@ -222,19 +222,20 @@ pub fn device_label(devices: &[AudioDevice], selected: Option<&str>) -> (String,
 
 /// Uma linha sobre o jogo que está com a prioridade agora.
 pub fn game_line(status: &GameStatus) -> Option<String> {
+    if !status.available {
+        return Some("Indisponível agora.".into());
+    }
     let game = status.game.as_deref()?;
     let cores = match status.cores {
         GameCores::All => "",
-        GameCores::VCache => ", nos núcleos com 3D V-Cache",
-        GameCores::VCacheByWindows => {
-            ", nos núcleos com 3D V-Cache (escolha do Windows com o driver da AMD)"
+        GameCores::VCache => " Núcleos com 3D V-Cache escolhidos pelo Disgraçord.",
+        GameCores::VCacheByWindows => " O Windows já prefere os núcleos com 3D V-Cache.",
+        GameCores::OthersMoved => {
+            " O Windows não prefere os núcleos com 3D V-Cache; os outros programas saíram deles."
         }
-        GameCores::Undecided => {
-            ". O driver da AMD não está levando o jogo aos núcleos com 3D V-Cache; os outros \
-             programas foram para os demais núcleos"
-        }
+        GameCores::Undecided => " Verificando os núcleos com 3D V-Cache.",
     };
-    Some(format!("Ativo agora: {game}{cores}."))
+    Some(format!("Ativo: {game}.{cores}"))
 }
 
 /// O servidor conta em unidades UTF-16.

@@ -552,8 +552,8 @@ fn window_tab(root: &Entity<Root>, cx: &App) -> Div {
                     "game-priority",
                     "Prioridade para o jogo",
                     "Com um jogo em uso, os outros programas cedem processador, placa de vídeo e \
-                     memória. Voz, transmissão e sobreposições não mudam. Ao sair do jogo, tudo \
-                     volta ao normal.",
+                     memória, e voltam ao normal depois. Discord, OBS e outros programas \
+                     conhecidos de voz e transmissão não mudam.",
                     settings.game_priority,
                     on_value(root, |root, enabled, _| {
                         root.model.settings.game_priority = enabled;

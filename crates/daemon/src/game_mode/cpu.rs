@@ -42,8 +42,8 @@ impl SplitCache {
     }
 
     /// O Windows e o driver da AMD já mandam o trabalho para o V-Cache: o outro
-    /// CCD está estacionado ou é o menos preferido.
-    pub fn steered_by_windows(&self) -> bool {
+    /// CCD está estacionado ou é o menos preferido. `None` se ele não informar.
+    pub fn steered_by_windows(&self) -> Option<bool> {
         steered(self, &cpus())
     }
 }
@@ -67,14 +67,15 @@ fn split(caches: &[L3], cpus: &[Cpu]) -> Option<SplitCache> {
     (!split.cache.is_empty() && !split.other.is_empty()).then_some(split)
 }
 
-fn steered(split: &SplitCache, cpus: &[Cpu]) -> bool {
+fn steered(split: &SplitCache, cpus: &[Cpu]) -> Option<bool> {
     let of = |ids: &[u32]| -> Vec<Cpu> {
         let cpus = cpus.iter().filter(|cpu| ids.contains(&cpu.id));
         cpus.copied().collect()
     };
     let (cache, other) = (of(&split.cache), of(&split.other));
     let best = |cpus: &[Cpu]| cpus.iter().map(|cpu| cpu.class).max();
-    !other.is_empty() && (other.iter().all(|cpu| cpu.parked) || best(&cache) > best(&other))
+    let (on_cache, on_other) = (best(&cache)?, best(&other)?);
+    Some(other.iter().all(|cpu| cpu.parked) || on_cache > on_other)
 }
 
 fn cpus() -> Vec<Cpu> {
@@ -174,6 +175,13 @@ fn for_each_record(
     }
 }
 
+/// Dois CPU Sets que existem neste computador.
+#[cfg(test)]
+pub fn two_ids() -> [u32; 2] {
+    let cpus = cpus();
+    [cpus[0].id, cpus[1].id]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -234,13 +242,13 @@ mod tests {
         let on_cache = |i: u8| i < 16;
         // Medido em um 9950X3D: sem jogo, o Windows prefere o CCD sem V-Cache.
         let idle = machine(32, |i| if on_cache(i) { 7 } else { 14 }, |_| false);
-        assert!(!steered(&split, &idle));
+        assert_eq!(steered(&split, &idle), Some(false));
         // Com o PUBG em foco, ele inverte e estaciona o outro.
         let game = machine(32, |i| if on_cache(i) { 14 } else { 7 }, |i| !on_cache(i));
-        assert!(steered(&split, &game));
+        assert_eq!(steered(&split, &game), Some(true));
         let equal = machine(32, |_| 5, |_| false);
-        assert!(!steered(&split, &equal));
-        assert!(!steered(&split, &[]));
+        assert_eq!(steered(&split, &equal), Some(false));
+        assert_eq!(steered(&split, &[]), None);
     }
 
     #[test]

@@ -6,12 +6,12 @@
 //! não o jogo que sobe. Assim o efeito é o mesmo sem mexer em um processo que o
 //! anti-cheat protege.
 //!
-//! Em um Ryzen com V-Cache em só um CCD, um jogo sem anti-cheat é levado para lá.
-//! Com anti-cheat, quem escolhe os núcleos é o Windows com o driver da AMD; se
-//! eles não o fizerem, os outros programas vão para o outro CCD.
+//! Em um Ryzen com V-Cache em só um CCD, o Windows com o driver da AMD já costuma
+//! levar o jogo para lá. Quando não levam, este módulo leva o jogo, se ele não
+//! tiver anti-cheat, e manda os outros programas para o outro CCD.
 //!
-//! O que muda fica anotado em disco antes de mudar: depois de uma queda, o
-//! próximo início desfaz.
+//! O que muda fica anotado em disco antes de mudar, e a anotação só sai depois de
+//! confirmado que voltou: após uma queda, o próximo início desfaz.
 
 mod cpu;
 mod process;
@@ -31,18 +31,21 @@ use windows::Win32::Foundation::{ERROR_SUCCESS, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, RRF_RT_REG_SZ, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW,
 };
+use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
-use windows::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
+use windows::Win32::UI::Shell::{
+    QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GetForegroundWindow, GetMessageW,
     GetWindowThreadProcessId, KillTimer, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
-    SetTimer, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_QUIT, WM_TIMER,
+    SetTimer, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_TIMER,
 };
 use windows::core::{Owned, PWSTR, w};
 
 use self::cpu::SplitCache;
-use self::process::{Entry, Lowered, Process};
+use self::process::{Changed, Entry, Process};
 use crate::storage::write_atomic;
 
 /// O foco mudou, ou a preferência.
@@ -53,8 +56,11 @@ const TICK: Duration = Duration::from_secs(5);
 const RECHECKS: u32 = 6;
 /// Tempo fora do jogo, em um Alt+Tab, até devolver tudo.
 const AWAY: Duration = Duration::from_secs(10);
-/// A troca de preferência do driver da AMD não é instantânea.
+/// Quantas conferências seguidas sem o driver da AMD agir até agirmos: a troca de
+/// preferência dele não é instantânea.
 const STEERING_TICKS: u32 = 3;
+/// Novas tentativas de devolver o que falhou, antes de deixar para o próximo início.
+const RESTORE_RETRIES: u32 = 12;
 
 const JOURNAL: &str = "game-mode.json";
 
@@ -68,16 +74,19 @@ const ANTI_CHEATS: [&str; 7] = [
     "faceit",
     "gameguard",
 ];
-/// Jogos protegidos, mesmo que o anti-cheat não apareça na lista de processos.
-const PROTECTED_GAMES: [&str; 8] = [
-    "tslgame",
-    "league of legends",
-    "valorant",
-    "cod",
-    "fortniteclient",
-    "r5apex",
-    "cs2",
-    "rainbowsix",
+/// Jogos com anti-cheat, pelo executável: reconhecidos mesmo sem o registro do
+/// Windows, e nunca abertos para ajuste.
+const PROTECTED_GAMES: [&str; 10] = [
+    "tslgame.exe",
+    "league of legends.exe",
+    "valorant-win64-shipping.exe",
+    "cod.exe",
+    "cs2.exe",
+    "fortniteclient-win64-shipping.exe",
+    "r5apex.exe",
+    "r5apex_dx12.exe",
+    "rainbowsix.exe",
+    "rainbowsix_dx11.exe",
 ];
 /// Registrados pelo Windows como jogo, mas são só a janela de entrada.
 const LAUNCHERS: [&str; 3] = ["leagueclient", "riotclient", "execpubg"];
@@ -119,6 +128,7 @@ fn starts_with_any(name: &str, prefixes: &[&str]) -> bool {
 /// Vigia o jogo em uma thread própria. Parar, ou soltar, desfaz tudo.
 pub struct GameMode {
     enabled: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
     thread_id: u32,
     thread: Option<JoinHandle<()>>,
 }
@@ -132,23 +142,29 @@ impl GameMode {
     ) -> std::io::Result<Self> {
         let journal = root.join(JOURNAL);
         let enabled = Arc::new(AtomicBool::new(enabled));
-        let shared = Arc::clone(&enabled);
+        let stop = Arc::new(AtomicBool::new(false));
+        let shared = (Arc::clone(&enabled), Arc::clone(&stop));
         let (ready_tx, ready) = channel();
         let thread = thread::Builder::new()
             .name("game-mode".into())
             .spawn(move || {
-                let mut message = MSG::default();
-                // SAFETY: cria a fila de mensagens antes de alguém postar nela.
-                let id = unsafe {
-                    let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
-                    GetCurrentThreadId()
+                let (enabled, stop) = shared;
+                let hook = match Hook::install() {
+                    Ok(hook) => hook,
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(error));
+                        return;
+                    }
                 };
-                let _ = ready_tx.send(id);
-                Watcher::new(journal, shared, events).run();
+                // SAFETY: consulta sem argumentos.
+                let _ = ready_tx.send(Ok(unsafe { GetCurrentThreadId() }));
+                Watcher::new(journal, enabled, stop, events).run();
+                drop(hook);
             })?;
-        let thread_id = ready.recv().map_err(std::io::Error::other)?;
+        let thread_id = ready.recv().map_err(std::io::Error::other)??;
         Ok(Self {
             enabled,
+            stop,
             thread_id,
             thread: Some(thread),
         })
@@ -159,18 +175,23 @@ impl GameMode {
         self.post(WM_CHECK);
     }
 
-    fn post(&self, message: u32) {
+    fn post(&self, message: u32) -> bool {
         // SAFETY: a fila existe desde `start`; sem a thread, a chamada só falha.
-        let _ = unsafe { PostThreadMessageW(self.thread_id, message, WPARAM(0), LPARAM(0)) };
+        unsafe { PostThreadMessageW(self.thread_id, message, WPARAM(0), LPARAM(0)) }.is_ok()
     }
 }
 
 impl Drop for GameMode {
     fn drop(&mut self) {
-        self.post(WM_QUIT);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        self.stop.store(true, Ordering::Relaxed);
+        let Some(thread) = self.thread.take() else {
+            return;
+        };
+        // Com a fila cheia o aviso é recusado, mas a thread a esvazia e vê `stop`.
+        while !self.post(WM_CHECK) && !thread.is_finished() {
+            thread::sleep(Duration::from_millis(10));
         }
+        let _ = thread.join();
     }
 }
 
@@ -191,40 +212,18 @@ unsafe extern "system" fn foreground_changed(
     let _ = unsafe { PostThreadMessageW(THREAD.get(), WM_CHECK, WPARAM(0), LPARAM(0)) };
 }
 
-struct Watcher {
-    journal: PathBuf,
-    enabled: Arc<AtomicBool>,
-    events: UnboundedSender<GameStatus>,
-    split: Option<SplitCache>,
-    timer: usize,
-    rechecks: u32,
-    session: Option<Session>,
-    status: GameStatus,
-}
+/// Aviso de troca de janela. Roda fora do contexto: nada é carregado em outros
+/// processos.
+struct Hook(HWINEVENTHOOK);
 
-impl Watcher {
-    fn new(
-        journal: PathBuf,
-        enabled: Arc<AtomicBool>,
-        events: UnboundedSender<GameStatus>,
-    ) -> Self {
-        Self {
-            journal,
-            enabled,
-            events,
-            split: SplitCache::detect(),
-            timer: 0,
-            rechecks: 0,
-            session: None,
-            status: GameStatus::default(),
-        }
-    }
-
-    fn run(mut self) {
-        undo_journal(&self.journal, self.split.as_ref());
-        // SAFETY: laço de mensagens padrão desta thread. O aviso roda fora do
-        // contexto: nada é carregado em outros processos.
+impl Hook {
+    /// Vale para a thread atual, que precisa ter um laço de mensagens.
+    fn install() -> std::io::Result<Self> {
+        let mut message = MSG::default();
+        // SAFETY: `PeekMessageW` cria a fila antes de alguém postar nela; a rotina
+        // do aviso é `'static`.
         unsafe {
+            let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
             THREAD.set(GetCurrentThreadId());
             let hook = SetWinEventHook(
                 EVENT_SYSTEM_FOREGROUND,
@@ -236,44 +235,105 @@ impl Watcher {
                 WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
             );
             if hook.is_invalid() {
-                tracing::error!("sem avisos de troca de janela; prioridade para jogos desligada");
+                return Err(std::io::Error::other("sem avisos de troca de janela"));
+            }
+            Ok(Self(hook))
+        }
+    }
+}
+
+impl Drop for Hook {
+    fn drop(&mut self) {
+        // SAFETY: instalado em `install`, nesta mesma thread.
+        let _ = unsafe { UnhookWinEvent(self.0) };
+    }
+}
+
+struct Watcher {
+    journal: PathBuf,
+    enabled: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    events: UnboundedSender<GameStatus>,
+    split: Option<SplitCache>,
+    timer: usize,
+    rechecks: u32,
+    session: Option<Session>,
+    /// O que ainda não voltou ao normal, e quantas tentativas restam.
+    pending: Vec<Changed>,
+    retries: u32,
+    status: GameStatus,
+}
+
+impl Watcher {
+    fn new(
+        journal: PathBuf,
+        enabled: Arc<AtomicBool>,
+        stop: Arc<AtomicBool>,
+        events: UnboundedSender<GameStatus>,
+    ) -> Self {
+        Self {
+            journal,
+            enabled,
+            stop,
+            events,
+            split: SplitCache::detect(),
+            timer: 0,
+            rechecks: 0,
+            session: None,
+            pending: Vec::new(),
+            retries: 0,
+            status: idle_status(),
+        }
+    }
+
+    fn run(mut self) {
+        match load_journal(&self.journal) {
+            Ok(changed) => self.restore(changed),
+            Err(error) => {
+                // Gravar por cima perderia o que falta devolver.
+                tracing::error!(%error, "anotação de prioridades ilegível; nada será mudado");
+                let _ = self.events.send(GameStatus::default()); // indisponível
                 return;
             }
-            self.check(true);
-            let mut message = MSG::default();
-            while GetMessageW(&mut message, None, 0, 0).0 > 0 {
-                match message.message {
-                    WM_CHECK => self.check(true),
-                    WM_TIMER => self.check(false),
-                    _ => {
-                        DispatchMessageW(&message);
-                    }
+        }
+        self.check(true);
+        let mut message = MSG::default();
+        // SAFETY: laço de mensagens padrão desta thread.
+        while !self.stop.load(Ordering::Relaxed)
+            && unsafe { GetMessageW(&mut message, None, 0, 0) }.0 > 0
+        {
+            match message.message {
+                WM_CHECK => self.check(true),
+                WM_TIMER if message.wParam.0 == self.timer => self.check(false),
+                _ => {
+                    // SAFETY: mensagem recebida acima.
+                    unsafe { DispatchMessageW(&message) };
                 }
             }
-            let _ = UnhookWinEvent(hook);
         }
         self.finish();
     }
 
     /// `changed`: o foco ou a preferência mudou; senão, é o relógio.
     fn check(&mut self, changed: bool) {
-        if changed {
-            self.rechecks = RECHECKS;
+        if !self.pending.is_empty() && self.retries > 0 && !changed {
+            self.retries -= 1;
+            let pending = std::mem::take(&mut self.pending);
+            self.restore(pending);
         }
-        let game = self.enabled.load(Ordering::Relaxed).then(game_in_front);
-        let front = match game {
-            None => {
-                self.finish();
-                self.rechecks = 0;
-                None
-            }
-            Some(front) => front,
+        self.rechecks = if changed {
+            RECHECKS
+        } else {
+            self.rechecks.saturating_sub(1)
         };
+        let enabled = self.enabled.load(Ordering::Relaxed);
+        let front = enabled.then(game_in_front).flatten();
+        if !enabled {
+            self.finish();
+            self.rechecks = 0;
+        }
         if let Some(session) = &mut self.session {
-            if front
-                .as_ref()
-                .is_some_and(|game| game.pid == session.game.pid)
-            {
+            if front.as_ref().is_some_and(|game| game.is(&session.game)) {
                 session.left_at = None;
             } else {
                 let left_at = *session.left_at.get_or_insert_with(Instant::now);
@@ -286,21 +346,32 @@ impl Watcher {
             && self.session.is_none()
         {
             tracing::info!("jogo em primeiro plano; o resto cede prioridade");
-            self.session = Some(Session::new(game));
+            self.session = Some(Session::new(game, registered_games()));
         }
         if let Some(session) = &mut self.session {
-            if !changed || session.ticks == 0 {
-                session.tick(&process::list(), self.split.as_ref(), &self.journal);
+            if (!changed || session.is_new())
+                && let Some(entries) = process::list()
+            {
+                let steered = self.split.as_ref().and_then(SplitCache::steered_by_windows);
+                let split = self.split.as_ref().map(|split| (split, steered));
+                session.tick(&entries, split, &self.journal, &self.pending);
             }
             let status = session.status(self.split.is_some());
             self.report(status);
         }
 
-        self.rechecks = self.rechecks.saturating_sub(u32::from(!changed));
-        self.set_timer(self.session.is_some() || self.rechecks > 0);
+        let waiting = self.rechecks > 0
+            // Algo em tela cheia que ainda não se sabe se é jogo.
+            || (enabled && self.session.is_none() && is_fullscreen())
+            || (!self.pending.is_empty() && self.retries > 0);
+        if !self.set_timer(self.session.is_some() || waiting) {
+            // Sem o relógio, ninguém devolveria as prioridades.
+            tracing::error!("sem temporizador; prioridade para jogos suspensa");
+            self.finish();
+        }
     }
 
-    fn set_timer(&mut self, on: bool) {
+    fn set_timer(&mut self, on: bool) -> bool {
         // SAFETY: timer desta thread, sem janela nem rotina.
         unsafe {
             if on && self.timer == 0 {
@@ -310,14 +381,30 @@ impl Watcher {
                 self.timer = 0;
             }
         }
+        !on || self.timer != 0
     }
 
     fn finish(&mut self) {
         if let Some(session) = self.session.take() {
-            session.end(process::list, self.split.as_ref(), &self.journal);
-            tracing::info!("prioridades devolvidas");
+            let mut changed = session.changed;
+            changed.extend(self.pending.drain(..).map(|c| (c.pid, c)));
+            self.retries = RESTORE_RETRIES;
+            self.restore(changed.into_values().collect());
         }
-        self.report(GameStatus::default());
+        self.report(idle_status());
+    }
+
+    fn restore(&mut self, changed: Vec<Changed>) {
+        if self.retries == 0 {
+            self.retries = RESTORE_RETRIES;
+        }
+        self.pending = restore_all(changed, process::list);
+        if self.pending.is_empty() {
+            let _ = std::fs::remove_file(&self.journal);
+        } else {
+            tracing::warn!(count = self.pending.len(), "prioridades ainda por devolver");
+            save_journal(&self.journal, self.pending.iter());
+        }
     }
 
     fn report(&mut self, status: GameStatus) {
@@ -326,6 +413,77 @@ impl Watcher {
             let _ = self.events.send(status);
         }
     }
+}
+
+fn idle_status() -> GameStatus {
+    GameStatus {
+        available: true,
+        ..GameStatus::default()
+    }
+}
+
+fn load_journal(journal: &Path) -> std::io::Result<Vec<Changed>> {
+    match std::fs::read(journal) {
+        Ok(json) => Ok(serde_json::from_slice(&json)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Sem a anotação em disco, nada pode mudar.
+fn save_journal<'a>(journal: &Path, changed: impl Iterator<Item = &'a Changed>) -> bool {
+    let changed: Vec<_> = changed.collect();
+    let saved = serde_json::to_vec(&changed)
+        .map_err(std::io::Error::other)
+        .and_then(|json| write_atomic(journal, &json));
+    if let Err(error) = &saved {
+        tracing::warn!(%error, "prioridades não anotadas");
+    }
+    saved.is_ok()
+}
+
+/// Devolve tudo, também a quem nasceu de um processo rebaixado e herdou a
+/// prioridade. O resultado é o que ainda falta.
+fn restore_all(changed: Vec<Changed>, list: impl Fn() -> Option<Vec<Entry>>) -> Vec<Changed> {
+    let mut family: HashMap<u32, u64> = changed.iter().map(|c| (c.pid, c.created)).collect();
+    let mut pending = changed;
+    if pending.is_empty() {
+        return pending;
+    }
+    // A segunda passada pega os que nasceram durante a primeira.
+    for _ in 0..2 {
+        let entries = list().unwrap_or_default();
+        for (entry, process, created) in by_age(&entries, |e| {
+            !family.contains_key(&e.pid) && !is_protected(&e.name)
+        }) {
+            // Em ordem de criação, o neto encontra o filho já na família.
+            if family
+                .get(&entry.parent)
+                .is_some_and(|&parent| parent <= created)
+            {
+                family.insert(entry.pid, created);
+                pending.extend(Changed::inherited(&process, entry.pid));
+            }
+        }
+        pending.retain(|changed| !changed.restore());
+    }
+    pending
+}
+
+/// Os processos que `keep` aceita, abertos só para consulta, do mais antigo para o
+/// mais novo.
+fn by_age(entries: &[Entry], keep: impl Fn(&Entry) -> bool) -> Vec<(&Entry, Process, u64)> {
+    let mut found: Vec<_> = entries
+        .iter()
+        .filter(|entry| keep(entry))
+        .filter_map(|entry| {
+            let process = Process::query(entry.pid)?;
+            let created = process.created()?;
+            Some((entry, process, created))
+        })
+        .collect();
+    found.sort_by_key(|&(_, _, created)| created);
+    found
 }
 
 /// O jogo com a janela em foco.
@@ -338,14 +496,21 @@ struct Game {
 
 impl Game {
     fn name(&self) -> String {
-        self.path
-            .file_stem()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default()
+        let name = self.path.file_stem().unwrap_or_default();
+        name.to_string_lossy().into_owned()
+    }
+
+    /// O executável em minúsculas.
+    fn file(&self) -> String {
+        lower(&self.path.file_name().unwrap_or_default().to_string_lossy())
+    }
+
+    fn is(&self, other: &Self) -> bool {
+        (self.pid, self.created) == (other.pid, other.created)
     }
 
     fn running(&self) -> bool {
-        Process::query(self.pid).is_some_and(|p| p.created() == Some(self.created))
+        !matches!(Process::find(self.pid, self.created), Ok(None))
     }
 }
 
@@ -362,11 +527,13 @@ fn game_in_front() -> Option<Game> {
         created: process.created()?,
         path: process.path()?,
     };
-    let name = lower(&game.path.file_name()?.to_string_lossy());
+    let name = game.file();
     if starts_with_any(&name, &LAUNCHERS) || starts_with_any(&name, &KEPT) {
         return None;
     }
-    (is_exclusive_fullscreen() || is_registered_game(&game.path)).then_some(game)
+    let known = PROTECTED_GAMES.contains(&name.as_str());
+    (known || is_exclusive_fullscreen() || registered_games().contains(&lower_path(&game.path)))
+        .then_some(game)
 }
 
 fn is_exclusive_fullscreen() -> bool {
@@ -374,17 +541,24 @@ fn is_exclusive_fullscreen() -> bool {
     unsafe { SHQueryUserNotificationState() }.is_ok_and(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN)
 }
 
+/// Inclui um vídeo ou apresentação: não basta para dizer que é um jogo.
+fn is_fullscreen() -> bool {
+    // SAFETY: consulta sem argumentos.
+    unsafe { SHQueryUserNotificationState() }
+        .is_ok_and(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN || s == QUNS_BUSY)
+}
+
 fn lower(text: &str) -> String {
     text.to_lowercase()
 }
 
-fn is_registered_game(path: &Path) -> bool {
-    let path = lower(&path.to_string_lossy());
-    registered_games().any(|game| lower(&game) == path)
+fn lower_path(path: &Path) -> String {
+    lower(&path.to_string_lossy())
 }
 
-/// Os executáveis que o Windows (Modo de Jogo e Game Bar) reconheceu como jogos.
-fn registered_games() -> impl Iterator<Item = String> {
+/// Os executáveis que o Windows (Modo de Jogo e Game Bar) reconheceu como jogos, em
+/// minúsculas.
+fn registered_games() -> HashSet<String> {
     let mut key = HKEY::default();
     // SAFETY: ponteiros válidos; a chave é fechada por `Owned`.
     let children = unsafe {
@@ -422,16 +596,20 @@ fn registered_games() -> impl Iterator<Item = String> {
         };
         let length = path.iter().position(|&c| c == 0).unwrap_or(0);
         // Sem o valor, a entrada é de um jogo que nunca rodou aqui.
-        Some((result == ERROR_SUCCESS).then(|| String::from_utf16_lossy(&path[..length])))
+        Some((result == ERROR_SUCCESS).then(|| lower(&String::from_utf16_lossy(&path[..length]))))
     })
     .flatten()
+    .collect()
 }
 
+/// Um jogo ou anti-cheat que nunca é aberto, nem para consulta.
+fn is_protected(name: &str) -> bool {
+    PROTECTED_GAMES.contains(&name) || starts_with_any(name, &ANTI_CHEATS)
+}
+
+/// Na dúvida, sim: um anti-cheat aberto vale para qualquer jogo.
 fn has_anti_cheat(game: &str, entries: &[Entry]) -> bool {
-    starts_with_any(&lower(game), &PROTECTED_GAMES)
-        || entries
-            .iter()
-            .any(|e| starts_with_any(&e.name, &ANTI_CHEATS))
+    is_protected(game) || entries.iter().any(|e| is_protected(&e.name))
 }
 
 /// A pasta do jogo inteiro: os ajudantes dele não são segundo plano.
@@ -447,7 +625,7 @@ fn install_dir(exe: &Path) -> PathBuf {
 }
 
 fn is_inside(path: &Path, folder: &Path) -> bool {
-    Path::new(&lower(&path.to_string_lossy())).starts_with(lower(&folder.to_string_lossy()))
+    Path::new(&lower_path(path)).starts_with(lower_path(folder))
 }
 
 /// O jogo e quem o abriu. Nenhum deles é sequer aberto para consulta.
@@ -463,187 +641,198 @@ fn family(game: u32, entries: &[Entry]) -> HashSet<u32> {
     family
 }
 
+fn windows_dir() -> Option<PathBuf> {
+    let mut path = [0u16; 260];
+    // SAFETY: a fatia leva o próprio tamanho.
+    let length = unsafe { GetSystemWindowsDirectoryW(Some(&mut path)) } as usize;
+    (1..path.len())
+        .contains(&length)
+        .then(|| String::from_utf16_lossy(&path[..length]).into())
+}
+
 /// O que foi mudado enquanto um jogo está em primeiro plano.
 struct Session {
     game: Game,
-    protected: bool,
+    /// Outros jogos do Windows: um deles em segundo plano também não é ajustado.
+    games: HashSet<String>,
     left_at: Option<Instant>,
-    ticks: u32,
-    lowered: HashMap<u32, Lowered>,
-    /// Já examinados, com quem os criou: um PID reaproveitado muda o par.
-    seen: HashSet<(u32, u32, String)>,
-    /// O jogo recebeu os núcleos com V-Cache daqui.
-    placed: bool,
+    started: bool,
+    changed: HashMap<u32, Changed>,
+    /// `(pid, criação)` dos já examinados.
+    seen: HashSet<(u32, u64)>,
+    /// O Windows prefere o CCD com V-Cache.
     steered: bool,
-    /// O segundo plano está no outro CCD.
-    moved: bool,
+    /// Conferências seguidas em que não preferiu.
+    unsteered: u32,
 }
 
 impl Session {
-    fn new(game: Game) -> Self {
+    fn new(game: Game, games: HashSet<String>) -> Self {
         Self {
             game,
-            protected: true,
+            games,
             left_at: None,
-            ticks: 0,
-            lowered: HashMap::new(),
+            started: false,
+            changed: HashMap::new(),
             seen: HashSet::new(),
-            placed: false,
             steered: false,
-            moved: false,
+            unsteered: 0,
         }
     }
 
-    fn tick(&mut self, entries: &[Entry], split: Option<&SplitCache>, journal: &Path) {
-        if self.ticks == 0 {
-            self.protected = has_anti_cheat(&self.game.name(), entries);
-            if !self.protected
-                && let Some(split) = split
-                && let Some(process) = Process::place(self.game.pid)
-                && process.created() == Some(self.game.created)
-                && process.cpu_sets().is_empty()
-            {
-                self.placed = process.set_cpu_sets(&split.cache);
-            }
-        }
-        self.ticks = self.ticks.saturating_add(1);
+    fn is_new(&self) -> bool {
+        !self.started
+    }
 
+    /// `pending` são os que faltam devolver de antes: continuam na anotação.
+    fn tick(
+        &mut self,
+        entries: &[Entry],
+        split: Option<(&SplitCache, Option<bool>)>,
+        journal: &Path,
+        pending: &[Changed],
+    ) {
+        self.started = true;
         let new = self.background(entries);
-        if let Some(split) = split {
-            self.steered = split.steered_by_windows();
-            // Mandar trabalho a um CCD estacionado o acordaria, e o jogo poderia
-            // ir junto: só vale quando ninguém está cuidando disso.
-            self.moved = !self.steered && self.ticks >= STEERING_TICKS;
+        for changed in &new {
+            self.changed.insert(changed.pid, changed.clone());
         }
-        for process in &new {
-            self.lowered.insert(process.pid, process.clone());
-        }
-        let mut placing = Vec::new();
-        for process in self.lowered.values_mut() {
-            if process.moved != self.moved {
-                process.moved = self.moved;
-                placing.push(process.clone());
+        let saved = new.is_empty() || self.save(journal, pending);
+        for changed in &new {
+            if !saved {
+                self.seen.remove(&(changed.pid, changed.created)); // tenta de novo depois
+            }
+            if !saved || !changed.lower() {
+                self.changed.remove(&changed.pid);
             }
         }
-        if (!new.is_empty() || !placing.is_empty()) && !self.save(journal) {
+        if let Some((split, steered)) = split {
+            self.steer(entries, split, steered, journal, pending);
+        }
+    }
+
+    /// Só age quando o driver da AMD não age: mandar trabalho a um CCD estacionado o
+    /// acordaria, e o jogo poderia ir junto.
+    fn steer(
+        &mut self,
+        entries: &[Entry],
+        split: &SplitCache,
+        steered: Option<bool>,
+        journal: &Path,
+        pending: &[Changed],
+    ) {
+        // Fora do jogo, a preferência do Windows é outra e não diz nada.
+        if self.left_at.is_some() {
+            self.unsteered = 0;
             return;
         }
-        new.iter().for_each(Lowered::lower);
-        if let Some(split) = split {
-            for process in placing {
-                process.place(&split.other, process.moved);
+        let Some(steered) = steered else { return };
+        self.steered = steered;
+        if steered {
+            self.unsteered = 0;
+            for (pid, changed) in &mut self.changed {
+                // O jogo que levamos fica: é para onde o Windows também aponta.
+                if *pid != self.game.pid && changed.sets.is_some() {
+                    changed.unplace();
+                }
+            }
+            return;
+        }
+        self.unsteered = self.unsteered.saturating_add(1);
+        if self.unsteered < STEERING_TICKS {
+            return;
+        }
+        let mut placing = Vec::new();
+        if !has_anti_cheat(&self.game.file(), entries) {
+            let (pid, created) = (self.game.pid, self.game.created);
+            let game = self.changed.entry(pid);
+            let game = game.or_insert_with(|| Changed::untouched(pid, created));
+            if game.is_free() {
+                game.sets = Some(split.cache.clone());
+                placing.push(pid);
+            }
+        }
+        for (pid, changed) in &mut self.changed {
+            if *pid != self.game.pid && changed.is_free() {
+                changed.sets = Some(split.other.clone());
+                placing.push(*pid);
+            }
+        }
+        let saved = placing.is_empty() || self.save(journal, pending);
+        for pid in placing {
+            if let Some(changed) = self.changed.get_mut(&pid)
+                && !(saved && changed.place())
+            {
+                changed.sets = None;
             }
         }
     }
 
     /// Processos ainda não examinados que devem ceder a vez.
-    fn background(&mut self, entries: &[Entry]) -> Vec<Lowered> {
-        let own = session_of_this_process();
+    fn background(&mut self, entries: &[Entry]) -> Vec<Changed> {
+        let (Some(own), Some(windows)) = (process::session_of(std::process::id()), windows_dir())
+        else {
+            return Vec::new();
+        };
         let family = family(self.game.pid, entries);
         let game_dir = install_dir(&self.game.path);
-        let windows = std::env::var_os("SystemRoot").map(PathBuf::from);
-        let key = |e: &Entry| (e.pid, e.parent, e.name.clone());
-        let current: HashSet<_> = entries.iter().map(key).collect();
+        let candidates = by_age(entries, |entry| {
+            !family.contains(&entry.pid)
+                && !is_protected(&entry.name)
+                && process::session_of(entry.pid) == Some(own)
+        });
+        let current: HashSet<_> = candidates.iter().map(|(e, _, c)| (e.pid, *c)).collect();
         self.seen.retain(|seen| current.contains(seen));
 
-        let mut found = Vec::new();
-        for entry in entries {
-            if !self.seen.insert(key(entry))
-                || family.contains(&entry.pid)
-                || starts_with_any(&entry.name, &KEPT)
-                || starts_with_any(&entry.name, &ANTI_CHEATS)
-                || starts_with_any(&entry.name, &PROTECTED_GAMES)
-                || own.is_none()
-                || process::session_of(entry.pid) != own
-            {
+        let mut found: HashMap<u32, Changed> = HashMap::new();
+        for (entry, process, created) in candidates {
+            if self.seen.contains(&(entry.pid, created)) {
                 continue;
             }
-            let Some(path) = Process::query(entry.pid).and_then(|p| p.path()) else {
-                continue;
+            let Some(path) = process.path() else {
+                continue; // tenta de novo na próxima volta
             };
-            // O Windows cuida do que é dele (janelas, menu Iniciar, som).
-            if windows.as_ref().is_none_or(|dir| is_inside(&path, dir))
+            self.seen.insert((entry.pid, created));
+            let parent = found.get(&entry.parent).or(self.changed.get(&entry.parent));
+            let of_lowered = parent.is_some_and(|parent| parent.created <= created);
+            let kept = starts_with_any(&entry.name, &KEPT)
+                // O Windows cuida do que é dele (janelas, menu Iniciar, som).
+                || is_inside(&path, &windows)
                 || is_inside(&path, &game_dir)
-            {
-                continue;
+                || self.games.contains(&lower_path(&path));
+            if !kept {
+                found
+                    .extend(Changed::plan(&process, entry.pid, of_lowered).map(|c| (entry.pid, c)));
+            } else if of_lowered && let Some(born_low) = Changed::inherited(&process, entry.pid) {
+                born_low.restore();
             }
-            found.extend(Lowered::plan(entry.pid, self.lowered.get(&entry.parent)));
         }
-        found
+        found.into_values().collect()
     }
 
-    /// Sem a anotação em disco, nada muda.
-    fn save(&self, journal: &Path) -> bool {
-        let lowered: Vec<_> = self.lowered.values().collect();
-        let saved = serde_json::to_vec(&lowered)
-            .map_err(std::io::Error::other)
-            .and_then(|json| write_atomic(journal, &json));
-        if let Err(error) = &saved {
-            tracing::warn!(%error, "sem anotar as prioridades, nada muda");
-        }
-        saved.is_ok()
-    }
-
-    fn end(mut self, list: impl Fn() -> Vec<Entry>, split: Option<&SplitCache>, journal: &Path) {
-        let other = split.map(|split| split.other.as_slice());
-        if self.placed
-            && let Some(split) = split
-            && let Some(process) = Process::place(self.game.pid)
-            && process.created() == Some(self.game.created)
-            && process.cpu_sets() == split.cache
-        {
-            process.set_cpu_sets(&[]);
-        }
-        // Quem nasceu depois da última volta herdou a prioridade baixa do pai. A
-        // segunda passada pega os que nasceram durante a primeira.
-        for _ in 0..2 {
-            for process in self.background(&list()) {
-                self.lowered.insert(process.pid, process);
-            }
-            for process in self.lowered.values() {
-                process.restore(other);
-            }
-        }
-        let _ = std::fs::remove_file(journal);
+    fn save(&self, journal: &Path, pending: &[Changed]) -> bool {
+        save_journal(journal, self.changed.values().chain(pending))
     }
 
     fn status(&self, split: bool) -> GameStatus {
+        let placed = |pid: &u32| self.changed.get(pid).is_some_and(|c| c.sets.is_some());
         let cores = if !split {
             GameCores::All
-        } else if self.placed {
+        } else if placed(&self.game.pid) {
             GameCores::VCache
         } else if self.steered {
             GameCores::VCacheByWindows
+        } else if self.changed.keys().any(placed) {
+            GameCores::OthersMoved
         } else {
             GameCores::Undecided
         };
         GameStatus {
+            available: true,
             game: Some(self.game.name()),
             cores,
         }
     }
-}
-
-fn session_of_this_process() -> Option<u32> {
-    process::session_of(std::process::id())
-}
-
-/// Desfaz o que um daemon encerrado à força deixou para trás.
-fn undo_journal(journal: &Path, split: Option<&SplitCache>) {
-    let Ok(json) = std::fs::read(journal) else {
-        return;
-    };
-    match serde_json::from_slice::<Vec<Lowered>>(&json) {
-        Ok(lowered) => {
-            let other = split.map(|split| split.other.as_slice());
-            for process in &lowered {
-                process.restore(other);
-            }
-            tracing::info!(count = lowered.len(), "prioridades de antes devolvidas");
-        }
-        Err(error) => tracing::warn!(%error, "anotação de prioridades ilegível"),
-    }
-    let _ = std::fs::remove_file(journal);
 }
 
 #[cfg(test)]
@@ -662,10 +851,10 @@ mod tests {
 
     #[test]
     fn protected_games_are_recognized() {
-        assert!(has_anti_cheat("TslGame", &[]));
-        assert!(has_anti_cheat("League of Legends", &[]));
-        assert!(!has_anti_cheat("GTAIV", &[entry(1, 0, "explorer.exe")]));
-        assert!(has_anti_cheat("outro", &[entry(1, 0, "beservice.exe")]));
+        assert!(has_anti_cheat("tslgame.exe", &[]));
+        assert!(has_anti_cheat("league of legends.exe", &[]));
+        assert!(!has_anti_cheat("gtaiv.exe", &[entry(1, 0, "code.exe")]));
+        assert!(has_anti_cheat("outro.exe", &[entry(1, 0, "beservice.exe")]));
     }
 
     #[test]
@@ -760,14 +949,24 @@ mod tests {
         Process::query(pid).unwrap().priority()
     }
 
+    fn sets(pid: u32) -> Vec<u32> {
+        Process::query(pid).unwrap().cpu_sets().unwrap()
+    }
+
     const NORMAL: u32 = 0x20;
     const BELOW: u32 = 0x4000;
 
     fn split() -> SplitCache {
+        let [cache, other] = cpu::two_ids();
         SplitCache {
-            cache: vec![256],
-            other: vec![257],
+            cache: vec![cache],
+            other: vec![other],
         }
+    }
+
+    fn end(session: Session, sandbox: &Sandbox) {
+        let changed = session.changed.into_values().collect();
+        assert_eq!(restore_all(changed, || Some(sandbox.entries.clone())), []);
     }
 
     #[test]
@@ -777,41 +976,78 @@ mod tests {
         let helper = sandbox.spawn("jogo", "ajudante.exe");
         let voice = sandbox.spawn("outro", "discord.exe");
         let browser = sandbox.spawn("outro", "navegador.exe");
-        let (journal, split) = (sandbox.journal(), split());
+        let other_game = sandbox.spawn("outro-jogo", "registrado.exe");
+        let journal = sandbox.journal();
 
-        let mut session = Session::new(sandbox.game(game));
-        session.tick(&sandbox.entries, Some(&split), &journal);
+        let games = HashSet::from([lower_path(&sandbox.game(other_game).path)]);
+        let mut session = Session::new(sandbox.game(game), games);
+        session.tick(&sandbox.entries, None, &journal, &[]);
         assert_eq!(priority(browser), BELOW);
-        for kept in [game, helper, voice] {
+        for kept in [game, helper, voice, other_game] {
             assert_eq!(priority(kept), NORMAL);
         }
-        assert!(journal.exists());
-        // Sem anti-cheat, o jogo vai para os núcleos com V-Cache.
-        assert_eq!(Process::query(game).unwrap().cpu_sets(), split.cache);
+        assert_eq!(load_journal(&journal).unwrap().len(), 1);
 
         let late = sandbox.spawn("outro", "atrasado.exe");
-        session.tick(&sandbox.entries, Some(&split), &journal);
+        session.tick(&sandbox.entries, None, &journal, &[]);
         assert_eq!(priority(late), BELOW);
-
-        let entries = sandbox.entries.clone();
-        session.end(|| entries.clone(), Some(&split), &journal);
+        end(session, &sandbox);
         for pid in [game, browser, late] {
             assert_eq!(priority(pid), NORMAL);
-            assert!(Process::query(pid).unwrap().cpu_sets().is_empty());
         }
-        assert!(!journal.exists());
+    }
+
+    #[test]
+    fn the_ccd_is_chosen_only_when_windows_does_not() {
+        let mut sandbox = Sandbox::new();
+        let game = sandbox.spawn("jogo", "jogo-de-teste.exe");
+        let browser = sandbox.spawn("outro", "navegador.exe");
+        let (journal, split) = (sandbox.journal(), split());
+        let mut session = Session::new(sandbox.game(game), HashSet::new());
+        let tick = |session: &mut Session, steered| {
+            session.tick(&sandbox.entries, Some((&split, steered)), &journal, &[]);
+        };
+        for steered in [Some(true), None, Some(false), Some(false)] {
+            tick(&mut session, steered);
+            assert!(sets(game).is_empty() && sets(browser).is_empty());
+        }
+        // Um Alt+Tab recomeça a contagem.
+        session.left_at = Some(Instant::now());
+        tick(&mut session, Some(false));
+        session.left_at = None;
+        tick(&mut session, Some(false));
+        tick(&mut session, Some(false));
+        assert!(sets(game).is_empty());
+        tick(&mut session, Some(false));
+        assert_eq!(
+            (sets(game), sets(browser)),
+            (split.cache.clone(), split.other.clone())
+        );
+        assert_eq!(session.status(true).cores, GameCores::VCache);
+
+        // O driver acordou: o segundo plano fica livre.
+        tick(&mut session, Some(true));
+        assert!(sets(browser).is_empty());
+        end(session, &sandbox);
+        assert!(sets(game).is_empty());
     }
 
     #[test]
     fn a_protected_game_is_never_adjusted() {
         let mut sandbox = Sandbox::new();
-        let game = sandbox.spawn("jogo", "TslGame.exe");
-        let journal = sandbox.journal();
-        let mut session = Session::new(sandbox.game(game));
-        session.tick(&sandbox.entries, Some(&split()), &journal);
-        assert!(session.protected && !session.placed);
-        assert!(Process::query(game).unwrap().cpu_sets().is_empty());
-        session.end(Vec::new, Some(&split()), &journal);
+        let game = sandbox.spawn("jogo", "tslgame.exe");
+        let browser = sandbox.spawn("outro", "navegador.exe");
+        let (journal, split) = (sandbox.journal(), split());
+        let mut session = Session::new(sandbox.game(game), HashSet::new());
+        for _ in 0..STEERING_TICKS {
+            session.tick(&sandbox.entries, Some((&split, Some(false))), &journal, &[]);
+        }
+        assert!(!session.changed.contains_key(&game));
+        assert!(sets(game).is_empty());
+        assert_eq!(sets(browser), split.other);
+        assert_eq!(session.status(true).cores, GameCores::OthersMoved);
+        end(session, &sandbox);
+        assert!(sets(browser).is_empty());
     }
 
     #[test]
@@ -819,15 +1055,45 @@ mod tests {
         let mut sandbox = Sandbox::new();
         let game = sandbox.spawn("jogo", "jogo-de-teste.exe");
         let browser = sandbox.spawn("outro", "navegador.exe");
-        let journal = sandbox.journal();
-        let mut session = Session::new(sandbox.game(game));
-        session.tick(&sandbox.entries, None, &journal);
-        assert_eq!(priority(browser), BELOW);
-        drop(session); // caiu: ninguém chamou `end`
+        let (journal, split) = (sandbox.journal(), split());
+        let mut session = Session::new(sandbox.game(game), HashSet::new());
+        for _ in 0..STEERING_TICKS {
+            session.tick(&sandbox.entries, Some((&split, Some(false))), &journal, &[]);
+        }
+        assert_eq!(
+            (priority(browser), sets(game)),
+            (BELOW, split.cache.clone())
+        );
+        drop(session); // caiu: ninguém devolveu nada
 
-        undo_journal(&journal, None);
+        let changed = load_journal(&journal).unwrap();
+        assert_eq!(restore_all(changed, || Some(sandbox.entries.clone())), []);
         assert_eq!(priority(browser), NORMAL);
-        assert!(!journal.exists());
+        assert!(sets(game).is_empty() && sets(browser).is_empty());
+    }
+
+    #[test]
+    fn without_a_journal_nothing_changes_and_it_tries_again() {
+        let mut sandbox = Sandbox::new();
+        let game = sandbox.spawn("jogo", "jogo-de-teste.exe");
+        let browser = sandbox.spawn("outro", "navegador.exe");
+        let mut session = Session::new(sandbox.game(game), HashSet::new());
+        let impossible = sandbox.dir.path().join("não existe").join(JOURNAL);
+        session.tick(&sandbox.entries, None, &impossible, &[]);
+        assert_eq!(priority(browser), NORMAL);
+        assert!(session.changed.is_empty());
+        session.tick(&sandbox.entries, None, &sandbox.journal(), &[]);
+        assert_eq!(priority(browser), BELOW);
+        end(session, &sandbox);
+    }
+
+    #[test]
+    fn an_unreadable_journal_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join(JOURNAL);
+        assert_eq!(load_journal(&journal).unwrap(), []);
+        std::fs::write(&journal, "{").unwrap();
+        assert!(load_journal(&journal).is_err());
     }
 
     /// Mostra o que aconteceria agora, sem mudar nada. Rode com um jogo em foco:
@@ -837,11 +1103,10 @@ mod tests {
     fn dry_run() {
         let split = SplitCache::detect();
         println!("V-Cache: {split:?}");
-        println!("registrados: {}", registered_games().count());
+        println!("registrados: {}", registered_games().len());
         println!("em foco: {:?}", game_in_front());
-        let entries = process::list();
-        let games: Vec<_> = registered_games().map(|g| lower(&g)).collect();
-        // O maior é o jogo; os outros com o mesmo nome são inicializadores.
+        let entries = process::list().unwrap();
+        let games = registered_games();
         for entry in &entries {
             let Some(game) = Process::query(entry.pid).and_then(|p| {
                 Some(Game {
@@ -852,16 +1117,12 @@ mod tests {
             }) else {
                 continue;
             };
-            if !games.contains(&lower(&game.path.to_string_lossy())) {
+            if !games.contains(&lower_path(&game.path)) {
                 continue;
             }
-            println!(
-                "{} ({}), protegido: {}",
-                game.name(),
-                game.pid,
-                has_anti_cheat(&game.name(), &entries)
-            );
-            let mut session = Session::new(game);
+            let protected = has_anti_cheat(&game.file(), &entries);
+            println!("{} ({}), protegido: {protected}", game.name(), game.pid);
+            let mut session = Session::new(game, games.clone());
             let start = Instant::now();
             let plan = session.background(&entries);
             let mut names: Vec<_> = plan
@@ -881,7 +1142,7 @@ mod tests {
         }
         if let Some(split) = split {
             println!(
-                "Windows já prefere o V-Cache: {}",
+                "Windows já prefere o V-Cache: {:?}",
                 split.steered_by_windows()
             );
         }
