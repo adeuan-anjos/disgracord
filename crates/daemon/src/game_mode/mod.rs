@@ -281,7 +281,7 @@ impl Watcher {
             rechecks: 0,
             session: None,
             pending: Vec::new(),
-            retries: 0,
+            retries: RESTORE_RETRIES,
             status: idle_status(),
         }
     }
@@ -316,7 +316,8 @@ impl Watcher {
 
     /// `changed`: o foco ou a preferência mudou; senão, é o relógio.
     fn check(&mut self, changed: bool) {
-        if !self.pending.is_empty() && self.retries > 0 && !changed {
+        // Durante um jogo, o que falta devolver espera: a anotação é dos dois.
+        if self.session.is_none() && !self.pending.is_empty() && self.retries > 0 && !changed {
             self.retries -= 1;
             let pending = std::mem::take(&mut self.pending);
             self.restore(pending);
@@ -334,9 +335,12 @@ impl Watcher {
         }
         if let Some(session) = &mut self.session {
             if front.as_ref().is_some_and(|game| game.is(&session.game)) {
-                session.left_at = None;
+                if session.left_at.take().is_some() {
+                    session.unsteered = 0;
+                }
             } else {
                 let left_at = *session.left_at.get_or_insert_with(Instant::now);
+                session.unsteered = 0;
                 if front.is_some() || !session.game.running() || left_at.elapsed() >= AWAY {
                     self.finish();
                 }
@@ -368,6 +372,7 @@ impl Watcher {
             // Sem o relógio, ninguém devolveria as prioridades.
             tracing::error!("sem temporizador; prioridade para jogos suspensa");
             self.finish();
+            self.report(GameStatus::default()); // indisponível
         }
     }
 
@@ -386,18 +391,16 @@ impl Watcher {
 
     fn finish(&mut self) {
         if let Some(session) = self.session.take() {
-            let mut changed = session.changed;
-            changed.extend(self.pending.drain(..).map(|c| (c.pid, c)));
+            // A sessão não toca em quem está pendente: não há repetidos.
+            let mut changed = std::mem::take(&mut self.pending);
+            changed.extend(session.changed.into_values());
             self.retries = RESTORE_RETRIES;
-            self.restore(changed.into_values().collect());
+            self.restore(changed);
         }
         self.report(idle_status());
     }
 
     fn restore(&mut self, changed: Vec<Changed>) {
-        if self.retries == 0 {
-            self.retries = RESTORE_RETRIES;
-        }
         self.pending = restore_all(changed, process::list);
         if self.pending.is_empty() {
             let _ = std::fs::remove_file(&self.journal);
@@ -445,27 +448,33 @@ fn save_journal<'a>(journal: &Path, changed: impl Iterator<Item = &'a Changed>) 
 /// Devolve tudo, também a quem nasceu de um processo rebaixado e herdou a
 /// prioridade. O resultado é o que ainda falta.
 fn restore_all(changed: Vec<Changed>, list: impl Fn() -> Option<Vec<Entry>>) -> Vec<Changed> {
-    let mut family: HashMap<u32, u64> = changed.iter().map(|c| (c.pid, c.created)).collect();
     let mut pending = changed;
     if pending.is_empty() {
         return pending;
     }
+    let mut family: HashMap<u32, Changed> = pending.iter().map(|c| (c.pid, c.clone())).collect();
     // A segunda passada pega os que nasceram durante a primeira.
     for _ in 0..2 {
-        let entries = list().unwrap_or_default();
-        for (entry, process, created) in by_age(&entries, |e| {
+        let entries = list();
+        for (entry, process, created) in by_age(entries.as_deref().unwrap_or_default(), |e| {
             !family.contains_key(&e.pid) && !is_protected(&e.name)
         }) {
             // Em ordem de criação, o neto encontra o filho já na família.
-            if family
-                .get(&entry.parent)
-                .is_some_and(|&parent| parent <= created)
+            let parent = family.get(&entry.parent);
+            if parent.is_some_and(|parent| parent.passed_on_to(created))
+                && let Some(born_low) = Changed::inherited(&process, entry.pid)
             {
-                family.insert(entry.pid, created);
-                pending.extend(Changed::inherited(&process, entry.pid));
+                family.insert(entry.pid, born_low.clone());
+                pending.push(born_low);
             }
         }
-        pending.retain(|changed| !changed.restore());
+        for changed in &mut pending {
+            changed.restore();
+        }
+        // Sem a lista, os filhos ficariam para trás: todos esperam a próxima vez.
+        if entries.is_some() {
+            pending.retain_mut(|changed| !changed.restore());
+        }
     }
     pending
 }
@@ -479,7 +488,11 @@ fn by_age(entries: &[Entry], keep: impl Fn(&Entry) -> bool) -> Vec<(&Entry, Proc
         .filter_map(|entry| {
             let process = Process::query(entry.pid)?;
             let created = process.created()?;
-            Some((entry, process, created))
+            // O PID pode ter passado a outro desde a lista. Com o handle aberto, não
+            // passa mais: o nome que vale é este.
+            let path = lower_path(&process.path()?);
+            path.ends_with(&entry.name)
+                .then_some((entry, process, created))
         })
         .collect();
     found.sort_by_key(|&(_, _, created)| created);
@@ -650,6 +663,15 @@ fn windows_dir() -> Option<PathBuf> {
         .then(|| String::from_utf16_lossy(&path[..length]).into())
 }
 
+/// O que `Session::background` encontrou.
+#[derive(Default)]
+struct Background {
+    /// Devem ceder a vez.
+    plan: Vec<Changed>,
+    /// Herdaram a prioridade baixa de quem os criou, mas não são segundo plano.
+    born_low: Vec<Changed>,
+}
+
 /// O que foi mudado enquanto um jogo está em primeiro plano.
 struct Session {
     game: Game,
@@ -693,8 +715,15 @@ impl Session {
         pending: &[Changed],
     ) {
         self.started = true;
-        let new = self.background(entries);
-        for changed in &new {
+        let Background {
+            plan: mut new,
+            born_low,
+        } = self.background(entries, pending);
+        for mut changed in born_low {
+            changed.restore();
+        }
+        for changed in &mut new {
+            changed.mark();
             self.changed.insert(changed.pid, changed.clone());
         }
         let saved = new.is_empty() || self.save(journal, pending);
@@ -768,11 +797,12 @@ impl Session {
         }
     }
 
-    /// Processos ainda não examinados que devem ceder a vez.
-    fn background(&mut self, entries: &[Entry]) -> Vec<Changed> {
+    /// Examina os processos novos, sem mudar nada. Os `pending` ficam de fora até
+    /// voltarem ao normal.
+    fn background(&mut self, entries: &[Entry], pending: &[Changed]) -> Background {
         let (Some(own), Some(windows)) = (process::session_of(std::process::id()), windows_dir())
         else {
-            return Vec::new();
+            return Background::default();
         };
         let family = family(self.game.pid, entries);
         let game_dir = install_dir(&self.game.path);
@@ -784,30 +814,36 @@ impl Session {
         let current: HashSet<_> = candidates.iter().map(|(e, _, c)| (e.pid, *c)).collect();
         self.seen.retain(|seen| current.contains(seen));
 
-        let mut found: HashMap<u32, Changed> = HashMap::new();
+        let mut plan: Vec<Changed> = Vec::new();
+        let mut born_low: Vec<Changed> = Vec::new();
         for (entry, process, created) in candidates {
-            if self.seen.contains(&(entry.pid, created)) {
+            let known = |c: &Changed| (c.pid, c.created) == (entry.pid, created);
+            if self.seen.contains(&(entry.pid, created))
+                || self.changed.get(&entry.pid).is_some_and(known)
+                || pending.iter().any(known)
+            {
                 continue;
             }
             let Some(path) = process.path() else {
                 continue; // tenta de novo na próxima volta
             };
             self.seen.insert((entry.pid, created));
-            let parent = found.get(&entry.parent).or(self.changed.get(&entry.parent));
-            let of_lowered = parent.is_some_and(|parent| parent.created <= created);
+            let mut parents = (plan.iter().chain(&born_low).chain(pending))
+                .chain(self.changed.get(&entry.parent))
+                .filter(|parent| parent.pid == entry.parent);
+            let of_lowered = parents.any(|parent| parent.passed_on_to(created));
             let kept = starts_with_any(&entry.name, &KEPT)
                 // O Windows cuida do que é dele (janelas, menu Iniciar, som).
                 || is_inside(&path, &windows)
                 || is_inside(&path, &game_dir)
                 || self.games.contains(&lower_path(&path));
             if !kept {
-                found
-                    .extend(Changed::plan(&process, entry.pid, of_lowered).map(|c| (entry.pid, c)));
-            } else if of_lowered && let Some(born_low) = Changed::inherited(&process, entry.pid) {
-                born_low.restore();
+                plan.extend(Changed::plan(&process, entry.pid, of_lowered));
+            } else if of_lowered {
+                born_low.extend(Changed::inherited(&process, entry.pid));
             }
         }
-        found.into_values().collect()
+        Background { plan, born_low }
     }
 
     fn save(&self, journal: &Path, pending: &[Changed]) -> bool {
@@ -902,6 +938,10 @@ mod tests {
         }
 
         fn spawn(&mut self, folder: &str, name: &str) -> u32 {
+            self.spawn_at(folder, name, NORMAL)
+        }
+
+        fn spawn_at(&mut self, folder: &str, name: &str, class: u32) -> u32 {
             use std::os::windows::process::CommandExt as _;
             let folder = self.dir.path().join(folder);
             std::fs::create_dir_all(&folder).unwrap();
@@ -910,7 +950,7 @@ mod tests {
             std::fs::copy(Path::new(&system).join(r"System32\cmd.exe"), &exe).unwrap();
             let child = Command::new(exe)
                 .args(["/d", "/q", "/k"])
-                .creation_flags(0x0800_0000 | NORMAL) // sem janela
+                .creation_flags(0x0800_0000 | class) // sem janela
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .spawn()
@@ -1087,6 +1127,76 @@ mod tests {
         end(session, &sandbox);
     }
 
+    /// Uma partida começa com algo da anterior por devolver.
+    #[test]
+    fn pending_changes_survive_the_next_game() {
+        let mut sandbox = Sandbox::new();
+        let game = sandbox.spawn("jogo", "jogo-de-teste.exe");
+        let old = sandbox.spawn("outro", "antigo.exe");
+        let journal = sandbox.journal();
+        let mut first = Session::new(sandbox.game(game), HashSet::new());
+        first.tick(&sandbox.entries, None, &journal, &[]);
+        // Sem a lista de processos, a devolução acontece, mas ainda não se conclui.
+        let pending = restore_all(first.changed.into_values().collect(), || None);
+        assert_eq!(priority(old), NORMAL);
+        assert_eq!(pending.len(), 1);
+
+        let new = sandbox.spawn("outro", "novo.exe");
+        let mut second = Session::new(sandbox.game(game), HashSet::new());
+        second.tick(&sandbox.entries, None, &journal, &pending);
+        assert_eq!((priority(old), priority(new)), (NORMAL, BELOW));
+        // Uma queda agora ainda desfaz os dois.
+        let saved = load_journal(&journal).unwrap();
+        assert_eq!(saved.len(), 2);
+        assert_eq!(restore_all(saved, || Some(sandbox.entries.clone())), []);
+        assert_eq!(priority(new), NORMAL);
+    }
+
+    /// Pai e filho já existiam, e o filho já era baixo por escolha própria.
+    #[test]
+    fn a_child_that_was_already_low_stays_low() {
+        let mut sandbox = Sandbox::new();
+        let game = sandbox.spawn("jogo", "jogo-de-teste.exe");
+        let parent = sandbox.spawn("outro", "pai.exe");
+        let child = sandbox.spawn_at("outro", "filho.exe", BELOW);
+        sandbox.entries.last_mut().unwrap().parent = parent;
+        let mut session = Session::new(sandbox.game(game), HashSet::new());
+        session.tick(&sandbox.entries, None, &sandbox.journal(), &[]);
+        assert_eq!(priority(parent), BELOW);
+        end(session, &sandbox);
+        assert_eq!((priority(parent), priority(child)), (NORMAL, BELOW));
+    }
+
+    /// Nascido baixo durante o jogo, com um excluído no meio do caminho.
+    #[test]
+    fn descendants_born_during_the_game_are_found() {
+        let mut sandbox = Sandbox::new();
+        let game = sandbox.spawn("jogo", "jogo-de-teste.exe");
+        let parent = sandbox.spawn("outro", "pai.exe");
+        let journal = sandbox.journal();
+        let mut session = Session::new(sandbox.game(game), HashSet::new());
+        session.tick(&sandbox.entries, None, &journal, &[]);
+        let kept = sandbox.spawn_at("outro", "discord.exe", BELOW);
+        sandbox.entries.last_mut().unwrap().parent = parent;
+        let grandchild = sandbox.spawn_at("outro", "neto.exe", BELOW);
+        sandbox.entries.last_mut().unwrap().parent = kept;
+        session.tick(&sandbox.entries, None, &journal, &[]);
+        assert_eq!((priority(kept), priority(grandchild)), (NORMAL, BELOW));
+        end(session, &sandbox);
+        assert_eq!(priority(grandchild), NORMAL);
+    }
+
+    /// Desligado: a thread vive e termina sem mudar nada.
+    #[test]
+    fn starts_and_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let (events, _status) = tokio::sync::mpsc::unbounded_channel();
+        let game_mode = GameMode::start(dir.path(), false, events).unwrap();
+        game_mode.set_enabled(false);
+        drop(game_mode);
+        assert!(!dir.path().join(JOURNAL).exists());
+    }
+
     #[test]
     fn an_unreadable_journal_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
@@ -1124,7 +1234,7 @@ mod tests {
             println!("{} ({}), protegido: {protected}", game.name(), game.pid);
             let mut session = Session::new(game, games.clone());
             let start = Instant::now();
-            let plan = session.background(&entries);
+            let plan = session.background(&entries, &[]).plan;
             let mut names: Vec<_> = plan
                 .iter()
                 .filter_map(|p| entries.iter().find(|e| e.pid == p.pid))

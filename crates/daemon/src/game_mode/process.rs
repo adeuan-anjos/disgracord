@@ -14,6 +14,7 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 use windows::Win32::System::Threading::{
     ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, GetExitCodeProcess, GetPriorityClass,
     GetProcessDefaultCpuSets, GetProcessId, GetProcessInformation, GetProcessTimes,
@@ -267,6 +268,9 @@ pub struct Changed {
     pub created: u64,
     #[serde(default)]
     before: Before,
+    /// Desde quando está baixo: quem ele cria a partir daí nasce baixo também.
+    #[serde(default)]
+    low_since: Option<u64>,
     /// Os CPU Sets que pedimos; antes não havia nenhum.
     #[serde(default)]
     pub sets: Option<Vec<u32>>,
@@ -279,6 +283,7 @@ impl Changed {
             pid,
             created,
             before: Before::default(),
+            low_since: None,
             sets: None,
         }
     }
@@ -310,24 +315,49 @@ impl Changed {
             // Quem escolheu por conta própria fica como escolheu.
             eco: (process.throttling()).is_some_and(|(control, _)| control & ECO == 0),
         };
+        let created = process.created()?;
+        let born_low = of_lowered && Self::is_low(process);
         (before != Before::default()).then(|| Self {
             before,
-            ..Self::untouched(pid, process.created().unwrap_or_default())
+            low_since: born_low.then_some(created),
+            ..Self::untouched(pid, created)
         })
+    }
+
+    fn is_low(process: &Process) -> bool {
+        process.priority() == LOWERED_PRIORITY || process.memory() == Some(LOWERED_MEMORY)
     }
 
     /// Um filho que herdou os valores baixos sem ser segundo plano.
     pub fn inherited(process: &Process, pid: u32) -> Option<Self> {
-        let low_priority = process.priority() == LOWERED_PRIORITY;
+        if !Self::is_low(process) {
+            return None;
+        }
+        let created = process.created()?;
         let low_memory = process.memory() == Some(LOWERED_MEMORY);
-        (low_priority || low_memory).then(|| Self {
+        Some(Self {
             before: Before {
-                priority: low_priority.then_some(NORMAL_PRIORITY_CLASS.0),
+                priority: (process.priority() == LOWERED_PRIORITY)
+                    .then_some(NORMAL_PRIORITY_CLASS.0),
                 memory: low_memory.then_some(MEMORY_PRIORITY_NORMAL.0),
                 ..Before::default()
             },
-            ..Self::untouched(pid, process.created().unwrap_or_default())
+            low_since: Some(created),
+            ..Self::untouched(pid, created)
         })
+    }
+
+    /// Anota que vai ser rebaixado agora.
+    pub fn mark(&mut self) {
+        // SAFETY: consulta sem argumentos.
+        let now = unsafe { GetSystemTimeAsFileTime() };
+        self.low_since
+            .get_or_insert(u64::from(now.dwHighDateTime) << 32 | u64::from(now.dwLowDateTime));
+    }
+
+    /// Um filho criado em `created` nasceu com os valores baixos deste.
+    pub fn passed_on_to(&self, created: u64) -> bool {
+        self.low_since.is_some_and(|since| since <= created)
     }
 
     #[cfg(test)]
@@ -361,76 +391,76 @@ impl Changed {
     }
 
     /// Devolve só o que ainda está como deixamos: o que o próprio programa mudou
-    /// nesse meio-tempo é dele. `false` se é preciso tentar de novo.
-    pub fn restore(&self) -> bool {
+    /// nesse meio-tempo é dele. Cada ajuste é esquecido quando se confirma que
+    /// voltou; `false` se sobrou algum para tentar de novo.
+    pub fn restore(&mut self) -> bool {
         let process = match Process::find(self.pid, self.created) {
             Ok(Some(process)) => process,
             Ok(None) => return true,
             Err(()) => return false,
         };
-        let Some(ours) = self.still_ours(&process) else {
-            return false;
-        };
-        if ours == Self::untouched(self.pid, self.created) {
-            return true;
-        }
-        let only_sets = ours.before == Before::default();
-        let writable = if only_sets {
-            process.adjust_cpu_sets()
-        } else {
-            process.adjust()
-        };
-        let Some(writable) = writable else {
-            return false;
-        };
-        if let Some(priority) = ours.before.priority {
-            writable.set_priority(priority);
-        }
-        if let Some(memory) = ours.before.memory {
-            writable.set_memory(memory);
-        }
-        if let Some(gpu) = ours.before.gpu {
-            writable.set_gpu(gpu);
-        }
-        if ours.before.eco
-            && let Some((control, state)) = writable.throttling()
+        let before = &mut self.before;
+        if before.priority.is_some()
+            || before.memory.is_some()
+            || before.gpu.is_some()
+            || before.eco
         {
-            writable.set_throttling((control & !ECO, state & !ECO));
+            // Sem o acesso, resta ver se ainda há algo nosso ali.
+            let writable = process.adjust();
+            let target = writable.as_ref().unwrap_or(&process);
+            let class = || Some(target.priority()).filter(|&class| class != 0);
+            settle(&mut before.priority, LOWERED_PRIORITY, class, |v| {
+                target.set_priority(v)
+            });
+            settle(
+                &mut before.memory,
+                LOWERED_MEMORY,
+                || target.memory(),
+                |v| target.set_memory(v),
+            );
+            settle(
+                &mut before.gpu,
+                LOWERED_GPU,
+                || target.gpu(),
+                |v| target.set_gpu(v),
+            );
+            let is_eco = || {
+                target
+                    .throttling()
+                    .map(|(control, state)| control & state & ECO != 0)
+            };
+            if before.eco {
+                if is_eco() == Some(true)
+                    && let Some((control, state)) = target.throttling()
+                {
+                    target.set_throttling((control & !ECO, state & !ECO));
+                }
+                before.eco = is_eco() != Some(false);
+            }
         }
-        if ours.sets.is_some() {
-            writable.set_cpu_sets(&[]);
-        }
-        self.still_ours(&process) == Some(Self::untouched(self.pid, self.created))
+        self.unplace_in(&process);
+        self.before == Before::default() && self.sets.is_none()
     }
 
-    /// O que continua com o valor que pusemos. `None` se algo não pôde ser lido.
-    fn still_ours(&self, process: &Process) -> Option<Self> {
-        let before = &self.before;
-        let mut ours = Self::untouched(self.pid, self.created);
-        if before.priority.is_some() {
-            let current = process.priority();
-            if current == 0 {
-                return None;
-            }
-            ours.before.priority = before.priority.filter(|_| current == LOWERED_PRIORITY);
+    /// Desfaz `place`. Só esquece a anotação depois de confirmar.
+    pub fn unplace(&mut self) {
+        match Process::find(self.pid, self.created) {
+            Ok(Some(process)) => self.unplace_in(&process),
+            Ok(None) => self.sets = None,
+            Err(()) => {}
         }
-        if before.memory.is_some() {
-            let current = process.memory()?;
-            ours.before.memory = before.memory.filter(|_| current == LOWERED_MEMORY);
+    }
+
+    fn unplace_in(&mut self, process: &Process) {
+        let Some(sets) = &self.sets else { return };
+        if process.cpu_sets().as_ref() == Some(sets)
+            && let Some(process) = process.adjust_cpu_sets()
+        {
+            process.set_cpu_sets(&[]);
         }
-        if before.gpu.is_some() {
-            let current = process.gpu()?;
-            ours.before.gpu = before.gpu.filter(|_| current == LOWERED_GPU);
+        if process.cpu_sets().is_some_and(|current| current != *sets) {
+            self.sets = None;
         }
-        if before.eco {
-            let (control, state) = process.throttling()?;
-            ours.before.eco = control & state & ECO != 0;
-        }
-        if let Some(sets) = &self.sets {
-            let current = process.cpu_sets()?;
-            ours.sets = Some(current).filter(|current| current == sets);
-        }
-        Some(ours)
     }
 
     /// Ninguém escolheu os núcleos deste processo.
@@ -449,20 +479,27 @@ impl Changed {
         let Ok(Some(process)) = Process::find(self.pid, self.created) else {
             return false;
         };
-        process
-            .adjust_cpu_sets()
-            .is_some_and(|process| process.set_cpu_sets(sets))
+        // Confere de novo: outro programa pode ter escolhido depois de `is_free`.
+        process.adjust_cpu_sets().is_some_and(|process| {
+            process.cpu_sets().is_some_and(|current| current.is_empty())
+                && process.set_cpu_sets(sets)
+        })
     }
+}
 
-    /// Desfaz `place`. Só esquece a anotação depois de confirmar.
-    pub fn unplace(&mut self) {
-        let placed = Self {
-            sets: self.sets.clone(),
-            ..Self::untouched(self.pid, self.created)
-        };
-        if placed.restore() {
-            self.sets = None;
-        }
+/// Devolve um ajuste, se ainda for o nosso, e o esquece se voltou.
+fn settle<T: Copy + PartialEq>(
+    before: &mut Option<T>,
+    lowered: T,
+    read: impl Fn() -> Option<T>,
+    write: impl FnOnce(T),
+) {
+    let Some(value) = *before else { return };
+    if read() == Some(lowered) {
+        write(value);
+    }
+    if read().is_some_and(|current| current != lowered) {
+        *before = None;
     }
 }
 
@@ -526,7 +563,7 @@ mod tests {
             let child = Idle::new(class);
             let before = child.state();
             assert_eq!(before.0, class);
-            let plan = child.plan();
+            let mut plan = child.plan();
             assert_eq!(child.state(), before, "planejar não muda nada");
 
             assert!(plan.lower());
@@ -545,7 +582,7 @@ mod tests {
     fn respects_changes_made_meanwhile() {
         const TIMER: u32 = 4;
         let child = Idle::new(NORMAL_PRIORITY_CLASS.0);
-        let plan = child.plan();
+        let mut plan = child.plan();
         plan.lower();
         let process = child.process().adjust().unwrap();
         process.set_priority(ABOVE_NORMAL_PRIORITY_CLASS.0);
@@ -567,7 +604,9 @@ mod tests {
     fn real_children_inherit_cpu_and_memory_priority() {
         let mut parent = Idle::new(NORMAL_PRIORITY_CLASS.0);
         let pid = parent.0.id();
-        let plan = parent.plan();
+        let mut plan = parent.plan();
+        assert!(!plan.passed_on_to(u64::MAX));
+        plan.mark();
         plan.lower();
         let input = parent.0.stdin.as_mut().unwrap();
         input.write_all(b"cmd.exe /d /q /k\r\n").unwrap();
@@ -584,6 +623,11 @@ mod tests {
         assert_eq!(priority, LOWERED_PRIORITY);
         assert_eq!(memory, Some(LOWERED_MEMORY));
         assert_eq!(throttling, Some((0, 0)));
+        assert!(plan.passed_on_to(child.created().unwrap()));
+        assert!(
+            !plan.passed_on_to(plan.created),
+            "quem já existia não herdou"
+        );
 
         // Sem relação com ninguém rebaixado, a prioridade baixa é escolha dele.
         let alone = Changed::plan(&child, child_pid, false).unwrap();
@@ -608,7 +652,7 @@ mod tests {
     #[test]
     fn an_ended_process_needs_nothing() {
         let mut child = Idle::new(NORMAL_PRIORITY_CLASS.0);
-        let plan = child.plan();
+        let mut plan = child.plan();
         child.0.kill().unwrap();
         child.0.wait().unwrap();
         // `child` ainda segura o PID, como outro programa poderia segurar.
