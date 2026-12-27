@@ -179,6 +179,7 @@ async fn run_async(args: Args, storage: Storage) -> anyhow::Result<()> {
         server,
         tray: !args.no_tray,
         auto_update: args.profile.is_none(),
+        game_mode: args.profile.is_none(),
         audio: if args.null_audio {
             AudioBackend::Null
         } else {

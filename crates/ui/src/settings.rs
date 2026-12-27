@@ -16,7 +16,7 @@ use disgracord_protocol::ipc::{AudioDevice, DaemonDiagnostics, IpcCommand, Updat
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 
 use crate::app::Root;
-use crate::model::{capitalize, device_label, hotkey_from_keys};
+use crate::model::{capitalize, device_label, game_line, hotkey_from_keys};
 use crate::profile::{ProfileForm, profile_tab};
 use crate::widgets::{
     caption, column, error_line, heading, level_bar, on_click, on_value, row, switch_row,
@@ -493,6 +493,7 @@ fn hotkeys_tab(root: &Entity<Root>, cx: &App) -> Div {
 }
 
 fn window_tab(root: &Entity<Root>, cx: &App) -> Div {
+    let game = game_line(&root.read(cx).model.game);
     let settings = &root.read(cx).model.settings;
     let behavior = settings.minimize_behavior;
     column(20.)
@@ -545,6 +546,23 @@ fn window_tab(root: &Entity<Root>, cx: &App) -> Div {
             }),
             cx,
         ))
+        .child(
+            column(8.)
+                .child(switch_row(
+                    "game-priority",
+                    "Prioridade para o jogo",
+                    "Com um jogo em uso, os outros programas cedem processador, placa de vídeo e \
+                     memória. Voz, transmissão e sobreposições não mudam. Ao sair do jogo, tudo \
+                     volta ao normal.",
+                    settings.game_priority,
+                    on_value(root, |root, enabled, _| {
+                        root.model.settings.game_priority = enabled;
+                        root.send(IpcCommand::SetGamePriority(enabled));
+                    }),
+                    cx,
+                ))
+                .children(game.map(|line| caption(line, cx))),
+        )
 }
 
 /// Uma casa decimal, com vírgula.

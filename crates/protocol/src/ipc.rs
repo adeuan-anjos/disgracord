@@ -122,6 +122,8 @@ pub enum IpcCommand {
     SetHotkeys(HotkeySettings),
     SetMinimizeBehavior(MinimizeBehavior),
     SetNotificationsEnabled(bool),
+    /// Com um jogo em primeiro plano, os outros programas cedem a vez.
+    SetGamePriority(bool),
     /// A janela ganhou ou perdeu o foco. Vale até a conexão fechar.
     SetWindowFocused(bool),
     LoadOlderMessages {
@@ -229,6 +231,7 @@ pub enum IpcEvent {
         message: String,
     },
     ScreenStateChanged(LocalScreenState),
+    GameChanged(GameStatus),
     UpdateStatus(UpdateInfo),
     Toast {
         level: ToastLevel,
@@ -267,6 +270,31 @@ pub struct DaemonSnapshot {
     /// Pedidos de entrada pendentes; sempre zero para quem não é administrador.
     #[serde(default)]
     pub access_requests: u32,
+    #[serde(default)]
+    pub game: GameStatus,
+}
+
+/// O jogo que está com a prioridade. Só trafega neste computador.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GameStatus {
+    /// Nome do executável, sem a extensão.
+    pub game: Option<String>,
+    pub cores: GameCores,
+}
+
+/// Em que núcleos o jogo roda.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GameCores {
+    /// Todos alcançam o mesmo cache: não há o que escolher.
+    #[default]
+    All,
+    /// O programa o levou para o CCD com 3D V-Cache.
+    VCache,
+    /// O Windows, com o driver da AMD, já prefere o CCD com 3D V-Cache.
+    VCacheByWindows,
+    /// Há um CCD com 3D V-Cache, mas nada garante que o jogo esteja nele.
+    Undecided,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -465,6 +493,8 @@ pub struct UserSettings {
     pub update_repo: String,
     /// Avisos do Windows para mensagens novas.
     pub notifications_enabled: bool,
+    /// Dar ao jogo em primeiro plano a preferência sobre os outros programas.
+    pub game_priority: bool,
     pub hotkeys: HotkeySettings,
     pub minimize_behavior: MinimizeBehavior,
     /// Volume por `user_id`, `0.0..=2.0`.
@@ -483,6 +513,7 @@ impl Default for UserSettings {
             vad_threshold: 0.5,
             update_repo: DEFAULT_UPDATE_REPO.to_owned(),
             notifications_enabled: true,
+            game_priority: true,
             hotkeys: HotkeySettings::default(),
             minimize_behavior: MinimizeBehavior::default(),
             user_volumes: BTreeMap::new(),
@@ -652,5 +683,6 @@ mod tests {
         assert_eq!(settings.input_gain, 1.5);
         assert!(settings.noise_suppression);
         assert!(settings.notifications_enabled);
+        assert!(settings.game_priority);
     }
 }

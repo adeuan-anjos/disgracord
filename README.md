@@ -51,6 +51,15 @@ Sair da chamada encerra tudo. Fechar o programa, ou deixá-lo minimizado até el
 
 Enquanto você compartilha, o **Assistir** ao lado do seu próprio nome mostra a sua tela como os outros a veem, sem gastar internet. Se você compartilha um monitor inteiro, a janela do Disgraçord fica fora das capturas de tela enquanto a prévia estiver aberta nela, para não aparecer dentro de si mesma.
 
+### Prioridade para o jogo
+
+Com um jogo em uso, o programa faz os outros aplicativos cederem processador, placa de vídeo e memória. Dez segundos depois de você sair do jogo, tudo volta ao que era; se o programa for encerrado à força, volta quando ele abrir de novo. Dá para desligar em **Configurações → Janela e jogo**.
+
+- **Como o jogo é reconhecido:** é a janela em foco que o próprio Windows registrou como jogo (a mesma lista do Modo de Jogo), ou que usa a tela cheia exclusiva do Direct3D.
+- **O que muda:** os outros aplicativos da sua sessão passam a prioridade abaixo do normal, modo de eficiência (EcoQoS), prioridade de memória baixa e prioridade de GPU abaixo do normal. Programas de voz, transmissão, áudio e sobreposição ficam como estão, e também os do próprio Windows e os abertos como Administrador.
+- **Ryzen X3D com dois CCDs:** um jogo sem anti-cheat é levado para o CCD com 3D V-Cache. Em jogos com anti-cheat, como PUBG e League of Legends, o programa não ajusta o processo do jogo: quem escolhe o CCD é o Windows com o driver de chipset da AMD, e o programa mostra se isso está acontecendo. Se não estiver, ele leva os outros aplicativos para o outro CCD.
+- **Outros processadores, inclusive Intel antigos:** não há CCD a escolher; vale a prioridade sobre os outros aplicativos, que pesa mais quanto menos núcleos houver.
+
 ### Atualizações automáticas
 
 Ao abrir, o programa procura uma versão nova em `adeuan-anjos/disgracord`, baixa o instalador, fecha, atualiza e reabre sozinho. Durante uma chamada ele não interrompe: mostra o botão **Atualizar agora**, que encerra a chamada e atualiza. Só são aceitos instaladores assinados pela chave embutida no programa.
@@ -106,6 +115,7 @@ Pontos de partida para a leitura:
 - [`storage.rs`](crates/daemon/src/storage.rs): DPAPI
 - [`security.rs`](crates/daemon/src/security.rs): ACL
 - [`ipc.rs`](crates/daemon/src/ipc.rs): Named Pipe
+- [`game_mode`](crates/daemon/src/game_mode/mod.rs): prioridade para o jogo
 - [`updater.rs`](crates/daemon/src/updater.rs): assinatura, download e execução do instalador
 - [`media.ts`](server/src/media.ts): acesso às imagens
 

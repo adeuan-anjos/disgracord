@@ -5,6 +5,7 @@
 //! além do ícone da bandeja ([`tray`]) e dos avisos do Windows ([`notify`]).
 
 pub mod app;
+pub mod game_mode;
 pub mod ipc;
 pub mod login;
 pub mod media;

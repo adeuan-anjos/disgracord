@@ -4,8 +4,8 @@ use std::collections::{HashMap, HashSet};
 
 use disgracord_protocol::ipc::{
     AccountInfo, AudioDevice, AudioDeviceList, ConnectionState, DaemonDiagnostics, DaemonSnapshot,
-    LocalScreenState, LocalVoiceState, ScreenShareStatus, ScreenView, SpeakingLevel, UpdateInfo,
-    UpdatePhase, UserSettings,
+    GameCores, GameStatus, LocalScreenState, LocalVoiceState, ScreenShareStatus, ScreenView,
+    SpeakingLevel, UpdateInfo, UpdatePhase, UserSettings,
 };
 use disgracord_protocol::{
     AccessRequest, AdminUser, ChatMessage, MAX_BIO, MAX_DISPLAY_NAME, ParticipantState, Role,
@@ -27,6 +27,7 @@ pub struct Model {
     pub participants: Vec<ParticipantState>,
     pub voice: LocalVoiceState,
     pub screen: LocalScreenState,
+    pub game: GameStatus,
     pub settings: UserSettings,
     pub devices: AudioDeviceList,
     pub last_read_seq: i64,
@@ -61,6 +62,7 @@ impl Model {
         self.participants.clone_from(&snapshot.participants);
         self.voice = snapshot.voice;
         self.screen = snapshot.screen.clone();
+        self.game = snapshot.game.clone();
         self.settings = snapshot.settings.clone();
         self.devices = snapshot.devices.clone();
         self.last_read_seq = snapshot.last_read_seq;
@@ -216,6 +218,23 @@ pub fn device_label(devices: &[AudioDevice], selected: Option<&str>) -> (String,
         (None, _) => "Padrão do Windows".into(),
     };
     (label, handsfree)
+}
+
+/// Uma linha sobre o jogo que está com a prioridade agora.
+pub fn game_line(status: &GameStatus) -> Option<String> {
+    let game = status.game.as_deref()?;
+    let cores = match status.cores {
+        GameCores::All => "",
+        GameCores::VCache => ", nos núcleos com 3D V-Cache",
+        GameCores::VCacheByWindows => {
+            ", nos núcleos com 3D V-Cache (escolha do Windows com o driver da AMD)"
+        }
+        GameCores::Undecided => {
+            ". O driver da AMD não está levando o jogo aos núcleos com 3D V-Cache; os outros \
+             programas foram para os demais núcleos"
+        }
+    };
+    Some(format!("Ativo agora: {game}{cores}."))
 }
 
 /// O servidor conta em unidades UTF-16.

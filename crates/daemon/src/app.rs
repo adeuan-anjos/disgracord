@@ -17,7 +17,7 @@ use disgracord_net::voice_client::{
     self, AudioPorts, ClientOptions, VoiceCommand, VoiceError, VoiceStatus, WsState,
 };
 use disgracord_protocol::ipc::{
-    AccountInfo, AudioDeviceList, ConnectionState, DaemonDiagnostics, DaemonSnapshot,
+    AccountInfo, AudioDeviceList, ConnectionState, DaemonDiagnostics, DaemonSnapshot, GameStatus,
     HotkeySettings, IPC_PROTOCOL_VERSION, IpcCommand, IpcEvent, IpcWelcome, LocalScreenState,
     LocalVoiceState, PeerDiagnostics, SpeakingLevel, ToastLevel, UpdateInfo, UpdatePhase,
     UserSettings, encode_frame,
@@ -32,6 +32,7 @@ use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 use tokio::time::{Instant, MissedTickBehavior, interval, interval_at, sleep_until, timeout};
 use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 
+use crate::game_mode::GameMode;
 use crate::ipc::{Frame, IpcInput, IpcServer};
 use crate::login::{self, Browser, LoginError};
 use crate::media::{self, CachedMedia, InFlight, MediaCache};
@@ -76,6 +77,8 @@ pub struct AppOptions {
     pub tray: bool,
     /// Instala versões novas sem perguntar. Desligado em perfis de teste.
     pub auto_update: bool,
+    /// Pode mexer na prioridade dos outros programas. Desligado em perfis de teste.
+    pub game_mode: bool,
     pub audio: AudioBackend,
     /// Mostra a página de login à pessoa.
     pub browser: Browser,
@@ -199,6 +202,7 @@ enum Step {
     Net(NetEvent),
     Done(Done),
     Screen(Report),
+    Game(GameStatus),
     /// A sala ainda mostra um compartilhamento que já acabou aqui.
     GhostScreen,
     Diagnostics,
@@ -235,6 +239,8 @@ pub struct App {
     screens: Screens,
     /// O último estado de tela enviado à interface.
     screen: LocalScreenState,
+    game_mode: Option<GameMode>,
+    game: GameStatus,
     settings: UserSettings,
     settings_dirty_at: Option<Instant>,
     devices: AudioDeviceList,
@@ -266,6 +272,7 @@ impl App {
             server,
             tray,
             auto_update,
+            game_mode,
             audio,
             browser,
             mut commands,
@@ -296,6 +303,14 @@ impl App {
         };
         let (screen_tx, mut screen_rx) = mpsc::unbounded_channel();
         let screens = Screens::new(Launcher::installed(storage.root())?, screen_tx);
+        let (game_tx, mut game_rx) = mpsc::unbounded_channel();
+        let game_mode = game_mode
+            .then(|| GameMode::start(storage.root(), settings.game_priority, game_tx))
+            .transpose()
+            .unwrap_or_else(|error| {
+                tracing::error!(%error, "sem prioridade para jogos");
+                None
+            });
         let mut app = Self {
             cache: MediaCache::new(storage.media_cache_dir()),
             chat: storage.load_chat_state(),
@@ -319,6 +334,8 @@ impl App {
             voice: LocalVoiceState::default(),
             screens,
             screen: LocalScreenState::default(),
+            game_mode,
+            game: GameStatus::default(),
             settings,
             settings_dirty_at: None,
             devices: AudioDeviceList::default(),
@@ -366,6 +383,7 @@ impl App {
                     }
                 },
                 Some(report) = screen_rx.recv() => Step::Screen(report),
+                Some(status) = game_rx.recv() => Step::Game(status),
                 () = sleep_until(app.screens.ghost_due().unwrap_or_else(Instant::now)),
                     if app.screens.ghost_due().is_some() => Step::GhostScreen,
                 _ = diagnostics.tick(), if !app.clients.is_empty() => Step::Diagnostics,
@@ -383,6 +401,10 @@ impl App {
                 Step::Net(event) => app.on_network(event),
                 Step::Done(done) => app.on_done(done),
                 Step::Screen(report) => app.on_screen(report),
+                Step::Game(status) => {
+                    app.game = status.clone();
+                    app.broadcast(&IpcEvent::GameChanged(status));
+                }
                 Step::GhostScreen => app.stop_ghost_screen(),
                 Step::Diagnostics => app.send_diagnostics(),
                 Step::Save => app.save_settings(),
@@ -411,6 +433,7 @@ impl App {
 
     async fn shut_down(mut self) {
         self.save_settings();
+        self.game_mode = None; // devolve as prioridades
         self.hotkeys = None;
         self.tray = None;
         self.notifier = None;
@@ -485,6 +508,7 @@ impl App {
             ui_state: self.chat.ui.clone(),
             update: self.update.clone(),
             access_requests: self.access_requests,
+            game: self.game.clone(),
         }
     }
 
@@ -616,6 +640,13 @@ impl App {
                 self.settings_changed();
                 if !enabled {
                     self.clear_notices();
+                }
+            }
+            IpcCommand::SetGamePriority(enabled) => {
+                self.settings.game_priority = enabled;
+                self.settings_changed();
+                if let Some(game_mode) = &self.game_mode {
+                    game_mode.set_enabled(enabled);
                 }
             }
             // Pertence à conexão: tratado em `on_ipc`.
@@ -1915,6 +1946,8 @@ mod tests {
             voice: LocalVoiceState::default(),
             screens,
             screen: LocalScreenState::default(),
+            game_mode: None,
+            game: GameStatus::default(),
             settings: UserSettings {
                 update_repo: String::new(),
                 ..UserSettings::default()

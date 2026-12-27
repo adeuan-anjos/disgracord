@@ -428,6 +428,7 @@ impl Root {
                 self.model.screen = screen;
                 self.screens_changed(window, cx);
             }
+            IpcEvent::GameChanged(game) => self.model.game = game,
             IpcEvent::UpdateStatus(update) => {
                 let restarting = update.phase == UpdatePhase::Restarting;
                 self.model.update = update;
@@ -861,13 +862,17 @@ fn connection_label(connection: &ConnectionState) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use disgracord_protocol::ipc::{AccountInfo, IPC_PROTOCOL_VERSION, IpcWelcome};
+    use disgracord_protocol::ipc::{AccountInfo, IPC_PROTOCOL_VERSION, IpcWelcome, UserSettings};
     use gpui::{TestAppContext, WindowVisibility};
 
     use super::*;
 
     fn snapshot(signed_in: bool) -> DaemonSnapshot {
+        let mut settings = UserSettings::default();
+        // Um jogo aberto neste computador fecharia a janela do teste.
+        settings.minimize_behavior.auto_close_on_fullscreen_game = false;
         DaemonSnapshot {
+            settings,
             account: signed_in.then(|| AccountInfo {
                 server_url: String::new(),
                 user_id: "ana".into(),
