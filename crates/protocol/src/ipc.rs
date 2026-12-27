@@ -124,6 +124,8 @@ pub enum IpcCommand {
     SetNotificationsEnabled(bool),
     /// Com um jogo em primeiro plano, os outros programas cedem a vez.
     SetGamePriority(bool),
+    /// A interface mudou a prioridade de abertura no Windows: ler de novo.
+    RefreshGameLaunch,
     /// A janela ganhou ou perdeu o foco. Vale até a conexão fechar.
     SetWindowFocused(bool),
     LoadOlderMessages {
@@ -272,6 +274,9 @@ pub struct DaemonSnapshot {
     pub access_requests: u32,
     #[serde(default)]
     pub game: GameStatus,
+    /// O Windows abre os jogos protegidos com prioridade alta.
+    #[serde(default)]
+    pub game_launch: bool,
 }
 
 /// O jogo que está com a prioridade. Só trafega neste computador.

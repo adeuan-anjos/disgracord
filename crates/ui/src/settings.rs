@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use coss_gpui::kit::prelude::FluentBuilder as _;
 use coss_gpui::kit::{
-    AnyElement, App, Context, Div, Entity, IntoElement, ParentElement as _, SharedString,
-    Styled as _, Subscription, Window, div, px,
+    AnyElement, App, AppContext as _, Context, Div, Entity, IntoElement, ParentElement as _,
+    SharedString, Styled as _, Subscription, Window, div, px,
 };
 use coss_gpui::{
     ActiveTheme as _, Align, Badge, BadgeSize, BadgeVariant, Button, ButtonSize, ButtonVariant,
@@ -16,6 +16,7 @@ use disgracord_protocol::ipc::{AudioDevice, DaemonDiagnostics, IpcCommand, Updat
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 
 use crate::app::Root;
+use crate::ipc::set_game_launch;
 use crate::model::{capitalize, device_label, game_line, hotkey_from_keys};
 use crate::profile::{ProfileForm, profile_tab};
 use crate::widgets::{
@@ -145,6 +146,26 @@ impl Root {
     fn save_minimize_behavior(&self) {
         let behavior = self.model.settings.minimize_behavior;
         self.send(IpcCommand::SetMinimizeBehavior(behavior));
+    }
+
+    fn set_game_launch(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.dialog_error = None;
+        let changed = cx.background_spawn(async move { set_game_launch(on) });
+        cx.spawn(async move |this, cx| {
+            let result = changed.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(true) => this.send(IpcCommand::RefreshGameLaunch),
+                    Ok(false) => {} // recusou o pedido do Windows
+                    Err(error) => {
+                        this.dialog_error =
+                            Some(format!("A prioridade não foi alterada: {error}").into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn ask_logout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -494,6 +515,7 @@ fn hotkeys_tab(root: &Entity<Root>, cx: &App) -> Div {
 
 fn window_tab(root: &Entity<Root>, cx: &App) -> Div {
     let game = game_line(&root.read(cx).model.game);
+    let game_launch = root.read(cx).model.game_launch;
     let settings = &root.read(cx).model.settings;
     let behavior = settings.minimize_behavior;
     column(20.)
@@ -562,6 +584,34 @@ fn window_tab(root: &Entity<Root>, cx: &App) -> Div {
                     cx,
                 ))
                 .children(game.map(|line| caption(line, cx))),
+        )
+        .child(
+            row(12.)
+                .items_start()
+                .child(
+                    column(2.)
+                        .flex_1()
+                        .min_w_0()
+                        .child(heading("PUBG, League of Legends e outros com anti-cheat"))
+                        .child(caption(
+                            if game_launch {
+                                "O Windows já abre estes jogos com prioridade alta."
+                            } else {
+                                "O Windows passa a abrir estes jogos com prioridade alta. Pede \
+                                 permissão de administrador uma vez e vale na próxima abertura."
+                            },
+                            cx,
+                        )),
+                )
+                .child(
+                    Button::new("game-launch")
+                        .size(ButtonSize::Sm)
+                        .variant(ButtonVariant::Outline)
+                        .label(if game_launch { "Desfazer" } else { "Ativar" })
+                        .on_click(on_click(root, move |root, _, cx| {
+                            root.set_game_launch(!game_launch, cx);
+                        })),
+                ),
         )
 }
 

@@ -20,7 +20,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadHalf, split};
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, sleep, timeout_at};
-use windows::Win32::Foundation::{ERROR_PIPE_BUSY, HANDLE, HLOCAL, LocalFree};
+use windows::Win32::Foundation::{ERROR_CANCELLED, ERROR_PIPE_BUSY, HANDLE, HLOCAL, LocalFree};
 use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, GetSecurityInfo, SE_KERNEL_OBJECT,
 };
@@ -29,8 +29,15 @@ use windows::Win32::Security::{
     TOKEN_USER, TokenUser,
 };
 use windows::Win32::Storage::FileSystem::FlushFileBuffers;
-use windows::Win32::System::Threading::{CREATE_NO_WINDOW, GetCurrentProcess, OpenProcessToken};
-use windows::core::PWSTR;
+use windows::Win32::System::Threading::{
+    CREATE_NO_WINDOW, GetCurrentProcess, GetExitCodeProcess, INFINITE, OpenProcessToken,
+    WaitForSingleObject,
+};
+use windows::Win32::UI::Shell::{
+    SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
+};
+use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+use windows::core::{HSTRING, Owned, PCWSTR, PWSTR, w};
 
 const DAEMON_EXE: &str = "disgracord-daemon.exe";
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -330,6 +337,46 @@ fn spawn_daemon(profile: Option<&str>) -> io::Result<()> {
     }
     command.creation_flags(CREATE_NO_WINDOW.0).spawn()?;
     Ok(())
+}
+
+/// Pede ao Windows para abrir os jogos protegidos com prioridade alta, ou desfaz.
+/// Mostra o pedido de administrador e espera; `Ok(false)` se a pessoa recusou.
+pub fn set_game_launch(on: bool) -> io::Result<bool> {
+    let exe = HSTRING::from(
+        std::env::current_exe()?
+            .with_file_name(DAEMON_EXE)
+            .as_path(),
+    );
+    let arguments = HSTRING::from(format!(
+        "--game-launch-priority {}",
+        if on { "on" } else { "off" }
+    ));
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(exe.as_ptr()),
+        lpParameters: PCWSTR(arguments.as_ptr()),
+        nShow: SW_HIDE.0,
+        ..Default::default()
+    };
+    let mut code = 1;
+    // SAFETY: as strings vivem durante a chamada, e `Owned` fecha o processo.
+    unsafe {
+        if let Err(error) = ShellExecuteExW(&mut info) {
+            if error.code() == ERROR_CANCELLED.to_hresult() {
+                return Ok(false);
+            }
+            return Err(error.into());
+        }
+        let process = Owned::new(info.hProcess);
+        WaitForSingleObject(*process, INFINITE);
+        GetExitCodeProcess(*process, &mut code)?;
+    }
+    if code != 0 {
+        return Err(io::Error::other("o Windows não aceitou a mudança"));
+    }
+    Ok(true)
 }
 
 /// Nome do pipe do usuário atual, como em `crates/daemon/src/ipc.rs`.

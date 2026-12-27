@@ -32,7 +32,7 @@ use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 use tokio::time::{Instant, MissedTickBehavior, interval, interval_at, sleep_until, timeout};
 use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 
-use crate::game_mode::GameMode;
+use crate::game_mode::{GameMode, launch};
 use crate::ipc::{Frame, IpcInput, IpcServer};
 use crate::login::{self, Browser, LoginError};
 use crate::media::{self, CachedMedia, InFlight, MediaCache};
@@ -513,6 +513,7 @@ impl App {
             update: self.update.clone(),
             access_requests: self.access_requests,
             game: self.game.clone(),
+            game_launch: launch::is_on(),
         }
     }
 
@@ -654,6 +655,7 @@ impl App {
                 }
                 self.broadcast_snapshot();
             }
+            IpcCommand::RefreshGameLaunch => self.broadcast_snapshot(),
             // Pertence à conexão: tratado em `on_ipc`.
             IpcCommand::SetWindowFocused(_) => {}
             IpcCommand::LoadOlderMessages { before_seq, limit } => {

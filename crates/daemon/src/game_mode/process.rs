@@ -18,13 +18,13 @@ use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 use windows::Win32::System::Threading::{
     ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, GetExitCodeProcess, GetPriorityClass,
     GetProcessDefaultCpuSets, GetProcessId, GetProcessInformation, GetProcessTimes,
-    IDLE_PRIORITY_CLASS, MEMORY_PRIORITY_INFORMATION, MEMORY_PRIORITY_LOW, MEMORY_PRIORITY_NORMAL,
-    NORMAL_PRIORITY_CLASS, OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_CREATION_FLAGS,
-    PROCESS_INFORMATION_CLASS, PROCESS_NAME_WIN32, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-    PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_SET_LIMITED_INFORMATION,
-    ProcessMemoryPriority, ProcessPowerThrottling, QueryFullProcessImageNameW, SetPriorityClass,
-    SetProcessDefaultCpuSets, SetProcessInformation,
+    HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, MEMORY_PRIORITY_INFORMATION, MEMORY_PRIORITY_LOW,
+    MEMORY_PRIORITY_NORMAL, NORMAL_PRIORITY_CLASS, OpenProcess, PROCESS_ACCESS_RIGHTS,
+    PROCESS_CREATION_FLAGS, PROCESS_INFORMATION_CLASS, PROCESS_NAME_WIN32,
+    PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+    PROCESS_POWER_THROTTLING_STATE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION,
+    PROCESS_SET_LIMITED_INFORMATION, ProcessMemoryPriority, ProcessPowerThrottling,
+    QueryFullProcessImageNameW, SetPriorityClass, SetProcessDefaultCpuSets, SetProcessInformation,
 };
 use windows::core::{Owned, PWSTR};
 
@@ -261,8 +261,7 @@ pub struct Before {
 }
 
 const LOWERED_PRIORITY: u32 = BELOW_NORMAL_PRIORITY_CLASS.0;
-/// "Alta" tiraria a vez do som, do mouse e do próprio Windows.
-const RAISED_PRIORITY: u32 = ABOVE_NORMAL_PRIORITY_CLASS.0;
+const RAISED_PRIORITY: u32 = HIGH_PRIORITY_CLASS.0;
 const RAISED_GPU: i32 = D3DKMT_SCHEDULINGPRIORITYCLASS_ABOVE_NORMAL.0;
 const LOWERED_MEMORY: u32 = MEMORY_PRIORITY_LOW.0;
 const LOWERED_GPU: i32 = D3DKMT_SCHEDULINGPRIORITYCLASS_BELOW_NORMAL.0;
@@ -557,8 +556,6 @@ mod tests {
     use std::os::windows::process::CommandExt as _;
     use std::process::{Child, Command, Stdio};
     use std::time::Duration;
-
-    use windows::Win32::System::Threading::HIGH_PRIORITY_CLASS;
 
     use super::*;
     use crate::game_mode::cpu::two_ids;

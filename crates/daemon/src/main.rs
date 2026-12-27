@@ -9,6 +9,7 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use disgracord_audio::platform::{ResourceMeter, disable_power_throttling};
 use disgracord_daemon::app::{App, AppOptions, Exit, UI_EXE};
+use disgracord_daemon::game_mode::launch;
 use disgracord_daemon::ipc::{IpcError, IpcServer, pipe_name};
 use disgracord_daemon::login::open_browser;
 use disgracord_daemon::storage::Storage;
@@ -25,6 +26,7 @@ use tracing_subscriber::util::SubscriberInitExt;
 use windows::Win32::System::Console::{
     ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE,
 };
+use windows::Win32::System::Threading::{GetCurrentProcess, HIGH_PRIORITY_CLASS, SetPriorityClass};
 
 const USAGE: &str = "\
 Uso: disgracord-daemon [opções]
@@ -34,6 +36,9 @@ Uso: disgracord-daemon [opções]
                      (só com --profile)
   --print-stats      imprime RAM privada e CPU a cada segundo
   --seconds <N>      encerra sozinho após N segundos
+  --game-launch-priority <on|off>
+                     faz o Windows abrir os jogos protegidos com prioridade alta,
+                     ou desfaz, e encerra (exige administrador)
   --profile <nome>   usa pasta de dados e pipe separados (testes)";
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -44,6 +49,7 @@ struct Args {
     print_stats: bool,
     seconds: Option<u64>,
     profile: Option<String>,
+    game_launch_priority: Option<bool>,
 }
 
 impl Args {
@@ -58,6 +64,13 @@ impl Args {
                 "--print-login-url" => parsed.print_login_url = true,
                 "--print-stats" => parsed.print_stats = true,
                 "--seconds" => parsed.seconds = Some(value()?.parse()?),
+                "--game-launch-priority" => {
+                    parsed.game_launch_priority = Some(match value()?.as_str() {
+                        "on" => true,
+                        "off" => false,
+                        _ => bail!("--game-launch-priority aceita on ou off"),
+                    });
+                }
                 "--profile" => {
                     let profile = value()?;
                     let valid = (1..=32).contains(&profile.len())
@@ -140,6 +153,9 @@ fn init_logging(storage: &Storage) {
 }
 
 fn run(args: Args) -> anyhow::Result<()> {
+    if let Some(on) = args.game_launch_priority {
+        return launch::set(on).context("o Windows não aceitou a mudança");
+    }
     let storage = Storage::open(args.profile.as_deref())?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -159,6 +175,11 @@ async fn run_async(args: Args, storage: Storage) -> anyhow::Result<()> {
     init_logging(&storage);
     if let Err(error) = disable_power_throttling() {
         tracing::warn!(%error, "EcoQoS não pôde ser desativado");
+    }
+    // A voz usa pouca CPU, mas não pode esperar por um jogo em prioridade alta.
+    // SAFETY: handle do próprio processo.
+    if let Err(error) = unsafe { SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS) } {
+        tracing::warn!(%error, "prioridade da voz não ajustada");
     }
 
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "daemon iniciado");
@@ -246,6 +267,7 @@ mod tests {
         for bad in [
             &["--x"][..],
             &["--seconds"],
+            &["--game-launch-priority", "x"],
             &["--seconds", "a"],
             &["--profile", r"..\x"],
         ] {

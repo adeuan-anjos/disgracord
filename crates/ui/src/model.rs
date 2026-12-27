@@ -28,6 +28,7 @@ pub struct Model {
     pub voice: LocalVoiceState,
     pub screen: LocalScreenState,
     pub game: GameStatus,
+    pub game_launch: bool,
     pub settings: UserSettings,
     pub devices: AudioDeviceList,
     pub last_read_seq: i64,
@@ -63,6 +64,7 @@ impl Model {
         self.voice = snapshot.voice;
         self.screen = snapshot.screen.clone();
         self.game = snapshot.game.clone();
+        self.game_launch = snapshot.game_launch;
         self.settings = snapshot.settings.clone();
         self.devices = snapshot.devices.clone();
         self.last_read_seq = snapshot.last_read_seq;

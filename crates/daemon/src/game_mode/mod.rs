@@ -3,8 +3,8 @@
 //! O jogo é a janela em foco que o próprio Windows registrou como jogo, ou que
 //! usa a tela cheia exclusiva do Direct3D. Enquanto ele roda, os outros programas
 //! da pessoa cedem processador, placa de vídeo e memória. O jogo também sobe, mas só
-//! se não tiver anti-cheat: em um protegido, descer o resto dá a vez a ele sem mexer
-//! no processo.
+//! se não tiver anti-cheat; um protegido é o Windows que abre já com prioridade alta
+//! ([`launch`]).
 //!
 //! Em um Ryzen com V-Cache em só um CCD, o Windows com o driver da AMD já costuma
 //! levar o jogo para lá. Quando não levam, este módulo leva o jogo, se ele não
@@ -14,6 +14,7 @@
 //! confirmado que voltou: após uma queda, o próximo início desfaz.
 
 mod cpu;
+pub mod launch;
 mod process;
 
 use std::cell::Cell;
@@ -1031,7 +1032,7 @@ mod tests {
 
     const NORMAL: u32 = 0x20;
     const BELOW: u32 = 0x4000;
-    const ABOVE: u32 = 0x8000;
+    const HIGH: u32 = 0x80;
 
     fn split() -> SplitCache {
         let [cache, other] = cpu::two_ids();
@@ -1184,7 +1185,7 @@ mod tests {
         assert_eq!(priority(game), NORMAL);
 
         session.tick(&sandbox.entries, None, &journal, &[]);
-        assert_eq!(priority(game), ABOVE);
+        assert_eq!(priority(game), HIGH);
         // A anotação basta para desfazer depois de uma queda.
         let saved = load_journal(&journal).unwrap();
         assert_eq!(restore_all(saved, || Some(sandbox.entries.clone())), []);
