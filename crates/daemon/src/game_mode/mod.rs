@@ -719,9 +719,6 @@ impl Session {
             plan: mut new,
             born_low,
         } = self.background(entries, pending);
-        for mut changed in born_low {
-            changed.restore();
-        }
         for changed in &mut new {
             changed.mark();
             self.changed.insert(changed.pid, changed.clone());
@@ -733,6 +730,14 @@ impl Session {
             }
             if !saved || !changed.lower() {
                 self.changed.remove(&changed.pid);
+            }
+        }
+        // Só depois de anotar os filhos deles: normais, não levariam mais até lá.
+        for mut changed in born_low {
+            if saved {
+                changed.restore();
+            } else {
+                self.seen.remove(&(changed.pid, changed.created));
             }
         }
         if let Some((split, steered)) = split {
@@ -1180,6 +1185,10 @@ mod tests {
         sandbox.entries.last_mut().unwrap().parent = parent;
         let grandchild = sandbox.spawn_at("outro", "neto.exe", BELOW);
         sandbox.entries.last_mut().unwrap().parent = kept;
+        // Sem conseguir anotar, a cadeia fica como está até a próxima volta.
+        let impossible = sandbox.dir.path().join("não existe").join(JOURNAL);
+        session.tick(&sandbox.entries, None, &impossible, &[]);
+        assert_eq!(priority(kept), BELOW);
         session.tick(&sandbox.entries, None, &journal, &[]);
         assert_eq!((priority(kept), priority(grandchild)), (NORMAL, BELOW));
         end(session, &sandbox);

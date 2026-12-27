@@ -349,6 +349,9 @@ impl Changed {
 
     /// Anota que vai ser rebaixado agora.
     pub fn mark(&mut self) {
+        if self.before.priority.is_none() && self.before.memory.is_none() {
+            return; // o resto não passa aos filhos
+        }
         // SAFETY: consulta sem argumentos.
         let now = unsafe { GetSystemTimeAsFileTime() };
         self.low_since
