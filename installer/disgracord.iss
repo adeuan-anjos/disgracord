@@ -1,4 +1,5 @@
-﻿; Instalador por usuário, sem administrador. Compilado por scripts/release.ps1,
+﻿; Instalador por usuário. Só a prioridade dos jogos pede administrador.
+; Compilado por scripts/release.ps1,
 ; que passa AppVersion, DaemonExe, UiExe, ScreenExe e OutputDir.
 #if !Defined(AppVersion) || !Defined(DaemonExe) || !Defined(UiExe) || !Defined(ScreenExe) || !Defined(OutputDir)
   #error Use scripts/release.ps1
@@ -60,6 +61,36 @@ begin
   Result := ExpandConstant('{param:relaunch|0}') = '1';
 end;
 
+{ O valor que o daemon grava para o Windows abrir os jogos com prioridade alta. }
+function GamesRaised: Boolean;
+var
+  Priority: Cardinal;
+begin
+  Result := RegQueryDWordValue(HKLM64,
+    'SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\tslgame.exe\PerfOptions',
+    'CpuPriorityClass', Priority) and (Priority = 3);
+end;
+
+{ Quem desligou a opção no programa não a recebe de volta ao atualizar. }
+function ShouldRaiseGames: Boolean;
+var
+  Config: AnsiString;
+begin
+  Result := not GamesRaised;
+  if Result and LoadStringFromFile(ExpandConstant('{localappdata}\Disgracord\config.toml'), Config) then
+    Result := Pos('game_priority = false', String(Config)) = 0;
+end;
+
+{ Depois de reabrir o programa, e recusar o pedido não é erro. }
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Code: Integer;
+begin
+  if (CurStep = ssPostInstall) and ShouldRaiseGames then
+    ShellExec('runas', ExpandConstant('{app}\disgracord-daemon.exe'),
+      '--game-launch-priority on', '', SW_HIDE, ewNoWait, Code);
+end;
+
 { Por nome, e não só os desta pasta: uma cópia antiga aberta de outro lugar
   seguraria o Named Pipe, e a interface nova falaria com o daemon velho. }
 procedure CloseDisgracord;
@@ -78,7 +109,14 @@ begin
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Code: Integer;
 begin
   if CurUninstallStep = usUninstall then
+  begin
     CloseDisgracord;
+    if GamesRaised then
+      ShellExec('runas', ExpandConstant('{app}\disgracord-daemon.exe'),
+        '--game-launch-priority off', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  end;
 end;

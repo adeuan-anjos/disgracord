@@ -25,7 +25,7 @@ Requer Windows 10 ou 11 de 64 bits. Para compartilhar a tela ou assistir a uma, 
 - para compartilhar, cerca de 8 Mbps de upload.
 
 1. Em [**Releases**](https://github.com/adeuan-anjos/disgracord/releases/latest), baixe `Disgracord-Setup-v<versão>.exe`.
-2. Execute. Não precisa de administrador: ele instala em `%LOCALAPPDATA%\Programs\Disgraçord` e cria os atalhos no Menu Iniciar e, se você quiser, na área de trabalho.
+2. Execute. Ele instala em `%LOCALAPPDATA%\Programs\Disgraçord` e cria os atalhos no Menu Iniciar e, se você quiser, na área de trabalho. O pedido de administrador é só para a [prioridade dos jogos](#prioridade-para-o-jogo); recusar não atrapalha a instalação.
 
 Os executáveis não têm certificado Authenticode, então o SmartScreen pode exibir um aviso: clique em **Mais informações** e em **Executar assim mesmo**. Para conferir o arquivo antes, compare `Get-FileHash .\Disgracord-Setup-v<versão>.exe` com o `SHA256SUMS.txt` da release.
 
@@ -56,10 +56,10 @@ Enquanto você compartilha, o **Assistir** ao lado do seu próprio nome mostra a
 Com um jogo em uso, o programa faz os outros aplicativos cederem processador, placa de vídeo e memória. Cerca de dez segundos depois de você sair do jogo, tudo volta ao que era; se o programa for encerrado à força, volta quando ele abrir de novo. Dá para desligar em **Configurações → Janela e jogo**.
 
 - **Como o jogo é reconhecido:** é a janela em foco que o próprio Windows registrou como jogo (a mesma lista do Modo de Jogo), ou que usa a tela cheia exclusiva do Direct3D. PUBG, League of Legends e alguns outros são reconhecidos também pelo nome.
-- **O que muda:** os outros aplicativos da sua sessão passam a prioridade abaixo do normal, modo de eficiência, prioridade de memória baixa (a memória deles é a primeira a ser liberada se faltar) e prioridade de GPU abaixo do normal, no que o Windows permitir. Um jogo sem anti-cheat também sobe: prioridade alta no processador e acima do normal na placa de vídeo.
+- **O que muda:** os outros aplicativos da sua sessão passam a prioridade abaixo do normal, modo de eficiência, prioridade de memória baixa (a memória deles é a primeira a ser liberada se faltar) e prioridade de GPU abaixo do normal, no que o Windows permitir. O jogo também sobe: prioridade alta no processador e acima do normal na placa de vídeo.
 - **O que não muda:** o que é do Windows, o que roda como Administrador e programas conhecidos de voz, transmissão, áudio e sobreposição, como Discord e OBS. Uma chamada de voz dentro do navegador não é reconhecida e cede como o resto do navegador.
 - **Ryzen X3D com 3D V-Cache em um só CCD:** o Windows com o driver de chipset da AMD já costuma levar o jogo para esse CCD, e o programa mostra se isso está acontecendo. Se não estiver, ele leva o jogo para lá e os outros aplicativos para o outro CCD.
-- **Anti-cheat:** o processo de um jogo protegido, como PUBG e League of Legends, nunca é ajustado pelo programa. Em **Configurações → Janela e jogo**, o botão **Ativar** faz o próprio Windows abrir esses jogos com prioridade alta (`PerfOptions` no registro). Pede administrador uma vez e vale na próxima abertura do jogo. Antes de desinstalar, clique em **Desfazer**: o desinstalador não remove essa configuração.
+- **PUBG, League of Legends e outros da lista:** o próprio Windows já os abre com prioridade alta (`PerfOptions` no registro). O instalador configura isso, e por isso o Windows pede administrador uma vez. Desligar a opção ou desinstalar desfaz.
 - **Outros processadores, inclusive Intel antigos:** não há CCD a escolher; vale a prioridade sobre os outros aplicativos.
 
 ### Atualizações automáticas

@@ -67,6 +67,8 @@ impl Root {
         self.dialog_error = None;
         self.fill_profile_form(window, cx);
         self.send(IpcCommand::RefreshDevices);
+        // O instalador pode ter mudado depois de o programa abrir.
+        self.send(IpcCommand::RefreshGameLaunch);
         let dialog = self.settings.dialog.clone();
         window.defer(cx, move |window, cx| dialog.open(window, cx));
     }
@@ -515,7 +517,6 @@ fn hotkeys_tab(root: &Entity<Root>, cx: &App) -> Div {
 
 fn window_tab(root: &Entity<Root>, cx: &App) -> Div {
     let game = game_line(&root.read(cx).model.game);
-    let game_launch = root.read(cx).model.game_launch;
     let settings = &root.read(cx).model.settings;
     let behavior = settings.minimize_behavior;
     column(20.)
@@ -573,45 +574,20 @@ fn window_tab(root: &Entity<Root>, cx: &App) -> Div {
                 .child(switch_row(
                     "game-priority",
                     "Prioridade para o jogo",
-                    "Com um jogo em uso, os outros programas cedem processador, placa de vídeo e \
-                     memória, e voltam ao normal depois. Discord, OBS e outros programas \
+                    "O jogo em uso passa na frente dos outros programas no processador, na placa de \
+                     vídeo e na memória. Tudo volta ao normal depois. Discord, OBS e outros programas \
                      conhecidos de voz e transmissão não mudam.",
                     settings.game_priority,
-                    on_value(root, |root, enabled, _| {
+                    on_value(root, |root, enabled, cx| {
                         root.model.settings.game_priority = enabled;
                         root.send(IpcCommand::SetGamePriority(enabled));
+                        if root.model.game_launch != enabled {
+                            root.set_game_launch(enabled, cx);
+                        }
                     }),
                     cx,
                 ))
                 .children(game.map(|line| caption(line, cx))),
-        )
-        .child(
-            row(12.)
-                .items_start()
-                .child(
-                    column(2.)
-                        .flex_1()
-                        .min_w_0()
-                        .child(heading("PUBG, League of Legends e outros com anti-cheat"))
-                        .child(caption(
-                            if game_launch {
-                                "O Windows já abre estes jogos com prioridade alta."
-                            } else {
-                                "O Windows passa a abrir estes jogos com prioridade alta. Pede \
-                                 permissão de administrador uma vez e vale na próxima abertura."
-                            },
-                            cx,
-                        )),
-                )
-                .child(
-                    Button::new("game-launch")
-                        .size(ButtonSize::Sm)
-                        .variant(ButtonVariant::Outline)
-                        .label(if game_launch { "Desfazer" } else { "Ativar" })
-                        .on_click(on_click(root, move |root, _, cx| {
-                            root.set_game_launch(!game_launch, cx);
-                        })),
-                ),
         )
 }
 
