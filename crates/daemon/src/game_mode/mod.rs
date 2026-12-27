@@ -2,9 +2,9 @@
 //!
 //! O jogo é a janela em foco que o próprio Windows registrou como jogo, ou que
 //! usa a tela cheia exclusiva do Direct3D. Enquanto ele roda, os outros programas
-//! da pessoa cedem processador, placa de vídeo e memória: é o resto que desce, e
-//! não o jogo que sobe. Assim o efeito é o mesmo sem mexer em um processo que o
-//! anti-cheat protege.
+//! da pessoa cedem processador, placa de vídeo e memória. O jogo também sobe, mas só
+//! se não tiver anti-cheat: em um protegido, descer o resto dá a vez a ele sem mexer
+//! no processo.
 //!
 //! Em um Ryzen com V-Cache em só um CCD, o Windows com o driver da AMD já costuma
 //! levar o jogo para lá. Quando não levam, este módulo leva o jogo, se ele não
@@ -59,6 +59,8 @@ const AWAY: Duration = Duration::from_secs(10);
 /// Quantas conferências seguidas sem o driver da AMD agir até agirmos: a troca de
 /// preferência dele não é instantânea.
 const STEERING_TICKS: u32 = 3;
+/// Conferências até subir o jogo: um anti-cheat pode abrir depois dele.
+const RAISE_TICKS: u32 = 3;
 /// Novas tentativas de devolver o que falhou, antes de deixar para o próximo início.
 const RESTORE_RETRIES: u32 = 12;
 
@@ -678,7 +680,9 @@ struct Session {
     /// Outros jogos do Windows: um deles em segundo plano também não é ajustado.
     games: HashSet<String>,
     left_at: Option<Instant>,
-    started: bool,
+    ticks: u32,
+    /// Já se tentou subir o jogo.
+    raised: bool,
     changed: HashMap<u32, Changed>,
     /// `(pid, criação)` dos já examinados.
     seen: HashSet<(u32, u64)>,
@@ -694,7 +698,8 @@ impl Session {
             game,
             games,
             left_at: None,
-            started: false,
+            ticks: 0,
+            raised: false,
             changed: HashMap::new(),
             seen: HashSet::new(),
             steered: false,
@@ -703,7 +708,7 @@ impl Session {
     }
 
     fn is_new(&self) -> bool {
-        !self.started
+        self.ticks == 0
     }
 
     /// `pending` são os que faltam devolver de antes: continuam na anotação.
@@ -714,7 +719,7 @@ impl Session {
         journal: &Path,
         pending: &[Changed],
     ) {
-        self.started = true;
+        self.ticks = self.ticks.saturating_add(1);
         let Background {
             plan: mut new,
             born_low,
@@ -742,6 +747,32 @@ impl Session {
         }
         if let Some((split, steered)) = split {
             self.steer(entries, split, steered, journal, pending);
+        }
+        if !self.raised && self.ticks >= RAISE_TICKS {
+            self.raise_game(entries, journal, pending);
+        }
+    }
+
+    fn raise_game(&mut self, entries: &[Entry], journal: &Path, pending: &[Changed]) {
+        let (pid, created) = (self.game.pid, self.game.created);
+        if has_anti_cheat(&self.game.file(), entries)
+            || pending.iter().any(|c| (c.pid, c.created) == (pid, created))
+        {
+            return;
+        }
+        let before = self.changed.get(&pid).cloned();
+        let mut game = before.unwrap_or_else(|| Changed::untouched(pid, created));
+        let previous = self.changed.insert(pid, {
+            game.plan_raise();
+            game.clone()
+        });
+        if self.save(journal, pending) {
+            game.raise();
+            self.raised = true;
+        } else if let Some(previous) = previous {
+            self.changed.insert(pid, previous);
+        } else {
+            self.changed.remove(&pid);
         }
     }
 
@@ -1000,6 +1031,7 @@ mod tests {
 
     const NORMAL: u32 = 0x20;
     const BELOW: u32 = 0x4000;
+    const ABOVE: u32 = 0x8000;
 
     fn split() -> SplitCache {
         let [cache, other] = cpu::two_ids();
@@ -1088,6 +1120,7 @@ mod tests {
             session.tick(&sandbox.entries, Some((&split, Some(false))), &journal, &[]);
         }
         assert!(!session.changed.contains_key(&game));
+        assert_eq!(priority(game), NORMAL);
         assert!(sets(game).is_empty());
         assert_eq!(sets(browser), split.other);
         assert_eq!(session.status(true).cores, GameCores::OthersMoved);
@@ -1130,6 +1163,32 @@ mod tests {
         session.tick(&sandbox.entries, None, &sandbox.journal(), &[]);
         assert_eq!(priority(browser), BELOW);
         end(session, &sandbox);
+    }
+
+    #[test]
+    fn an_unprotected_game_goes_up_and_comes_back() {
+        let mut sandbox = Sandbox::new();
+        let game = sandbox.spawn("jogo", "jogo-de-teste.exe");
+        let journal = sandbox.journal();
+        let mut session = Session::new(sandbox.game(game), HashSet::new());
+        for _ in 1..RAISE_TICKS {
+            session.tick(&sandbox.entries, None, &journal, &[]);
+            assert_eq!(priority(game), NORMAL);
+        }
+        // Sem anotar, não sobe; com um anti-cheat aberto, também não.
+        let impossible = sandbox.dir.path().join("não existe").join(JOURNAL);
+        session.tick(&sandbox.entries, None, &impossible, &[]);
+        let mut guarded = sandbox.entries.clone();
+        guarded.push(entry(1, 0, "beservice.exe"));
+        session.tick(&guarded, None, &journal, &[]);
+        assert_eq!(priority(game), NORMAL);
+
+        session.tick(&sandbox.entries, None, &journal, &[]);
+        assert_eq!(priority(game), ABOVE);
+        // A anotação basta para desfazer depois de uma queda.
+        let saved = load_journal(&journal).unwrap();
+        assert_eq!(restore_all(saved, || Some(sandbox.entries.clone())), []);
+        assert_eq!(priority(game), NORMAL);
     }
 
     /// Uma partida começa com algo da anterior por devolver.

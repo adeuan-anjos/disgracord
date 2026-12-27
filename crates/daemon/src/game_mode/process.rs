@@ -5,9 +5,9 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use windows::Wdk::Graphics::Direct3D::{
-    D3DKMT_SCHEDULINGPRIORITYCLASS, D3DKMT_SCHEDULINGPRIORITYCLASS_BELOW_NORMAL,
-    D3DKMT_SCHEDULINGPRIORITYCLASS_NORMAL, D3DKMTGetProcessSchedulingPriorityClass,
-    D3DKMTSetProcessSchedulingPriorityClass,
+    D3DKMT_SCHEDULINGPRIORITYCLASS, D3DKMT_SCHEDULINGPRIORITYCLASS_ABOVE_NORMAL,
+    D3DKMT_SCHEDULINGPRIORITYCLASS_BELOW_NORMAL, D3DKMT_SCHEDULINGPRIORITYCLASS_NORMAL,
+    D3DKMTGetProcessSchedulingPriorityClass, D3DKMTSetProcessSchedulingPriorityClass,
 };
 use windows::Win32::Foundation::{ERROR_INVALID_PARAMETER, FILETIME, HANDLE, STILL_ACTIVE};
 use windows::Win32::System::Diagnostics::ToolHelp::{
@@ -255,9 +255,15 @@ pub struct Before {
     gpu: Option<i32>,
     /// O modo de eficiência estava nas mãos do Windows.
     eco: bool,
+    /// Do jogo, que sobe em vez de descer.
+    raised_priority: Option<u32>,
+    raised_gpu: Option<i32>,
 }
 
 const LOWERED_PRIORITY: u32 = BELOW_NORMAL_PRIORITY_CLASS.0;
+/// "Alta" tiraria a vez do som, do mouse e do próprio Windows.
+const RAISED_PRIORITY: u32 = ABOVE_NORMAL_PRIORITY_CLASS.0;
+const RAISED_GPU: i32 = D3DKMT_SCHEDULINGPRIORITYCLASS_ABOVE_NORMAL.0;
 const LOWERED_MEMORY: u32 = MEMORY_PRIORITY_LOW.0;
 const LOWERED_GPU: i32 = D3DKMT_SCHEDULINGPRIORITYCLASS_BELOW_NORMAL.0;
 
@@ -314,6 +320,7 @@ impl Changed {
             gpu: (process.gpu()).filter(|&gpu| gpu == D3DKMT_SCHEDULINGPRIORITYCLASS_NORMAL.0),
             // Quem escolheu por conta própria fica como escolheu.
             eco: (process.throttling()).is_some_and(|(control, _)| control & ECO == 0),
+            ..Before::default()
         };
         let created = process.created()?;
         let born_low = of_lowered && Self::is_low(process);
@@ -407,6 +414,8 @@ impl Changed {
             || before.memory.is_some()
             || before.gpu.is_some()
             || before.eco
+            || before.raised_priority.is_some()
+            || before.raised_gpu.is_some()
         {
             // Sem o acesso, resta ver se ainda há algo nosso ali.
             let writable = process.adjust();
@@ -424,6 +433,15 @@ impl Changed {
             settle(
                 &mut before.gpu,
                 LOWERED_GPU,
+                || target.gpu(),
+                |v| target.set_gpu(v),
+            );
+            settle(&mut before.raised_priority, RAISED_PRIORITY, class, |v| {
+                target.set_priority(v)
+            });
+            settle(
+                &mut before.raised_gpu,
+                RAISED_GPU,
                 || target.gpu(),
                 |v| target.set_gpu(v),
             );
@@ -466,6 +484,33 @@ impl Changed {
         }
     }
 
+    /// Anota o que subir no jogo: só o que está normal. Quem chama garante que ele
+    /// não tem anti-cheat.
+    pub fn plan_raise(&mut self) {
+        let Ok(Some(process)) = Process::find(self.pid, self.created) else {
+            return;
+        };
+        let normal_gpu = D3DKMT_SCHEDULINGPRIORITYCLASS_NORMAL.0;
+        self.before.raised_priority =
+            Some(process.priority()).filter(|&class| class == NORMAL_PRIORITY_CLASS.0);
+        self.before.raised_gpu = process.gpu().filter(|&class| class == normal_gpu);
+    }
+
+    pub fn raise(&self) {
+        let Ok(Some(process)) = Process::find(self.pid, self.created) else {
+            return;
+        };
+        let Some(process) = process.adjust() else {
+            return;
+        };
+        if self.before.raised_priority.is_some() {
+            process.set_priority(RAISED_PRIORITY);
+        }
+        if self.before.raised_gpu.is_some() {
+            process.set_gpu(RAISED_GPU);
+        }
+    }
+
     /// Ninguém escolheu os núcleos deste processo.
     pub fn is_free(&self) -> bool {
         self.sets.is_none()
@@ -493,15 +538,15 @@ impl Changed {
 /// Devolve um ajuste, se ainda for o nosso, e o esquece se voltou.
 fn settle<T: Copy + PartialEq>(
     before: &mut Option<T>,
-    lowered: T,
+    ours: T,
     read: impl Fn() -> Option<T>,
     write: impl FnOnce(T),
 ) {
     let Some(value) = *before else { return };
-    if read() == Some(lowered) {
+    if read() == Some(ours) {
         write(value);
     }
-    if read().is_some_and(|current| current != lowered) {
+    if read().is_some_and(|current| current != ours) {
         *before = None;
     }
 }
