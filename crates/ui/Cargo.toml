@@ -14,7 +14,7 @@ path = "src/main.rs"
 disgracord-protocol = { path = "../protocol" }
 # Componentes e GPUI (re-exportado em `coss_gpui::kit`), fixados por tag. Sem
 # `media-foundation` nem `pdfium`: o chat só tem imagens.
-coss-gpui = { git = "https://github.com/adeuan-anjos/coss-gpui", tag = "v0.13.11", features = ["wic", "shell"] }
+coss-gpui = { git = "https://github.com/adeuan-anjos/coss-gpui", tag = "v0.15.0", features = ["gpui-anjos", "wic", "shell"] }
 anyhow = "1"
 async-channel = "2"
 base64 = "0.22"
@@ -52,9 +52,9 @@ features = [
 
 [dev-dependencies]
 # O mesmo GPUI do coss-gpui, com o `TestAppContext`.
-gpui = { package = "gpui-pre", version = "=0.3.14", features = ["test-support"] }
+gpui = { version = "=0.3.0", features = ["test-support"] }
 # O DirectWrite de verdade, para conferir a fonte embutida.
-gpui-pre-windows = "=0.3.14"
+gpui_platform_windows = "=0.3.0"
 # Dispositivos próprios para conferir as texturas compartilhadas.
 windows = { version = "0.62", features = ["Win32_Graphics_Direct3D"] }
 
@@ -76,11 +76,14 @@ debug = 0
 [profile.dev.package."*"]
 opt-level = 2
 
-# GPUI modificado, exigido pelo coss-gpui (o Cargo só aplica `[patch]` no
-# projeto que está sendo compilado).
+# GPUI modificado, ligado pelo recurso `gpui-anjos` do coss-gpui: a tela
+# compartilhada vai direto da placa de vídeo para a cena. O Cargo só aplica
+# `[patch]` no projeto que está sendo compilado; o commit é o do README do
+# coss-gpui na mesma tag.
 [patch.crates-io]
-gpui-pre = { git = "https://github.com/adeuan-anjos/gpui-anjos", branch = "main" }
-gpui-pre-windows = { git = "https://github.com/adeuan-anjos/gpui-anjos", branch = "main" }
-gpui-pre-apple = { git = "https://github.com/adeuan-anjos/gpui-anjos", branch = "main" }
-gpui-pre-wgpu = { git = "https://github.com/adeuan-anjos/gpui-anjos", branch = "main" }
-gpui-base = { git = "https://github.com/adeuan-anjos/gpui-anjos", branch = "main" }
+gpui = { git = "https://github.com/adeuan-anjos/gpui-anjos", rev = "2082f500796fed6c85991949fbd685f078a27192" }
+gpui_platform_windows = { git = "https://github.com/adeuan-anjos/gpui-anjos", rev = "2082f500796fed6c85991949fbd685f078a27192" }
+gpui_renderer_d3d11 = { git = "https://github.com/adeuan-anjos/gpui-anjos", rev = "2082f500796fed6c85991949fbd685f078a27192" }
+gpui_platform_apple = { git = "https://github.com/adeuan-anjos/gpui-anjos", rev = "2082f500796fed6c85991949fbd685f078a27192" }
+gpui_renderer_wgpu = { git = "https://github.com/adeuan-anjos/gpui-anjos", rev = "2082f500796fed6c85991949fbd685f078a27192" }
+gpui-base = { git = "https://github.com/adeuan-anjos/gpui-anjos", rev = "2082f500796fed6c85991949fbd685f078a27192" }

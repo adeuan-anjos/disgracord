@@ -50,7 +50,7 @@ mod tests {
 
     #[test]
     fn windows_finds_the_embedded_font_in_every_weight() {
-        let text = gpui_windows::WindowsPlatform::new(false)
+        let text = gpui_platform_windows::WindowsPlatform::new(false)
             .unwrap()
             .text_system();
         text.add_fonts(vec![Cow::Borrowed(FONT_FILE)]).unwrap();

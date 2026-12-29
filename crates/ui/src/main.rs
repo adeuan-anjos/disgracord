@@ -119,13 +119,17 @@ fn main() -> anyhow::Result<()> {
         let opened = coss_gpui::kit::open_window(options, cx, |window, cx| {
             cx.new(|cx| Root::new(daemon, links, window, cx))
         });
-        match opened {
-            Ok(_) => cx.activate(true),
-            Err(error) => {
-                eprintln!("não foi possível abrir a janela: {error:#}");
-                cx.quit();
-            }
-        }
+        cx.spawn(async move |cx| {
+            let opened = opened.await;
+            cx.update(|cx| match opened {
+                Ok(_) => cx.activate(true),
+                Err(error) => {
+                    eprintln!("não foi possível abrir a janela: {error:#}");
+                    cx.quit();
+                }
+            });
+        })
+        .detach();
     });
     Ok(())
 }
